@@ -63,7 +63,7 @@ static inline __m128 port_vk_light_places(__m128 at)
 	__m128i const step = _mm_cvtps_epi32(_mm_mul_ps(_mm_sub_ps(at, half), _mm_set1_ps((float)PORT_RASTER_STEP)));
 	__m128 const on = _mm_add_ps(_mm_mul_ps(_mm_cvtepi32_ps(step), _mm_set1_ps(1.0f / (float)PORT_RASTER_STEP)), half);
 	return _mm_mul_ps(_mm_or_ps(_mm_and_ps(near, on), _mm_andnot_ps(near, at)),
-		_mm_set1_ps(1.0f / (float)PORT_HOST_VIEWPORT_HALF));
+		_mm_set1_ps(1.0f / (float)port_vk_half));
 }
 
 PORT_VK_WIDE void port_vk_light_store(struct port_vk_corners const *from, __m128 x, __m128 y, __m128 z, __m128 over,
@@ -95,7 +95,7 @@ PORT_VK_WIDE void port_vk_light_store(struct port_vk_corners const *from, __m128
 PORT_VK_WIDE int port_vk_light_within(struct port_pixel_state const *pixel, struct port_vk_corners const *from,
 	float *out)
 {
-	__m128 const w = from->w, scale = _mm_set1_ps(1.0f / (float)PORT_HOST_VIEWPORT_HALF);
+	__m128 const w = from->w, scale = _mm_set1_ps(1.0f / (float)port_vk_half);
 	__m128 const one = _mm_set1_ps(1.0f);
 	__m128 inside = _mm_cmpgt_ps(w, _mm_setzero_ps()), z = _mm_set1_ps(0.5f), over;
 	if (pixel->depth == 2)

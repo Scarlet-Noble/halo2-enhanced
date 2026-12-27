@@ -243,7 +243,7 @@ static void port_vk_draw_set(struct port_vk_draw const *draw, VkRect2D const *sc
 	   reaches that far, as both paths' were cut at the guard lines, a pixel
 	   inside it. It is the same at every draw, so the scissor alone tells */
 	int const scale = draw->drawn->scale;
-	float const half = (float)PORT_HOST_VIEWPORT_HALF * (float)scale;
+	float const half = (float)port_vk_half * (float)scale;
 	VkViewport const view = { -half, -half, 2.0f * half, 2.0f * half, 0.0f, 1.0f };
 	if (!port_vk_kept_state.pipeline_set || port_vk_kept_state.pipeline != draw->pipeline)
 	{

@@ -192,6 +192,12 @@ static void port_vk_release_images(void)
 	memset(port_vk_texture_hints, 0, sizeof(port_vk_texture_hints));
 	for (i = 0; i < PORT_VULKAN_IMAGES; i++)
 		port_vk_image_destroy(&port_vulkan_images[i]);
+	if (port_vk_window_image)
+	{
+		port_vk_image_destroy(port_vk_window_image);
+		free(port_vk_window_image);
+		port_vk_window_image = NULL;
+	}
 }
 
 /* the shaders, pipelines and sets that draws use, and the rings they are

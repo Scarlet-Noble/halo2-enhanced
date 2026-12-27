@@ -73,7 +73,12 @@ static uint64_t port_vk_query_used;        /* the queries made: number n (0, 1, 
 static uint64_t port_vk_query_reset;       /* those before this number are reset, or used since */
 static unsigned long port_vk_query_serial[PORT_VULKAN_QUERIES];
 static unsigned char port_vk_query_scale[PORT_VULKAN_QUERIES];   /* the scale of the image it counted in */
-static int port_vk_scale = 1;          /* HALO2_PORT_PICTURE_SCALE */
+static int port_vk_scale = 1;          /* how much larger the picture is drawn, each way */
+/* half the viewport in the console's pixels. The chips take 16384 pixels from edge to edge, so from 5 times the size on
+   it is smaller than the software path's, and the card cuts the few triangles that pass it */
+#define PORT_VK_HALF_LARGE 1280
+static int port_vk_half = PORT_HOST_VIEWPORT_HALF;
+static DWORD port_vk_picture_lines;     /* HALO2_PORT_PICTURE: the lines the window gets; 0: as many as are drawn */
 static int port_vk_drawing_scale = 1;  /* the scale of the target of the draw being made */
 /* each query's submission (port_vk_submitted's number of the
    commands that hold it), and how many of the queries are read already
@@ -257,6 +262,7 @@ struct port_vulkan_image
 	   All sizes here stay the console's. PLAIN is the image as the console has it, made when something needs it so */
 	int scale;
 	struct port_vulkan_image *plain;
+	struct port_vulkan_image *between[2];  /* colours on their way to PLAIN: a step makes them at most half as large */
 	unsigned long plain_changes;         /* the stamp of the image that PLAIN was made at */
 };
 static unsigned long port_vk_change_clock;
