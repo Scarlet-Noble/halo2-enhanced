@@ -276,6 +276,7 @@ void port_record_close(void);
 void port_vblank_start(void);
 void port_blank_wait(long long const volatile *count, long long until);
 int port_quick_cuts(void);
+int port_frame_rate(void);
 void port_cut_picture(int shown);
 void port_cut_drawn(void);
 void port_vblank_stop(void);

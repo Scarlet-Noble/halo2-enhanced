@@ -20,4 +20,6 @@
 ?g_session_lifecycle_state@@3Us_session_states@@A	game	the session's states: the port's (port/window/window_room.c) is the first 64 bytes of it, zero, for a program without the game
 ?main_globals@@3Us_main_globals@@A	game	the main loop's requests: the port's (port/window/window_room.c) is all zero, for a program without the game
 ?main_time_wait_for_vblank@@YIXXZ	port	the game's wait for the display: the game's own stands in a loop that calls nothing and keeps a processor busy for most of a picture; the port's (port/graphics/blank_wait.cpp) does the same steps asleep and has the time counted
+?main_time_advance_frame@@YIMXZ	port	the time of a picture: the port's (port/graphics/frame_rate.cpp) does the same, and with HALO2_PORT_FRAME_RATE=60 a level's pictures stay for one refresh of the display and not for two
+?player_control_submit_local_actions@@YGXMM@Z	port	the players' actions of a picture: the port's (port/graphics/frame_rate_controls.cpp) does the same, and with HALO2_PORT_FRAME_RATE=60 an action that no step of the world has taken adds its buttons to the next
 ?render_draw_and_present_frame@@YIXXZ	port	draws a picture of the game and shows it: the port's (port/graphics/held_frames.cpp) does the same, and with HALO2_PORT_QUICK_CUTS draws the pictures the game does not show after a cut without a wait between them

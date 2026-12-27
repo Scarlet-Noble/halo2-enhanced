@@ -269,6 +269,18 @@ int port_quick_cuts(void)
 	return wanted;
 }
 
+/* the pictures a second in a level (frame_rate.cpp): HALO2_PORT_FRAME_RATE, 60, or the console's 30 */
+int port_frame_rate(void)
+{
+	static int rate;
+	if (!rate)
+	{
+		char const *v = getenv("HALO2_PORT_FRAME_RATE");
+		rate = v && strcmp(v, "60") == 0 ? 60 : 30;
+	}
+	return rate;
+}
+
 /* D3DDevice_SetVerticalBlankCallback(callback): main_frame_timing_reset, once at
    start-up, with main_vblank_callback (see above); the callback stays
    when the device is released and created again. */
