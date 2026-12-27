@@ -216,12 +216,14 @@ def main():
         for source, executable in (("stub.c", NAME), ("xiso.c", "xiso")):
             run("xcrun", "clang", "-arch", "arm64", "-mmacosx-version-min=" + minimum, "-O2", "-Wall", "-Werror",
                 APP / source, "-o", macos / executable)
+        run("xcrun", "clang", "-arch", "arm64", "-mmacosx-version-min=" + minimum, "-O2", "-Wall", "-Werror", "-fobjc-arc",
+            "-framework", "Cocoa", APP / "options.m", "-o", macos / "options")
         icon(resources / "icon.icns", work)
         with open(app / "Contents/Info.plist", "wb") as destination:
             plistlib.dump(information(minimum), destination)
 
         # Sign the nested libraries and executables before signing the application.
-        for path in libraries + [macos / "loader", macos / "xiso", app]:
+        for path in libraries + [macos / "loader", macos / "xiso", macos / "options", app]:
             run("codesign", "--force", "--sign", "-", path)
         run("codesign", "--verify", "--deep", "--strict", app)
         if output.exists():

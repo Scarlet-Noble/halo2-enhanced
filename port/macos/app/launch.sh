@@ -2,8 +2,10 @@
 # port/macos/app/launch.sh: what "Halo 2 Port.app" does when opened (port/macos/bundle.py puts it in Resources). It asks
 # for the player's own game folder the first time, then runs the loader and tells the player if that fails.
 #   --choose-folder   forget the remembered folder and ask again
+#   --options         show the options window, also where the player has switched it off
 # For tests: HALO2_APP_SUPPORT (another folder for saves and logs), HALO2_APP_CHOOSER and HALO2_APP_MESSAGE (programs
-# in place of the two dialogs), HALO2_APP_LOADER (in place of the loader).
+# in place of the two dialogs), HALO2_APP_OPTIONS (in place of the options window; empty: none), HALO2_APP_LOADER (in
+# place of the loader).
 contents=$(cd "$(dirname "$0")/.." && pwd) || exit 70
 support=${HALO2_APP_SUPPORT:-$HOME/Library/Application Support/Halo 2 Port}
 loader=${HALO2_APP_LOADER:-$contents/MacOS/loader}
@@ -56,7 +58,11 @@ mkdir -p "$support/saves" "$support/logs" || {
     tell_player "Halo 2 Port cannot make its folder: $support"
     exit 1
 }
-[ "${1:-}" = "--choose-folder" ] && rm -f "$remembered"
+ask_options=
+case ${1:-} in
+--choose-folder) rm -f "$remembered" ;;
+--options) ask_options=1 ;;
+esac
 
 folder=
 [ -f "$remembered" ] && folder=$(cat "$remembered")
@@ -130,12 +136,25 @@ if [ ! -f "$options" ]; then
 # HALO2_PORT_WINDOW_PLAYER=
 END
 fi
-# (a file from an earlier version does not name this one yet)
-if ! grep -q HALO2_PORT_FRAME_RATE "$options"; then
-    cat >>"$options" <<'END'
-# 60 pictures a second instead of the Xbox's 30 (games over a network stay at 30):
-# HALO2_PORT_FRAME_RATE=60
-END
+# the options window (options.m), which changes that file. Without one the file counts as it is
+window=${HALO2_APP_OPTIONS-$contents/MacOS/options}
+if [ -n "$window" ] && [ -x "$window" ] &&
+    { [ -n "$ask_options" ] || ! grep -q '^HALO2_PORT_ASK_OPTIONS=0' "$options"; }; then
+    "$window" "$options" 2>>"$support/logs/dialog.log"
+    case $? in
+    0) ;;
+    1) exit 0 ;; # the player quit
+    *) echo "The options window failed; the game starts with the options as they are." >>"$support/logs/dialog.log" ;;
+    esac
+fi
+
+# With the preset "OG Xbox" the game is the console's, whatever else the file says: these settings change its picture or
+# its play and are left out (port/runtime/settings_table.h says why each is a choice of the player's). The wide picture
+# is not among them, as the console had that setting too.
+not_the_consoles=
+if [ "$(sed -n 's/^HALO2_PORT_PRESET=\([a-z]*\).*/\1/p' "$options" | tail -n 1)" = xbox ]; then
+    not_the_consoles=' HALO2_PORT_PICTURE HALO2_PORT_PICTURE_SCALE HALO2_PORT_FRAME_RATE HALO2_PORT_VULKAN_LIGHT
+        HALO2_PORT_SPLIT_SCREEN_DETAIL HALO2_PORT_CAMPAIGN_PLAYERS HALO2_PORT_WINDOW_MOUSE_AIM '
 fi
 cr=$(printf '\r')
 while IFS= read -r line || [ -n "$line" ]; do
@@ -144,6 +163,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     HALO2_PORT_*=*)
         name=${line%%=*}
         case $name in *[!A-Z0-9_]*) continue ;; esac
+        case $not_the_consoles in *[[:space:]]"$name"[[:space:]]*) continue ;; esac
         # the environment's own value counts before the file's
         eval "[ -n \"\${$name+set}\" ]" || export "$name=${line#*=}"
         ;;

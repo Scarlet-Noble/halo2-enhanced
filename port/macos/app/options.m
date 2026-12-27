@@ -1,0 +1,285 @@
+/* port/macos/app/options.m: the options window that launch.sh opens before the game (Contents/MacOS/options).
+
+       options FILE                 shows the window; status 0: play, 1: the player quit
+       options FILE --draw PICTURE  writes a picture of the window (PNG) and shows nothing, for tests
+
+   FILE is options.txt, a NAME=VALUE on each line. Only the lines of the settings in this window are changed, and only
+   when the player presses Play. The preset "OG Xbox" is kept by launch.sh, which then leaves out every setting that
+   would make the game differ from the console's. */
+#import <Cocoa/Cocoa.h>
+
+#define PRESET @"HALO2_PORT_PRESET"
+#define PICTURE @"HALO2_PORT_PICTURE"
+#define FRAME_RATE @"HALO2_PORT_FRAME_RATE"
+#define DETAIL @"HALO2_PORT_SPLIT_SCREEN_DETAIL"
+/* a setting of the console's own, so every preset leaves it to the player */
+#define WIDESCREEN @"HALO2_PORT_WIDESCREEN"
+#define FULL_SCREEN @"HALO2_PORT_WINDOW_FULLSCREEN"
+#define ASK @"HALO2_PORT_ASK_OPTIONS"
+
+enum preset { XBOX, SHARPER, CUSTOM };
+static NSString *const preset_names[] = {@"xbox", @"sharper", @"custom"};
+/* the values of the two lists, in their order. The first is the console's, for which the file has no line */
+static NSString *const pictures[] = {nil, @"1080", @"1440", @"2160"};
+static NSString *const rates[] = {nil, @"60"};
+#define COUNT(list) ((NSInteger)(sizeof(list) / sizeof(*(list))))
+/* what "Sharper" chooses */
+#define SHARPER_PICTURE 2
+#define SHARPER_RATE 1
+
+/* the name a line of the file sets, or nil for a remark or an empty line */
+static NSString *name_of(NSString *line)
+{
+    NSRange equals = [line rangeOfString:@"="];
+    if ([line hasPrefix:@"#"] || equals.location == NSNotFound)
+        return nil;
+    return [line substringToIndex:equals.location];
+}
+
+/* the value of NAME, or nil. The last line of a name counts, as in launch.sh */
+static NSString *value_of(NSArray<NSString *> *lines, NSString *name)
+{
+    NSString *value = nil;
+    for (NSString *line in lines)
+        if ([name_of(line) isEqual:name])
+            value = [[line substringFromIndex:name.length + 1]
+                stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    return value;
+}
+
+/* gives NAME the value VALUE; with nil its lines go */
+static void set_value(NSMutableArray<NSString *> *lines, NSString *name, NSString *value)
+{
+    for (NSUInteger i = lines.count; i-- > 0;)
+        if ([name_of(lines[i]) isEqual:name])
+            [lines removeObjectAtIndex:i];
+    if (value)
+        [lines addObject:[NSString stringWithFormat:@"%@=%@", name, value]];
+}
+
+/* where VALUE stands in LIST; 0, the console's, when it is not there */
+static NSInteger place_of(NSString *value, NSString *const *list, NSInteger count)
+{
+    for (NSInteger i = 1; i < count; ++i)
+        if ([list[i] isEqual:value])
+            return i;
+    return 0;
+}
+
+@interface Options : NSObject <NSApplicationDelegate, NSWindowDelegate>
+@property(copy) NSString *file;
+@property NSMutableArray<NSString *> *lines;
+@property NSWindow *window;
+@property NSSegmentedControl *preset;
+@property NSPopUpButton *picture, *rate;
+@property NSButton *detail, *widescreen, *fullScreen, *ask;
+@property NSTextField *note;
+@end
+
+@implementation Options
+
+- (void)read
+{
+    NSString *text = [NSString stringWithContentsOfFile:self.file encoding:NSUTF8StringEncoding error:NULL] ?: @"";
+    text = [text stringByReplacingOccurrencesOfString:@"\r" withString:@""];
+    self.lines = [[text componentsSeparatedByString:@"\n"] mutableCopy];
+    while ([self.lines.lastObject isEqual:@""])
+        [self.lines removeLastObject];
+
+    [self.picture selectItemAtIndex:place_of(value_of(self.lines, PICTURE), pictures, COUNT(pictures))];
+    [self.rate selectItemAtIndex:place_of(value_of(self.lines, FRAME_RATE), rates, COUNT(rates))];
+    self.detail.state = [value_of(self.lines, DETAIL) isEqual:@"1"];
+    self.widescreen.state = [value_of(self.lines, WIDESCREEN) isEqual:@"1"];
+    self.fullScreen.state = [value_of(self.lines, FULL_SCREEN) isEqual:@"1"];
+    self.ask.state = ![value_of(self.lines, ASK) isEqual:@"0"];
+    if ([value_of(self.lines, PRESET) isEqual:preset_names[XBOX]])
+        [self choose:XBOX];
+    else
+        [self choiceChanged:nil];
+}
+
+- (BOOL)write
+{
+    enum preset chosen = (enum preset)self.preset.selectedSegment;
+    set_value(self.lines, PRESET, preset_names[chosen]);
+    set_value(self.lines, PICTURE, pictures[self.picture.indexOfSelectedItem]);
+    set_value(self.lines, FRAME_RATE, rates[self.rate.indexOfSelectedItem]);
+    set_value(self.lines, DETAIL, self.detail.state ? @"1" : nil);
+    set_value(self.lines, WIDESCREEN, self.widescreen.state ? @"1" : nil);
+    set_value(self.lines, FULL_SCREEN, self.fullScreen.state ? @"1" : nil);
+    set_value(self.lines, ASK, self.ask.state ? nil : @"0");
+    NSString *text = [[self.lines componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"];
+    NSError *error = nil;
+    if ([text writeToFile:self.file atomically:YES encoding:NSUTF8StringEncoding error:&error])
+        return YES;
+    [[NSAlert alertWithError:error] runModal];
+    return NO;
+}
+
+/* sets the choices to what a preset stands for */
+- (void)choose:(enum preset)preset
+{
+    if (preset != CUSTOM) {
+        [self.picture selectItemAtIndex:preset == SHARPER ? SHARPER_PICTURE : 0];
+        [self.rate selectItemAtIndex:preset == SHARPER ? SHARPER_RATE : 0];
+        self.detail.state = NSControlStateValueOff;
+    }
+    self.preset.selectedSegment = preset;
+    self.note.stringValue = preset == XBOX
+        ? @"The game as the Xbox showed it: its picture, its 30 frames a second, its exact shading."
+        : self.picture.indexOfSelectedItem
+        ? @"A larger picture has smoother edges. It is shaded in a faster way, so it can differ slightly from the Xbox. "
+          @"The game's rules and speed stay the same."
+        : @"The game's rules and speed stay the same. Network games run at 30 frames a second.";
+}
+
+- (void)presetChanged:(id)sender
+{
+    [self choose:(enum preset)self.preset.selectedSegment];
+}
+
+/* a choice was made by hand, or read from the file (SENDER is nil): shows which preset that is, if any */
+- (void)choiceChanged:(id)sender
+{
+    NSInteger picture = self.picture.indexOfSelectedItem, rate = self.rate.indexOfSelectedItem;
+    BOOL plain = !self.detail.state;
+    if (plain && !picture && !rate)
+        [self choose:XBOX];
+    else if (plain && picture == SHARPER_PICTURE && rate == SHARPER_RATE)
+        [self choose:SHARPER];
+    else
+        [self choose:CUSTOM];
+}
+
+- (void)play:(id)sender
+{
+    if ([self write])
+        exit(0);
+}
+
+- (void)quit:(id)sender
+{
+    exit(1);
+}
+
+- (void)windowWillClose:(NSNotification *)notification
+{
+    exit(1);
+}
+
+- (NSPopUpButton *)list:(NSArray<NSString *> *)titles
+{
+    NSPopUpButton *list = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    [list addItemsWithTitles:titles];
+    list.target = self;
+    list.action = @selector(choiceChanged:);
+    return list;
+}
+
+- (void)build
+{
+    self.preset = [NSSegmentedControl segmentedControlWithLabels:@[ @"OG Xbox", @"Sharper", @"Custom" ]
+                                                    trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                          target:self
+                                                          action:@selector(presetChanged:)];
+    self.picture = [self list:@[ @"Xbox (640 × 480)", @"1080p (1440 × 1080)", @"1440p (1920 × 1440)", @"4K (2880 × 2160)" ]];
+    self.rate = [self list:@[ @"Xbox (30 a second)", @"60 a second" ]];
+    self.detail = [NSButton checkboxWithTitle:@"Full detail in split screen" target:self action:@selector(choiceChanged:)];
+    self.widescreen = [NSButton checkboxWithTitle:@"Widescreen, 16:9 (the Xbox had this setting too)" target:nil action:nil];
+    self.fullScreen = [NSButton checkboxWithTitle:@"Start in full screen" target:nil action:nil];
+    self.ask = [NSButton checkboxWithTitle:@"Show this window before the game" target:nil action:nil];
+    self.note = [NSTextField wrappingLabelWithString:@""];
+    self.note.textColor = NSColor.secondaryLabelColor;
+    self.note.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+
+    NSButton *play = [NSButton buttonWithTitle:@"Play" target:self action:@selector(play:)];
+    play.keyEquivalent = @"\r";
+    NSButton *quit = [NSButton buttonWithTitle:@"Quit" target:self action:@selector(quit:)];
+    quit.keyEquivalent = @"\033";
+    NSStackView *buttons = [NSStackView stackViewWithViews:@[ quit, play ]];
+
+    NSView *none = NSGridCell.emptyContentView;
+    NSGridView *grid = [NSGridView gridViewWithViews:@[
+        @[ [NSTextField labelWithString:@"Preset:"], self.preset ],
+        @[ [NSTextField labelWithString:@"Picture:"], self.picture ],
+        @[ [NSTextField labelWithString:@"Frames:"], self.rate ],
+        @[ none, self.detail ],
+        @[ none, self.note ],
+        @[ none, self.widescreen ],
+        @[ none, self.fullScreen ],
+        @[ none, self.ask ],
+        @[ none, buttons ],
+    ]];
+    grid.rowSpacing = 12;
+    grid.columnSpacing = 10;
+    grid.rowAlignment = NSGridRowAlignmentFirstBaseline;
+    [grid columnAtIndex:0].xPlacement = NSGridCellPlacementTrailing;
+    [grid cellForView:buttons].xPlacement = NSGridCellPlacementTrailing;
+    grid.translatesAutoresizingMaskIntoConstraints = NO;
+
+    self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 440, 330)
+                                              styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+                                                backing:NSBackingStoreBuffered
+                                                  defer:YES];
+    self.window.title = @"Halo 2 Port";
+    self.window.releasedWhenClosed = NO;
+    NSView *content = self.window.contentView;
+    [content addSubview:grid];
+    [NSLayoutConstraint activateConstraints:@[
+        [grid.topAnchor constraintEqualToAnchor:content.topAnchor constant:20],
+        [grid.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-20],
+        [grid.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:24],
+        [grid.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-24],
+        [self.note.widthAnchor constraintEqualToConstant:310],
+        /* (room for the longest note, so that the window keeps its size) */
+        [self.note.heightAnchor constraintEqualToConstant:44],
+    ]];
+    [self.window setContentSize:content.fittingSize];
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification *)notification
+{
+    [self.window center];
+    self.window.delegate = self;
+    [self.window makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+}
+
+- (BOOL)draw:(NSString *)path
+{
+    NSView *content = self.window.contentView;
+    [content layoutSubtreeIfNeeded];
+    NSBitmapImageRep *picture = [content bitmapImageRepForCachingDisplayInRect:content.bounds];
+    /* (the background is the window's and not the view's) */
+    [NSApp.effectiveAppearance performAsCurrentDrawingAppearance:^{
+      NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:picture];
+      [NSColor.windowBackgroundColor setFill];
+      NSRectFill(content.bounds);
+    }];
+    [content cacheDisplayInRect:content.bounds toBitmapImageRep:picture];
+    return [[picture representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:path atomically:YES];
+}
+
+@end
+
+int main(int argc, char **argv)
+{
+    @autoreleasepool {
+        BOOL draws = argc == 4 && !strcmp(argv[2], "--draw");
+        if (argc != 2 && !draws) {
+            fprintf(stderr, "options: options FILE [--draw PICTURE]\n");
+            return 2;
+        }
+        [NSApplication sharedApplication];
+        Options *options = [Options new];
+        options.file = @(argv[1]);
+        [options build];
+        [options read];
+        if (draws)
+            return [options draw:@(argv[3])] ? 0 : 1;
+        NSApp.activationPolicy = NSApplicationActivationPolicyRegular;
+        NSApp.delegate = options;
+        [NSApp run];
+    }
+    return 1;
+}
