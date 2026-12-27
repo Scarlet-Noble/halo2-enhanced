@@ -296,6 +296,25 @@ static void port_window_frame(struct port_target const *target, int copied)
 		port_window_frame_read(target, number, bytes);
 }
 
+/* With even pictures (port_even_pictures) a frame is handed over at the blank that ends its turn and not when its drawing
+   is done, which comes sooner or later by some milliseconds: port_D3DDevice_Swap calls this after its wait */
+static struct port_target port_hand_over_target;
+static int port_hand_over_due;
+
+void port_target_hand_over(void)
+{
+	if (!port_hand_over_due)
+		return;
+	port_hand_over_due = 0;
+	if (!port_vulkan_on())
+		return;
+	port_stop_begin();
+	port_time_enter(PORT_TIME_FILE);
+	port_window_frame(&port_hand_over_target, 1);
+	port_time_leave();
+	port_stop_end();
+}
+
 /* ---- the present ---- */
 
 /* the devices lost by the end of the last present, and the frames not shown because one was lost in them */
@@ -407,7 +426,11 @@ static void port_target_present_drawn(void)
 	}
 	port_time_enter(PORT_TIME_FILE);
 	port_frame_file(&target, due, copied);
-	port_window_frame(&target, copied);
+	port_hand_over_due = copied && port_vulkan_on() && port_even_pictures();
+	if (port_hand_over_due)
+		port_hand_over_target = target;
+	else
+		port_window_frame(&target, copied);
 	port_time_leave();
 }
 

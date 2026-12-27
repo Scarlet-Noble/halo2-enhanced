@@ -31,6 +31,9 @@
 
 void port_mac_rank_game(void);
 void port_mac_rank_clock(void);
+/* display.c */
+void port_mac_display_begin(void);
+long port_mac_display_nudge(const struct timespec *next, long period);
 int port_mac_yield(void);
 #define sched_yield port_mac_yield
 

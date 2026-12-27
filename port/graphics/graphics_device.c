@@ -18,6 +18,7 @@
 #include "graphics_frames.h"
 #include "graphics_second.h"
 #include "graphics_time.h"
+#include "../window/window.h"
 #include "graphics_passed.h"
 #include "../sound/waits.h"
 #include "../runtime/host_faults.h" /* port_host_fault_stack */
@@ -120,6 +121,25 @@ static int port_stop_blank(long period)
 	return 0;
 }
 
+/* whether each picture is handed to the window at a blank, and the blanks keep step with the display's refreshes, so that
+   every picture stays as long as the next (port/macos/host/display.c): on a Mac with 60 pictures a second in a window that
+   waits for the refresh. HALO2_PORT_EVEN_PICTURES=0 turns it off, 1 on without the others */
+int port_even_pictures(void)
+{
+	static int even = -1;
+	if (even < 0)
+	{
+		even = 0;
+#ifdef __APPLE__
+		{
+			char const *v = getenv("HALO2_PORT_EVEN_PICTURES"), *wait = getenv("HALO2_PORT_WINDOW_VSYNC");
+			even = v && *v ? *v == '1' : port_frame_rate() == 60 && port_window_wanted() && wait && *wait == '1';
+		}
+#endif
+	}
+	return even;
+}
+
 /* the time from one blank to the next, in nanoseconds: the rate the game asked for
    (render_device_create_basic and render_device_configure pass g_video_refresh_rate: 60, or 50 for a 50 Hz
    standard, video_settings_read); 60 when none. Read at every blank, so that a reset to another rate changes
@@ -169,6 +189,8 @@ static void *port_vblank_main(void *unused)
 	port_vblank_stack = port_host_fault_stack();
 #ifdef __APPLE__
 	port_mac_rank_clock();
+	if (port_even_pictures())
+		port_mac_display_begin();
 #endif
 	clock_gettime(CLOCK_MONOTONIC, &next);
 	while (!port_vblank_stopping)
@@ -178,6 +200,10 @@ static void *port_vblank_main(void *unused)
 		int given;
 		port_vblank_missed(&next);
 		next.tv_nsec += period;
+#ifdef __APPLE__
+		if (port_even_pictures())
+			next.tv_nsec += port_mac_display_nudge(&next, period);
+#endif
 		while (next.tv_nsec >= 1000000000L)
 		{
 			next.tv_nsec -= 1000000000L;
@@ -649,6 +675,7 @@ void WINAPI port_D3DDevice_Swap(DWORD flags)
 	port_time_enter(PORT_TIME_PACE);
 	port_present_wait();
 	port_time_leave();
+	port_target_hand_over();
 	port_graphics.swaps++;
 	/* the next frame's own blanks inside the device's calls */
 	__atomic_store_n(&port_stop_given, 0, __ATOMIC_RELAXED);

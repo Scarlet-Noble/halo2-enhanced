@@ -123,6 +123,7 @@ enum port_download_why
 };
 /* a frame ends (D3DDevice_Swap): the back buffer is the frame */
 void port_target_present(void);
+void port_target_hand_over(void);
 /* the device is released: discard all the backend's target images and carried bytes */
 void port_target_forget_all(void);
 /* Discards every active or parked backend image that covers this address, along with its carried bytes.
