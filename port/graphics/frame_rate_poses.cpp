@@ -343,6 +343,33 @@ static void weapons_end(void)
 		}
 }
 
+/* how far the object at the root of the player's unit (a vehicle, or the unit itself) stands from its own place now */
+static bool unit_shift(long user, vector3f *shift)
+{
+	long const player_index = player_get_index(user);
+	long object_index = player_index != NONE ? PLAYER_DATUM_AT(player_index)->unit_index : NONE;
+	long slot;
+	if (object_index == NONE)
+		return false;
+	for (;;)
+	{
+		slot = object_index & 0xffff;
+		if (slot >= g_objects_noted || !object_header(slot)->object)
+			return false;
+		if (object_header(slot)->object->parent_index == NONE)
+			break;
+		object_index = object_header(slot)->object->parent_index;
+	}
+	if (!g_objects[slot].halfway)
+		return false;
+	point3f const &shown = object_nodes(object_header(slot)->object)->position;
+	point3f const &own = ((transform4x3f const *)(g_own + g_objects[slot].at))->position;
+	shift->i = shown.x - own.x;
+	shift->j = shown.y - own.y;
+	shift->k = shown.z - own.z;
+	return true;
+}
+
 /* a cut to another place: more than one unit of the world (3 metres) in a picture, or a turn of some 25 degrees */
 static bool is_a_cut(s_camera_observer_view const &before, s_camera_observer_view const &own)
 {
@@ -350,7 +377,7 @@ static bool is_a_cut(s_camera_observer_view const &before, s_camera_observer_vie
 		dot(before.up, own.up) < 0.9f;
 }
 
-/* A camera is shown as it was a sixtieth of a second before, when the world shown was the
+/* A camera that is not the player's own is shown as it was a sixtieth of a second before, when the world shown was the
    world's. Most move with every picture: that is the last picture's. Some move with the steps, and stood still
    in the last picture: theirs is halfway */
 static void camera_before(s_camera_pose const *pose, bool stepped, s_camera_observer_view *view)
@@ -366,14 +393,18 @@ static void camera_before(s_camera_pose const *pose, bool stepped, s_camera_obse
 	view->vertical_field_of_view = (pose->last.vertical_field_of_view + own.vertical_field_of_view) * 0.5f;
 }
 
+/* the place a camera shows: where it is and looks */
 static bool is_the_same_place(s_camera_observer_view const &a, s_camera_observer_view const &b)
 {
-	return !memcmp(&a.position, &b.position, sizeof(a.position));
+	return !memcmp(&a.position, &b.position, sizeof(a.position)) && !memcmp(&a.forward, &b.forward, sizeof(a.forward));
 }
 
-static bool is_the_same_look(s_camera_observer_view const &a, s_camera_observer_view const &b)
+/* The player's camera looks where the controls turned it with this picture. Its place goes with the world's steps, and by
+   a little with the look too: the eyes are not where the head turns. So the place alone is halfway */
+static void own_camera_before(s_camera_pose const *pose, bool stepped, s_camera_observer_view *view)
 {
-	return !memcmp(&a.forward, &b.forward, sizeof(a.forward));
+	if (stepped && distance_squared(pose->last.position, pose->own.position) <= 1.0f)
+		point_halfway(pose->last.position, pose->own.position, &view->position);
 }
 
 static void cameras_begin(bool stepped)
@@ -385,22 +416,22 @@ static void cameras_begin(bool stepped)
 		long const type = camera_get_view_type(user);
 		bool const follows = pose->known && pose->type == type;
 		pose->own = *view;
-		if (type == _camera_view_first_person || type == _camera_view_following)
+		if (type == _camera_view_first_person)
+			own_camera_before(pose, stepped && follows, view);
+		else if (type == _camera_view_following)
 		{
-			/* the player's: the look is this picture's, at once, and only the place is of the time before */
-			if (follows && distance_squared(pose->last.position, pose->own.position) <= 1.0f)
+			/* it stands around the unit, on the side the look gives: it goes the way the unit goes */
+			vector3f shift;
+			if (stepped && unit_shift(user, &shift))
 			{
-				camera_before(pose, stepped, view);
-				view->forward = pose->own.forward;
-				view->up = pose->own.up;
-				view->vertical_field_of_view = pose->own.vertical_field_of_view;
+				view->position.x += shift.i;
+				view->position.y += shift.j;
+				view->position.z += shift.k;
 			}
 		}
 		else if (follows && !is_a_cut(pose->last, pose->own))
 			camera_before(pose, stepped, view);
-		/* (a player turns the own camera with every picture, also where its place goes with the steps) */
-		pose->stood = follows && is_the_same_place(pose->last, pose->own) && (type == _camera_view_first_person ||
-			type == _camera_view_following || is_the_same_look(pose->last, pose->own));
+		pose->stood = follows && is_the_same_place(pose->last, pose->own);
 		pose->last = pose->own;
 		pose->type = type;
 		pose->known = true;
