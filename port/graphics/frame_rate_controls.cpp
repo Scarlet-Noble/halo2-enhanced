@@ -20,6 +20,7 @@
 #include "player_action.h"
 #include "player_control_action_builder.h"
 #include "player_control_action_submission.h"
+#include "player_control_gamepad_input.h"
 #include "player_control_view.h"
 #include "local_player_lookup.h"
 #include "simulation_view_records.h"
