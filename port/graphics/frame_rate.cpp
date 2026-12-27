@@ -20,6 +20,7 @@
 #include "render_device.h"
 #include "game_state_module_callbacks.h"
 #include "window_manager_events.h"
+#include "window_manager_variables.h"
 
 /* the game's records, whose wholes are in main_frame_timing.cpp */
 struct s_frame_timing
@@ -69,6 +70,20 @@ static short wanted_interval(void)
 	return display;
 }
 
+/* The menus' clock takes the whole milliseconds of each picture (window_manager_update) and loses the rest: 1 in 100 at 30
+   pictures a second and 4 in 100 at 60. This gives back what is lost at 60 */
+static void keep_menu_clock(real seconds)
+{
+	static real lost;
+	real const milliseconds = seconds * 1000.0f;
+	lost += milliseconds - (real)(long)milliseconds;
+	if (lost >= 1.0f)
+	{
+		lost -= 1.0f;
+		g_window_manager_time_ms++;
+	}
+}
+
 real main_time_advance_frame(void)
 {
 	__int64 target = LAST_FRAME_VBLANK_COUNT > g_main_time_wait_end_vblank_count ?
@@ -97,5 +112,7 @@ real main_time_advance_frame(void)
 		g_main_time_last_tick_count.parts.high++;
 	g_main_time_last_tick_count.parts.low = now;
 	g_main_time_last_update_vblank_count = VBLANK_COUNT;
+	if (port_frame_rate() == 60)
+		keep_menu_clock(seconds);
 	return seconds;
 }
