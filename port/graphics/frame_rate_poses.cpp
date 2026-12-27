@@ -32,9 +32,11 @@
 #include "object_datum.h"
 #include "object_tag_definitions.h"
 #include "object_transforms.h"
+#include "player_control_view.h"
 #include "player_datum.h"
 #include "real_math_types.h"
 #include "scratch_pose.h"
+#include "unit_record.h"
 #include "render_model_tag.h"
 #include <math.h>
 #include <string.h>
@@ -211,6 +213,27 @@ static void note_weapons(void)
 		}
 }
 
+/* the points that the players' cameras are held at, before the picture's steps */
+struct s_camera_point
+{
+	long unit_index; /* the unit or its vehicle, NONE: no camera */
+	point3f position;
+};
+static s_camera_point g_camera_points[k_most_users];
+static real const k_most_point_way_squared = 4.0f; /* a longer way in a step: it was put there */
+
+static void note_camera_points(void)
+{
+	for (long user = 0; user < (long)k_most_users; user++)
+	{
+		s_player_control_camera camera;
+		player_control_get_camera(user, &camera);
+		g_camera_points[user].unit_index = camera.unit_index;
+		if (camera.unit_index != NONE)
+			g_camera_points[user].position = camera.position;
+	}
+}
+
 void port_poses_note(void)
 {
 	if (port_frame_rate() != 60 || game_mode_uses_network() || !g_object_headers || !g_first_person_users)
@@ -220,6 +243,7 @@ void port_poses_note(void)
 	}
 	note_objects();
 	note_weapons();
+	note_camera_points();
 	g_noted_at = g_game_time_globals->game_time;
 }
 
@@ -343,31 +367,76 @@ static void weapons_end(void)
 		}
 }
 
-/* how far the object at the root of the player's unit (a vehicle, or the unit itself) stands from its own place now */
-static bool unit_shift(long user, vector3f *shift)
+/* The way back from the point that a player's camera is held at (the eyes, or the middle of a vehicle's mass) to where it
+   stood half a step ago. It is asked for while the objects still have the game's own places */
+static vector3f g_camera_shifts[k_most_users];
+
+static void camera_shifts_begin(void)
 {
-	long const player_index = player_get_index(user);
-	long object_index = player_index != NONE ? PLAYER_DATUM_AT(player_index)->unit_index : NONE;
-	long slot;
-	if (object_index == NONE)
-		return false;
-	for (;;)
+	for (long user = 0; user < (long)k_most_users; user++)
 	{
-		slot = object_index & 0xffff;
-		if (slot >= g_objects_noted || !object_header(slot)->object)
-			return false;
-		if (object_header(slot)->object->parent_index == NONE)
-			break;
-		object_index = object_header(slot)->object->parent_index;
+		s_camera_point const *before = &g_camera_points[user];
+		vector3f *shift = &g_camera_shifts[user];
+		s_player_control_camera now;
+		shift->i = shift->j = shift->k = 0.0f;
+		if (before->unit_index == NONE)
+			continue;
+		player_control_get_camera(user, &now);
+		if (now.unit_index != before->unit_index ||
+			distance_squared(before->position, now.position) > k_most_point_way_squared)
+			continue;
+		shift->i = (before->position.x - now.position.x) * 0.5f;
+		shift->j = (before->position.y - now.position.y) * 0.5f;
+		shift->k = (before->position.z - now.position.z) * 0.5f;
 	}
-	if (!g_objects[slot].halfway)
-		return false;
-	point3f const &shown = object_nodes(object_header(slot)->object)->position;
-	point3f const &own = ((transform4x3f const *)(g_own + g_objects[slot].at))->position;
-	shift->i = shown.x - own.x;
-	shift->j = shown.y - own.y;
-	shift->k = shown.z - own.z;
-	return true;
+}
+
+/* The game finds the place of the camera behind a vehicle by the look's height, on a way it cuts into 1,024 parts
+   (camera_track_find_pitch_time in unit_cameras.cpp). A slow look goes on by less than one part a picture, and then the
+   vehicle hops before a world that turns evenly. This puts the camera where the look is, and not at the nearest part */
+extern void camera_track_sample(s_unit_definition_camera const *camera, real time, point3f *position, vector3f *direction,
+	bool alternate);
+extern real camera_track_find_pitch_time(s_unit_definition_camera const *camera, real angle, bool alternate);
+enum { _unit_alternate_camera_bit = 17 }; /* unit_cameras.cpp's */
+
+static real camera_track_time(s_unit_definition_camera const *camera, real pitch, bool alternate)
+{
+	real lower = 0.0f;
+	real upper = 1.0f;
+	for (long i = 0; i < 20; i++)
+	{
+		real const middle = (lower + upper) * 0.5f;
+		vector3f direction;
+		camera_track_sample(camera, middle, NULL, &direction, alternate);
+		if (pitch > (real)atan2(direction.k, sqrt(direction.i * direction.i + direction.j * direction.j)))
+			lower = middle;
+		else
+			upper = middle;
+	}
+	return (lower + upper) * 0.5f;
+}
+
+static void camera_to_exact_place(long user, s_camera_observer_view *view)
+{
+	s_player_control_camera held;
+	player_control_get_camera(user, &held);
+	real const across = (real)sqrt(view->forward.i * view->forward.i + view->forward.j * view->forward.j);
+	if (held.unit_index == NONE || !held.camera || across < 0.001f)
+		return;
+	s_unit_record const *unit = (s_unit_record const *)object_header(held.unit_index & 0xffff)->object;
+	bool const alternate = (bool)((unit->state_flags >> _unit_alternate_camera_bit) & 1);
+	real const pitch = (real)atan2(view->forward.k, across);
+	vector3f direction;
+	point3f nearest;
+	point3f exact;
+	camera_track_sample(held.camera, camera_track_find_pitch_time(held.camera, pitch, alternate), &nearest, &direction,
+		alternate);
+	camera_track_sample(held.camera, camera_track_time(held.camera, pitch, alternate), &exact, &direction, alternate);
+	real const ahead = (exact.x - nearest.x) / across;
+	real const right = (exact.y - nearest.y) / across;
+	view->position.x += ahead * view->forward.i - right * view->forward.j;
+	view->position.y += ahead * view->forward.j + right * view->forward.i;
+	view->position.z += exact.z - nearest.z;
 }
 
 /* a cut to another place: more than one unit of the world (3 metres) in a picture, or a turn of some 25 degrees */
@@ -420,14 +489,14 @@ static void cameras_begin(bool stepped)
 			own_camera_before(pose, stepped && follows, view);
 		else if (type == _camera_view_following)
 		{
-			/* it stands around the unit, on the side the look gives: it goes the way the unit goes */
-			vector3f shift;
-			if (stepped && unit_shift(user, &shift))
+			/* it stands around the point it is held at, on the side the look gives */
+			if (stepped)
 			{
-				view->position.x += shift.i;
-				view->position.y += shift.j;
-				view->position.z += shift.k;
+				view->position.x += g_camera_shifts[user].i;
+				view->position.y += g_camera_shifts[user].j;
+				view->position.z += g_camera_shifts[user].k;
 			}
+			camera_to_exact_place(user, view);
 		}
 		else if (follows && !is_a_cut(pose->last, pose->own))
 			camera_before(pose, stepped, view);
@@ -452,6 +521,7 @@ void port_poses_begin(void)
 	bool const stepped = g_game_time_globals->game_time == g_noted_at + 1;
 	if (stepped)
 	{
+		camera_shifts_begin();
 		objects_begin();
 		weapons_begin();
 	}

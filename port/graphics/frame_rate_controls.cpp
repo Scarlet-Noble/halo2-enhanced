@@ -32,6 +32,7 @@
 #include "frame_rate_poses.h"
 
 enum { k_local_users = 4 };
+static real const k_half_limit_step = 0.012271847f * 0.5f; /* player_control_view.cpp's k_pitch_limit_step */
 
 /* graphics_device.c: 30 or 60 */
 extern "C" int __cdecl port_frame_rate(void);
@@ -64,6 +65,28 @@ static void add_asked(s_player_action *action, s_asked const *asked)
 		action->offhand_weapon_pressure = asked->offhand_pressure;
 }
 
+static real half_of_limit_step(real before, real now)
+{
+	real const way = now - before;
+	return before + (way > k_half_limit_step ? k_half_limit_step : way < -k_half_limit_step ? -k_half_limit_step : way);
+}
+
+/* The view's limits up and down go to a seat's by a small step a picture. With 60 pictures the step is half as long, and
+   a view that a limit pushes moves evenly */
+static void ease_pitch_limits(s_player_control_action_state const &before, s_player_control_action_state *state,
+	s_player_action *action)
+{
+	real const lowest = state->minimum_pitch;
+	real const highest = state->maximum_pitch;
+	state->minimum_pitch = half_of_limit_step(before.minimum_pitch, lowest);
+	state->maximum_pitch = half_of_limit_step(before.maximum_pitch, highest);
+	if (state->facing.pitch == lowest && state->minimum_pitch < lowest)
+		state->facing.pitch = state->minimum_pitch;
+	else if (state->facing.pitch == highest && state->maximum_pitch > highest)
+		state->facing.pitch = state->maximum_pitch;
+	action->facing_pitch = state->facing.pitch;
+}
+
 static void build_action_at_60(long user_index, long player_index, real frame_seconds, real elapsed_seconds, bool between,
 	s_player_action *action)
 {
@@ -82,12 +105,9 @@ static void build_action_at_60(long user_index, long player_index, real frame_se
 			state->zoom_hold_frame_count = before.zoom_hold_frame_count;
 		if (state->recenter_frame_count == before.recenter_frame_count + 1)
 			state->recenter_frame_count = before.recenter_frame_count;
-		if (state->unit_index == before.unit_index)
-		{
-			state->minimum_pitch = before.minimum_pitch;
-			state->maximum_pitch = before.maximum_pitch;
-		}
 	}
+	if (state->unit_index == before.unit_index)
+		ease_pitch_limits(before, state, action);
 
 	if (between && (g_asked_mask >> user_index) & 1)
 		add_asked(action, &g_asked[user_index]);
