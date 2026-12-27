@@ -108,7 +108,13 @@ static void port_vk_light_choose(void)
 	int tiles = 0;
 	uint32_t k;
 	char const *const scale = getenv("HALO2_PORT_PICTURE_SCALE");
-	port_vk_scale = scale && *scale >= '2' && *scale <= '4' && !scale[1] ? *scale - '0' : 1;
+	char const *const lines = getenv("HALO2_PORT_PICTURE");
+	/* (a scale by itself is for tests. A larger picture is drawn larger than it is shown, which smooths its edges) */
+	port_vk_picture_lines = lines && (!strcmp(lines, "1080") || !strcmp(lines, "1440") || !strcmp(lines, "2160")) ?
+		(DWORD)atoi(lines) : 0;
+	port_vk_scale = scale && *scale >= '2' && *scale <= '6' && !scale[1] ? *scale - '0' :
+		port_vk_picture_lines == 1080 ? 4 : port_vk_picture_lines ? 6 : 1;
+	port_vk_half = port_vk_scale > 4 ? PORT_VK_HALF_LARGE : PORT_HOST_VIEWPORT_HALF;
 	port_shader_scaled_told(port_vk_scale > 1);
 	memset(&has, 0, sizeof(has));
 	vkGetPhysicalDeviceFeatures(port_vk_physical, &has);
@@ -116,11 +122,12 @@ static void port_vk_light_choose(void)
 	for (k = 0; k < memory.memoryTypeCount; k++)
 		tiles |= (memory.memoryTypes[k].propertyFlags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) != 0;
 	port_vk_light = asked && (*asked == '0' || *asked == '1') && !asked[1] ? *asked == '1' :
-		tiles && narrow && !has.words[PORT_VK_FEATURE_SHADER_INT64];
+		port_vk_picture_lines || (tiles && narrow && !has.words[PORT_VK_FEATURE_SHADER_INT64]);
 	port_vk_slants = port_vk_light && has.words[PORT_VK_FEATURE_SAMPLER_ANISOTROPY];
 	port_vk_clamps = port_vk_light && has.words[PORT_VK_FEATURE_DEPTH_CLAMP];
 	if (port_vk_light)
 		port_graphics_note(asked ? "graphics: the lighter way of shading, as HALO2_PORT_VULKAN_LIGHT asks" :
+			port_vk_picture_lines ? "graphics: the lighter way of shading, for a larger picture (HALO2_PORT_PICTURE)" :
 			"graphics: the lighter way of shading, for a phone's small chip (HALO2_PORT_VULKAN_LIGHT=0: the exact one)");
 }
 

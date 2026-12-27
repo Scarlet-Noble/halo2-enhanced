@@ -376,7 +376,7 @@ PORT_VK_WIDE int port_vk_wide_past(struct port_vk_recording const *draw, struct 
 PORT_VK_WIDE void port_vk_wide_corners(struct port_vk_corners const *from, struct port_vk_wide const *t, float *out)
 {
 	__m128 const half = _mm_set1_ps(0.5f), step = _mm_set1_ps(1.0f / (float)PORT_RASTER_STEP), w = from->w;
-	__m128 const scale = _mm_set1_ps(1.0f / (float)PORT_HOST_VIEWPORT_HALF);
+	__m128 const scale = _mm_set1_ps(1.0f / (float)port_vk_half);
 	__m128 const sx = _mm_cvtepi32_ps(t->step_x), sy = _mm_cvtepi32_ps(t->step_y);
 	__m128 x = _mm_mul_ps(_mm_mul_ps(_mm_add_ps(_mm_mul_ps(sx, step), half), scale), w);
 	__m128 y = _mm_mul_ps(_mm_mul_ps(_mm_add_ps(_mm_mul_ps(sy, step), half), scale), w);

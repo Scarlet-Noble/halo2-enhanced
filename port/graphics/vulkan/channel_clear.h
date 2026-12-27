@@ -15,7 +15,7 @@ static unsigned long port_vk_clear_some_count;   /* those done, for the notes */
 static VkDeviceSize port_vk_clear_corners(DWORD x, DWORD y, DWORD width, DWORD height, D3DCOLOR color)
 {
 	static unsigned char const right[6] = { 0, 1, 1, 0, 1, 0 }, below[6] = { 0, 0, 1, 0, 1, 1 };
-	float const scale = 1.0f / (float)PORT_HOST_VIEWPORT_HALF;
+	float const scale = 1.0f / (float)port_vk_half;
 	size_t const at = PORT_VK_PART * PORT_VULKAN_VERTEX_BYTES + port_vk_vertex_used;
 	float *corner = port_vk_vertex_floats + at / sizeof(float);
 	int i;
@@ -58,7 +58,7 @@ int port_vulkan_clear_some(struct port_target const *target, DWORD x, DWORD y, D
 		(port_vk_vertex_limit() - port_vk_vertex_used >= PORT_VK_CLEAR_CORNER_BYTES ||
 			(port_vk_ring_turn() && port_vk_begin())))
 	{
-		float const half = (float)PORT_HOST_VIEWPORT_HALF * (float)image->scale;
+		float const half = (float)port_vk_half * (float)image->scale;
 		/* centred on the window's corner: the scale is the half size, the
 		   offset 0 */
 		VkViewport const view = { -half, -half, 2.0f * half, 2.0f * half, 0.0f, 1.0f };

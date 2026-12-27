@@ -30,6 +30,13 @@ static void port_vk_image_destroy(struct port_vulkan_image *image)
 		free(image->plain);
 		image->plain = NULL;
 	}
+	for (i = 0; i < 2; i++)
+		if (image->between[i])
+		{
+			port_vk_image_destroy(image->between[i]);
+			free(image->between[i]);
+			image->between[i] = NULL;
+		}
 	if (image->framebuffer)
 		vkDestroyFramebuffer(port_vk_device, image->framebuffer, NULL);
 	if (image->both_framebuffer)
@@ -514,8 +521,8 @@ static int port_vk_upload_changes(struct port_vulkan_image *image)
    backend works on the image and when the frame is presented */
 static int port_vk_stencils_join(struct port_vulkan_image *depth);
 
-/* one image over the other, whatever their scales */
-static void port_vk_scale_copy(struct port_vulkan_image *from, struct port_vulkan_image *to)
+/* one image over the other, whatever their scales. Colours are averaged right where TO is half as large as FROM or more */
+static void port_vk_scale_step(struct port_vulkan_image *from, struct port_vulkan_image *to)
 {
 	VkImageBlit blit;
 	port_vk_layout(from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -536,6 +543,45 @@ static void port_vk_scale_copy(struct port_vulkan_image *from, struct port_vulka
 	vkCmdBlitImage(port_vk_commands, from->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to->image,
 		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, !from->depth && from->scale > to->scale ? VK_FILTER_LINEAR :
 		VK_FILTER_NEAREST);
+}
+
+/* an image that pictures are only copied to and from, of the console's shape or another; NULL when there is no memory */
+static struct port_vulkan_image *port_vk_copy_image(DWORD width, DWORD height, int scale)
+{
+	struct port_vulkan_image *made = calloc(1, sizeof(*made));
+	if (!made)
+		return NULL;
+	made->used = 1;
+	made->width = width;
+	made->height = height;
+	made->pitch = width * 4;
+	made->scale = scale;
+	made->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+	if (port_vk_image_picture(made, VK_FORMAT_B8G8R8A8_UNORM))
+		return made;
+	port_vk_image_destroy(made);
+	free(made);
+	return NULL;
+}
+
+/* The linear filter reads four pixels for one. So a picture more than twice as large goes down in steps, each to half
+   the size or more: 6, 3, 2, 1. Depths are no colours to average, and one of them is taken */
+static int port_vk_scale_copy(struct port_vulkan_image *from, struct port_vulkan_image *to)
+{
+	struct port_vulkan_image *const large = from;
+	int k;
+	for (k = 0; k < 2 && !from->depth && from->height * from->scale > 2 * to->height * to->scale; k++)
+	{
+		struct port_vulkan_image *next = large->between[k];
+		if (!next)
+			next = large->between[k] = port_vk_copy_image(from->width, from->height, (from->scale + 1) / 2);
+		if (!next || !port_vk_begin())
+			return 0;
+		port_vk_scale_step(from, next);
+		from = next;
+	}
+	port_vk_scale_step(from, to);
+	return 1;
 }
 
 /* the image of the console's size that goes with a larger one, not filled; NULL when there is no memory for it */
@@ -574,7 +620,8 @@ static struct port_vulkan_image *port_vk_plain_now(struct port_vulkan_image *ima
 	plain->over_w = image->over_w;
 	if (image->plain_changes != image->changes)
 	{
-		port_vk_scale_copy(image, plain);
+		if (!port_vk_scale_copy(image, plain))
+			return NULL;
 		plain->memory_newer = 0;
 		image->plain_changes = image->changes;
 		port_vk_plain_made++;
@@ -594,7 +641,8 @@ static int port_vk_bring_memory(struct port_vulkan_image *image)
 		plain->over_w = image->over_w;
 		if (!port_vk_bring_memory(plain) || !port_vk_begin())
 			return 0;
-		port_vk_scale_copy(plain, image);
+		if (!port_vk_scale_copy(plain, image))
+			return 0;
 		image->memory_newer = 0;
 		image->plain_changes = image->changes;
 		return 1;

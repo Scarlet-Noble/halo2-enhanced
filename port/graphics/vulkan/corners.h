@@ -313,7 +313,7 @@ static void port_vk_one_steps(struct port_triangle const *triangle, struct port_
    what it takes for the planes */
 static void port_vk_one_corner(struct port_triangle const *triangle, struct port_vk_one const *one, int i, float *corner)
 {
-	float const scale = 1.0f / (float)PORT_HOST_VIEWPORT_HALF;     /* (port_vk_draw_set's viewport) */
+	float const scale = 1.0f / (float)port_vk_half;     /* (port_vk_draw_set's viewport) */
 	float const w = one->even ? 1.0f : triangle->w[i];
 	float x = triangle->x[i], y = triangle->y[i];
 	if (!one->even)

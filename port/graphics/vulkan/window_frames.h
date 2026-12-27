@@ -82,14 +82,30 @@ int port_vulkan_window_ready(void)
 /* the copy of a colour image into a free window buffer (made, or made
    larger, when first needed), recorded into the current command buffer;
    1 when recorded */
+static struct port_vulkan_image *port_vk_window_image;   /* the picture in the size asked for */
+
+/* a larger picture in the size that was asked for, or itself */
+static struct port_vulkan_image *port_vk_window_sized(struct port_vulkan_image *image)
+{
+	DWORD const lines = port_vk_picture_lines;
+	if (image->scale == 1 || !lines || lines == image->height * image->scale)
+		return image;
+	if (!port_vk_window_image)
+		port_vk_window_image = port_vk_copy_image(lines * image->width / image->height, lines, 1);
+	return port_vk_window_image && port_vk_begin() && port_vk_scale_copy(image, port_vk_window_image) ?
+		port_vk_window_image : image;
+}
+
 static int port_vk_window_record(struct port_vulkan_image *image, struct port_target const *target, unsigned long frame)
 {
 	struct port_vk_window_copy *copy = NULL;
-	VkDeviceSize size = (VkDeviceSize)image->width * image->height * 4 * image->scale * image->scale;
+	VkDeviceSize size;
 	VkBufferImageCopy region;
 	int k;
 	if (image->depth || image->swizzled)
 		return 0;
+	image = port_vk_window_sized(image);
+	size = (VkDeviceSize)image->width * image->height * 4 * image->scale * image->scale;
 	/* a buffer the window has had its frame from, or never used (a copy
 	   handed on or passed over was finished, so nothing still writes it);
 	   with none, the oldest frame not handed on is let go, once finished */
