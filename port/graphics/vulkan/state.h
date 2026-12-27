@@ -72,6 +72,9 @@ static VkQueryPool port_vk_query_pool;
 static uint64_t port_vk_query_used;        /* the queries made: number n (0, 1, ...) is the pool's n % PORT_VULKAN_QUERIES */
 static uint64_t port_vk_query_reset;       /* those before this number are reset, or used since */
 static unsigned long port_vk_query_serial[PORT_VULKAN_QUERIES];
+static unsigned char port_vk_query_scale[PORT_VULKAN_QUERIES];   /* the scale of the image it counted in */
+static int port_vk_scale = 1;          /* HALO2_PORT_PICTURE_SCALE */
+static int port_vk_drawing_scale = 1;  /* the scale of the target of the draw being made */
 /* each query's submission (port_vk_submitted's number of the
    commands that hold it), and how many of the queries are read already
    (port_vulkan_queries_look reads them as their commands finish) */
@@ -250,6 +253,11 @@ struct port_vulkan_image
 	struct port_vulkan_image *stencils;
 	int stencils_apart;
 	int stencil_bytes;                   /* it is such an image: a byte a pixel, in no table */
+	/* the picture drawn larger (HALO2_PORT_PICTURE_SCALE): the image has SCALE by SCALE pixels for one of the console's.
+	   All sizes here stay the console's. PLAIN is the image as the console has it, made when something needs it so */
+	int scale;
+	struct port_vulkan_image *plain;
+	unsigned long plain_changes;         /* the stamp of the image that PLAIN was made at */
 };
 static unsigned long port_vk_change_clock;
 /* the images of targets: a level has some 8 at a time, and those of targets that

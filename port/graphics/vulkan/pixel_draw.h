@@ -212,6 +212,13 @@ static int port_vk_draw_targets(struct port_vk_draw *draw)
 		(reason = draw->stencils ? port_vk_draw_stencils(draw) : port_vk_draw_depth(draw)) != 0)
 		return reason;
 	draw->drawn = draw->depth_only ? draw->depth : draw->image;
+	if (draw->image && draw->depth && draw->image->scale != draw->depth->scale)
+	{
+		static unsigned long said;
+		if (said++ < 20)
+			port_graphics_note("graphics: CHECK: a target of another scale than its depth buffer");
+		return PORT_VKP_DEPTH;
+	}
 	if (!draw->drawn || (draw->image && !port_vk_bring_memory(draw->image)) ||
 		(draw->depth && !port_vk_bring_memory(draw->depth)) ||
 		(pixel->stencil && !port_vk_stencils_join(draw->depth)))
@@ -235,7 +242,8 @@ static void port_vk_draw_set(struct port_vk_draw const *draw, VkRect2D const *sc
 	   new corners there, which the software path does not. No triangle
 	   reaches that far, as both paths' were cut at the guard lines, a pixel
 	   inside it. It is the same at every draw, so the scissor alone tells */
-	float const half = (float)PORT_HOST_VIEWPORT_HALF;
+	int const scale = draw->drawn->scale;
+	float const half = (float)PORT_HOST_VIEWPORT_HALF * (float)scale;
 	VkViewport const view = { -half, -half, 2.0f * half, 2.0f * half, 0.0f, 1.0f };
 	if (!port_vk_kept_state.pipeline_set || port_vk_kept_state.pipeline != draw->pipeline)
 	{
@@ -244,11 +252,12 @@ static void port_vk_draw_set(struct port_vk_draw const *draw, VkRect2D const *sc
 		port_vk_kept_state.pipeline_set = 1;
 		port_vk_kept_state.blend_set = 0;
 	}
-	if (!port_vk_kept_state.view_set || memcmp(&port_vk_kept_state.scissor, scissor, sizeof(*scissor)) != 0)
+	if (!port_vk_kept_state.view_set || port_vk_kept_state.scale != scale || memcmp(&port_vk_kept_state.scissor, scissor, sizeof(*scissor)) != 0)
 	{
 		vkCmdSetViewport(port_vk_commands, 0, 1, &view);
 		vkCmdSetScissor(port_vk_commands, 0, 1, scissor);
 		port_vk_kept_state.scissor = *scissor;
+		port_vk_kept_state.scale = scale;
 		port_vk_kept_state.view_set = 1;
 	}
 	if (!port_vk_kept_state.blend_set ||
@@ -317,6 +326,8 @@ static void port_vk_draw_command(struct port_vk_draw const *draw, VkRect2D const
 	uint32_t first_vertex, uint32_t count)
 {
 	int const query = port_vk_query_reserve(draw->serial);
+	if (query >= 0)
+		port_vk_query_scale[query] = (unsigned char)draw->drawn->scale;
 	int stage;
 	port_vk_pass_on(draw->image, draw->depth);
 	port_vk_held_give();
@@ -354,7 +365,8 @@ static int port_vk_draw_some(struct port_vk_draw const *draw, struct port_vk_rec
 	size_t const room = at < limit ? (limit - at) / triangle_bytes / (port_vk_light ? 2 : 1) : 0;
 	unsigned const some = draw->count - first > room ? (unsigned)room : draw->count - first;
 	uint32_t const first_vertex = (uint32_t)(3 * (at / triangle_bytes));
-	VkRect2D const scissor = { { (int32_t)draw->x0, (int32_t)draw->y0 }, { draw->x1 - draw->x0, draw->y1 - draw->y0 } };
+	VkRect2D const scissor = port_vk_scaled((VkRect2D){ { (int32_t)draw->x0, (int32_t)draw->y0 },
+		{ draw->x1 - draw->x0, draw->y1 - draw->y0 } }, draw->drawn->scale);
 	VkDescriptorSet set;
 	unsigned written;
 	int merged;
@@ -433,6 +445,22 @@ static int port_vk_draw_done(struct port_vk_draw *draw, DWORD mask)
 	port_time_enter(PORT_TIME_RECORD);
 	pthread_mutex_lock(&port_vulkan_lock);
 	port_vk_draw_now = ++draws;
+	port_vk_drawing_scale = port_vk_scale > 1 ? port_vk_scale_of(draw->target) : 1;
+	if (port_vk_drawing_scale > 1 && !port_vk_light)   /* (the lighter way's levels are the card's, by its own pixels) */
+	{
+		static struct port_pixel_state sharper;
+		int stage;
+		for (stage = 0; stage < PORT_TEXTURE_STAGES; stage++)
+			if (draw->pixel->samplers[stage].on && draw->pixel->samplers[stage].mip_reads)
+			{
+				if (draw->pixel != &sharper)
+				{
+					sharper = *draw->pixel;
+					draw->pixel = &sharper;
+				}
+				sharper.samplers[stage].lod_bias -= log2f((float)port_vk_scale);
+			}
+	}
 	draw->stencils = port_vulkan_state > 0 && port_vk_draw_covers(draw);
 	if (port_vk_fixed_state < 0)
 		port_vk_fixed_state_read();

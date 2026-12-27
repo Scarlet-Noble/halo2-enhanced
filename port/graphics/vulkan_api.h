@@ -766,6 +766,14 @@ typedef struct VkImageCopy
 	VkExtent3D extent;
 } VkImageCopy;
 
+typedef struct VkImageBlit
+{
+	VkImageSubresourceLayers srcSubresource;
+	VkOffset3D srcOffsets[2];
+	VkImageSubresourceLayers dstSubresource;
+	VkOffset3D dstOffsets[2];
+} VkImageBlit;
+
 /* what has to be done before what: for all memory, and for one image, whose
    layout it may change */
 typedef struct VkMemoryBarrier
@@ -1291,6 +1299,7 @@ typedef struct VkQueryPoolCreateInfo
 	X(vkCmdCopyBufferToImage, void, (VkCommandBuffer, VkBuffer, VkImage, uint32_t, uint32_t, const VkBufferImageCopy *)) \
 	X(vkCmdCopyImageToBuffer, void, (VkCommandBuffer, VkImage, uint32_t, VkBuffer, uint32_t, const VkBufferImageCopy *)) \
 	X(vkCmdCopyImage, void, (VkCommandBuffer, VkImage, uint32_t, VkImage, uint32_t, uint32_t, const VkImageCopy *)) \
+	X(vkCmdBlitImage, void, (VkCommandBuffer, VkImage, uint32_t, VkImage, uint32_t, uint32_t, const VkImageBlit *, uint32_t)) \
 	X(vkCmdCopyBuffer, void, (VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy *)) \
 	X(vkCreateComputePipelines, VkResult, (VkDevice, VkPipelineCache, uint32_t, const VkComputePipelineCreateInfo *, \
 		const void *, VkPipeline *)) \

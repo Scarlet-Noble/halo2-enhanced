@@ -189,7 +189,7 @@ uint32_t port_shader_weigh(struct port_fragment *f, uint32_t loaded[PORT_FRAGMEN
 	struct port_spirv *s = &f->s;
 	struct port_weighing g;
 	uint32_t place = port_load(s, s->t_vec4, frag_coord), half = port_const_f(s, 0.5f);
-	uint32_t column = port_sub(s, port_extract(s, place, 0), half), row = port_sub(s, port_extract(s, place, 1), half);
+	uint32_t column = port_shader_place(f, place, 0), row = port_shader_place(f, place, 1);
 	uint32_t x[3], y[3], fx[3], fy[3], corner_vectors = port_const_index(s, PORT_PIXEL_CORNER_FLOATS / 4);
 	uint32_t before[3][PORT_PIXEL_CORNER_FLOATS / 4];
 	uint32_t by_w = port_new_id(s), by_plane = port_new_id(s), merged = port_new_id(s);

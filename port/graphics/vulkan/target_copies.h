@@ -22,7 +22,7 @@ static struct port_vulkan_texture *port_vk_copy_kept(struct port_sampler const *
 	{
 		struct port_vulkan_texture *texture = &port_vk_textures[i];
 		if (texture->used && texture->format == s->format && texture->width == held->width &&
-			texture->height == held->height && texture->levels == (kind == PORT_VK_COPY_LEVELS ? s->mip_levels : 1) &&
+			texture->height == held->height && (texture->scale > 1 ? texture->scale : 1) == held->scale && texture->levels == (kind == PORT_VK_COPY_LEVELS ? s->mip_levels : 1) &&
 			(kind <= PORT_VK_COPY_LEVELS ? texture->snapshot : texture->depth_copy) &&
 			(kind == PORT_VK_COPY_TARGET || texture->snapshot_of == held))
 			return texture;
@@ -39,7 +39,7 @@ static struct port_vulkan_texture *port_vk_copy_make(struct port_sampler const *
 	enum { base_bytes_per_pixel = 4, bytes_per_pixel_with_mips = 6 };
 	DWORD const levels = kind == PORT_VK_COPY_LEVELS ? s->mip_levels : 1;
 	size_t const estimate = levels > 1 ? bytes_per_pixel_with_mips : base_bytes_per_pixel;
-	struct port_vulkan_texture *texture = port_vk_texture_room((size_t)held->width * held->height * estimate, draw);
+	struct port_vulkan_texture *texture = port_vk_texture_room((size_t)held->width * held->height * held->scale * held->scale * estimate, draw);
 	VkImageCreateInfo image_info;
 	VkImageViewCreateInfo view_info;
 	VkMemoryRequirements requirements;
@@ -50,8 +50,8 @@ static struct port_vulkan_texture *port_vk_copy_make(struct port_sampler const *
 	image_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
 	image_info.imageType = VK_IMAGE_TYPE_2D;
 	image_info.format = kind == PORT_VK_COPY_RAW ? VK_FORMAT_R32_SFLOAT : VK_FORMAT_B8G8R8A8_UNORM;
-	image_info.extent.width = held->width;
-	image_info.extent.height = held->height;
+	image_info.extent.width = held->width * held->scale;
+	image_info.extent.height = held->height * held->scale;
 	image_info.extent.depth = 1;
 	image_info.mipLevels = levels;
 	image_info.arrayLayers = 1;
@@ -98,6 +98,7 @@ static struct port_vulkan_texture *port_vk_copy_make(struct port_sampler const *
 	texture->width = held->width;
 	texture->height = held->height;
 	texture->levels = levels;
+	texture->scale = held->scale;
 	texture->layers = 1;
 	texture->layout = VK_IMAGE_LAYOUT_UNDEFINED;
 	texture->bytes = (size_t)requirements.size;
@@ -133,8 +134,8 @@ static void port_vk_copy_level(struct port_vulkan_image *image, struct port_vulk
 	region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	region.dstSubresource.mipLevel = level;
 	region.dstSubresource.layerCount = 1;
-	region.extent.width = image->width;
-	region.extent.height = image->height;
+	region.extent.width = image->width * image->scale;
+	region.extent.height = image->height * image->scale;
 	region.extent.depth = 1;
 	port_time_count(PORT_COUNT_COPIES);
 	port_vk_close_pass();

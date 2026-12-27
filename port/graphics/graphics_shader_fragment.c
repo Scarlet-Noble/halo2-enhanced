@@ -106,6 +106,36 @@ void port_shader_nearest_told(int on)
 	port_shader_nearest = on != 0;
 }
 
+static int port_shader_scaled_on;
+
+void port_shader_scaled_told(int on)
+{
+	port_shader_scaled_on = on != 0;
+}
+
+int port_shader_scaled(void)
+{
+	return port_shader_scaled_on;
+}
+
+uint32_t port_shader_scale_part(struct port_fragment *f, int vector, int part)
+{
+	struct port_spirv *s = &f->s;
+	uint32_t pointer = port_new_id(s);
+	PORT_OP(s, &s->code, OP_ACCESS, s->p_uniform_vec4, pointer, f->uniform, port_const_index(s, f->key->stipple ? 2 : 1),
+		port_const_index(s, vector));
+	return port_extract(s, port_load(s, s->t_vec4, pointer), part);
+}
+
+uint32_t port_shader_place(struct port_fragment *f, uint32_t place, int axis)
+{
+	struct port_spirv *s = &f->s;
+	uint32_t at = port_extract(s, place, axis);
+	if (port_shader_scaled_on)
+		at = port_mul(s, at, port_shader_scale_part(f, 0, 0));
+	return port_sub(s, at, port_const_f(s, 0.5f));
+}
+
 /* Return the id of the pixel's 24-bit depth as a float rounded to a whole number in [0, 16777215].
    Subtract half a pixel from FragCoord to get the column and row used by graphics_raster.c.
 
@@ -118,8 +148,8 @@ static uint32_t port_shader_depth_word(struct port_fragment *f, uint32_t loaded[
 	struct port_spirv *s = &f->s;
 	uint32_t zero = port_const_f(s, 0.0f), depth, whole, maximum;
 	uint32_t place = port_load(s, s->t_vec4, frag_coord);
-	uint32_t column = port_sub(s, port_extract(s, place, 0), port_const_f(s, 0.5f));
-	uint32_t row = port_sub(s, port_extract(s, place, 1), port_const_f(s, 0.5f));
+	uint32_t column = port_shader_place(f, place, 0);
+	uint32_t row = port_shader_place(f, place, 1);
 	if (f->key->depth == 2)
 	{
 		uint32_t across = port_mul(s, loaded[7][1], port_sub(s, column, loaded[7][3]));
@@ -155,9 +185,11 @@ uint32_t port_shader_stipple(struct port_fragment *f, uint32_t frag_coord)
 	struct port_spirv *s = &f->s;
 	uint32_t place = port_load(s, s->t_vec4, frag_coord), half = port_const_f(s, 0.5f), low = port_const_index(s, 31);
 	uint32_t column = port_binary_int(s, OP_BITWISE_AND,
-		port_to_whole_small(s, port_sub(s, port_extract(s, place, 0), half)), low);
+		port_to_whole_small(s, port_shader_scaled_on ? port_mul(s, port_extract(s, place, 0), port_shader_scale_part(f, 0, 0)) :
+			port_sub(s, port_extract(s, place, 0), half)), low);
 	uint32_t row = port_binary_int(s, OP_BITWISE_AND,
-		port_to_whole_small(s, port_sub(s, port_extract(s, place, 1), half)), low);
+		port_to_whole_small(s, port_shader_scaled_on ? port_mul(s, port_extract(s, place, 1), port_shader_scale_part(f, 0, 0)) :
+			port_sub(s, port_extract(s, place, 1), half)), low);
 	uint32_t pointer = port_new_id(s), word;
 	PORT_OP(s, &s->code, OP_ACCESS, f->p_uniform_int, pointer, f->uniform, port_const_index(s, 1),
 		port_binary_int(s, OP_SHIFT_RIGHT_LOGICAL, row, port_const_index(s, 2)),
@@ -262,10 +294,17 @@ void port_fragment_uniforms(struct port_fragment *f)
 {
 	struct port_shader_key const *key = f->key;
 	struct port_spirv *s = &f->s;
-	uint32_t t_struct, t_array, p_struct;
+	uint32_t t_struct, t_array, p_struct, t_scale = 0;
 	t_array = port_new_id(s);
 	PORT_OP(s, &s->globals, OP_ARRAY, t_array, s->t_vec4, port_const_i(s, PORT_U_VECTORS));
 	t_struct = port_new_id(s);
+	if (port_shader_scaled_on)
+	{
+		t_scale = port_new_id(s);
+		PORT_OP(s, &s->globals, OP_ARRAY, t_scale, s->t_vec4, port_const_index(s, PORT_U_SCALE_VECTORS));
+		PORT_OP(s, &s->notes, OP_DECORATE, t_scale, DECORATION_ARRAY_STRIDE, 16);
+		PORT_OP(s, &s->notes, OP_MEMBER_DECORATE, t_struct, key->stipple ? 2 : 1, DECORATION_OFFSET, 16 * PORT_U_SCALE);
+	}
 	if (key->stipple)
 	{
 		/* and the pattern's rows after them, as whole numbers */
@@ -274,11 +313,16 @@ void port_fragment_uniforms(struct port_fragment *f)
 		PORT_OP(s, &s->globals, OP_VECTOR, t_vector, s->t_int, 4);
 		PORT_OP(s, &s->globals, OP_ARRAY, t_rows, t_vector, port_const_index(s, PORT_U_STIPPLE_VECTORS));
 		PORT_OP(s, &s->notes, OP_DECORATE, t_rows, DECORATION_ARRAY_STRIDE, 16);
-		PORT_OP(s, &s->globals, OP_STRUCT, t_struct, t_array, t_rows);
+		if (t_scale)
+			PORT_OP(s, &s->globals, OP_STRUCT, t_struct, t_array, t_rows, t_scale);
+		else
+			PORT_OP(s, &s->globals, OP_STRUCT, t_struct, t_array, t_rows);
 		PORT_OP(s, &s->notes, OP_MEMBER_DECORATE, t_struct, 1, DECORATION_OFFSET, 16 * PORT_U_STIPPLE);
 		f->p_uniform_int = port_new_id(s);
 		PORT_OP(s, &s->globals, OP_POINTER, f->p_uniform_int, STORAGE_UNIFORM, s->t_int);
 	}
+	else if (t_scale)
+		PORT_OP(s, &s->globals, OP_STRUCT, t_struct, t_array, t_scale);
 	else
 		PORT_OP(s, &s->globals, OP_STRUCT, t_struct, t_array);
 	p_struct = port_new_id(s);

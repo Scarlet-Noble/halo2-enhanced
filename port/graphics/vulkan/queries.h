@@ -134,6 +134,7 @@ static int port_vk_query_reserve(unsigned long serial)
 	}
 	query = (int)(port_vk_query_used++ % PORT_VULKAN_QUERIES);
 	port_vk_query_serial[query] = serial;
+	port_vk_query_scale[query] = 1;
 	port_vk_query_number[query] = port_vk_submitted + 1;
 	port_visibility_query_made(serial);
 	return query;
@@ -179,7 +180,9 @@ static void port_vk_queries_read_to(uint64_t end)
 			continue;
 		}
 		for (i = 0; i < span.count; i++)
-			port_visibility_query_read(port_vk_query_serial[span.first + i], (unsigned long)results[i]);
+			port_visibility_query_read(port_vk_query_serial[span.first + i], (unsigned long)((results[i] +
+				(uint64_t)port_vk_query_scale[span.first + i] * port_vk_query_scale[span.first + i] - 1) /
+				((uint64_t)port_vk_query_scale[span.first + i] * port_vk_query_scale[span.first + i])));
 	}
 }
 
