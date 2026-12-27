@@ -571,6 +571,7 @@ static struct port_vulkan_image *port_vk_plain_now(struct port_vulkan_image *ima
 		return image;
 	if (!(plain = port_vk_plain_of(image)) || !port_vk_stencils_join(image) || !port_vk_begin())
 		return NULL;
+	plain->over_w = image->over_w;
 	if (image->plain_changes != image->changes)
 	{
 		port_vk_scale_copy(image, plain);
@@ -590,6 +591,7 @@ static int port_vk_bring_memory(struct port_vulkan_image *image)
 		if (!plain)
 			return 0;
 		plain->memory_newer = 1;
+		plain->over_w = image->over_w;
 		if (!port_vk_bring_memory(plain) || !port_vk_begin())
 			return 0;
 		port_vk_scale_copy(plain, image);

@@ -446,7 +446,7 @@ static int port_vk_draw_done(struct port_vk_draw *draw, DWORD mask)
 	pthread_mutex_lock(&port_vulkan_lock);
 	port_vk_draw_now = ++draws;
 	port_vk_drawing_scale = port_vk_scale > 1 ? port_vk_scale_of(draw->target) : 1;
-	if (port_vk_drawing_scale > 1)
+	if (port_vk_drawing_scale > 1 && !port_vk_light)   /* (the lighter way's levels are the card's, by its own pixels) */
 	{
 		static struct port_pixel_state sharper;
 		int stage;
