@@ -107,6 +107,9 @@ static void port_vk_light_choose(void)
 	int const narrow = !port_vk_subgroups_of(&subgroups) || subgroups.subgroupSize < 64;
 	int tiles = 0;
 	uint32_t k;
+	char const *const scale = getenv("HALO2_PORT_PICTURE_SCALE");
+	port_vk_scale = scale && *scale >= '2' && *scale <= '4' && !scale[1] ? *scale - '0' : 1;
+	port_shader_scaled_told(port_vk_scale > 1);
 	memset(&has, 0, sizeof(has));
 	vkGetPhysicalDeviceFeatures(port_vk_physical, &has);
 	vkGetPhysicalDeviceMemoryProperties(port_vk_physical, &memory);

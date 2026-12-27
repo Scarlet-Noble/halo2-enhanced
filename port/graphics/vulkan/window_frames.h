@@ -85,7 +85,7 @@ int port_vulkan_window_ready(void)
 static int port_vk_window_record(struct port_vulkan_image *image, struct port_target const *target, unsigned long frame)
 {
 	struct port_vk_window_copy *copy = NULL;
-	VkDeviceSize size = (VkDeviceSize)image->width * image->height * 4;
+	VkDeviceSize size = (VkDeviceSize)image->width * image->height * 4 * image->scale * image->scale;
 	VkBufferImageCopy region;
 	int k;
 	if (image->depth || image->swizzled)
@@ -128,7 +128,7 @@ static int port_vk_window_record(struct port_vulkan_image *image, struct port_ta
 		return 0;
 	port_vk_layout(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 	port_vk_copy_region(image, &region);
-	region.bufferRowLength = image->width;
+	region.bufferRowLength = image->width * image->scale;
 	port_time_count(PORT_COUNT_COPIES);
 	port_vk_close_pass();
 	vkCmdCopyImageToBuffer(port_vk_commands, image->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, copy->buffer, 1,
@@ -136,8 +136,8 @@ static int port_vk_window_record(struct port_vulkan_image *image, struct port_ta
 	copy->filled = 1;
 	copy->number = port_vk_submitted + 1;   /* the submission the current commands go in */
 	copy->frame = frame;
-	copy->width = image->width;
-	copy->height = image->height;
+	copy->width = image->width * image->scale;
+	copy->height = image->height * image->scale;
 	copy->format = target->format;
 	return 1;
 }

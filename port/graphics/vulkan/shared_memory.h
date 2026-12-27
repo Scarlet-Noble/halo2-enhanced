@@ -189,6 +189,14 @@ static int port_vk_copy_back(struct port_vulkan_image *image, int why)
 static void port_vk_image_park(struct port_vulkan_image *image, struct port_target const *target)
 {
 	DWORD end = image->physical + image->pitch * image->height;
+	if (image->scale > 1 && image->image_newer && port_vulkan_state > 0 && port_vk_plain_now(image))
+	{
+		image->plain->image_newer = 1;
+		port_vk_image_park(image->plain, target);
+		image->plain->parked = 0;
+		image->plain_changes = 0;
+		image->image_newer = 0;
+	}
 	if (image->image_newer && port_vulkan_state > 0)
 	{
 		VkBufferImageCopy region;

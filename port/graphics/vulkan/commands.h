@@ -19,6 +19,7 @@ static struct
 	int pipeline_set, view_set, blend_set;
 	VkPipeline pipeline;
 	VkRect2D scissor;
+	int scale;
 	float blend[4];
 	uint32_t stencil[3];
 } port_vk_kept_state;
@@ -317,6 +318,22 @@ static int port_vk_clears_all(struct port_vulkan_image const *image)
 		image->cleared.rect.extent.height == image->height;
 }
 
+static VkRect2D port_vk_scaled(VkRect2D rect, int scale)
+{
+	rect.offset.x *= scale;
+	rect.offset.y *= scale;
+	rect.extent.width *= (uint32_t)scale;
+	rect.extent.height *= (uint32_t)scale;
+	return rect;
+}
+
+static VkClearRect port_vk_scaled_clear(VkClearRect const *cleared, int scale)
+{
+	VkClearRect made = *cleared;
+	made.rect = port_vk_scaled(cleared->rect, scale);
+	return made;
+}
+
 /* Opens a render pass on the color image, the depth buffer or both, keeping the current pass if they match.
    An absent attachment is NULL. Each image must already be in its attachment layout.
    A pending full clear replaces the initial load. A partial clear runs immediately after it. */
@@ -344,8 +361,8 @@ static void port_vk_pass_on(struct port_vulkan_image *colour, struct port_vulkan
 	/* (a clear of all the stencils empties their bytes' image, so none waits here: stencil_bytes.h) */
 	pass.renderPass = colour && colour->stencil_bytes ? port_vk_stencil_pass : port_vk_passes[starts[0]][starts[1]];
 	pass.framebuffer = colour && depth ? colour->both_framebuffer : drawn->framebuffer;
-	pass.renderArea.extent.width = drawn->width;
-	pass.renderArea.extent.height = drawn->height;
+	pass.renderArea.extent.width = drawn->width * drawn->scale;
+	pass.renderArea.extent.height = drawn->height * drawn->scale;
 	pass.pClearValues = clears;
 	port_time_pass((uint64_t)pass.framebuffer);
 	vkCmdBeginRenderPass(port_vk_commands, &pass, VK_SUBPASS_CONTENTS_INLINE);
@@ -353,7 +370,10 @@ static void port_vk_pass_on(struct port_vulkan_image *colour, struct port_vulkan
 		if (images[i] && images[i]->clear_waits)
 		{
 			if (starts[i] != PORT_VK_CLEARED)
-				vkCmdClearAttachments(port_vk_commands, 1, &images[i]->clear, 1, &images[i]->cleared);
+			{
+				VkClearRect const cleared = port_vk_scaled_clear(&images[i]->cleared, images[i]->scale);
+				vkCmdClearAttachments(port_vk_commands, 1, &images[i]->clear, 1, &cleared);
+			}
 			images[i]->clear_waits = 0;
 		}
 	port_vk_open_colour = colour;

@@ -58,7 +58,7 @@ int port_vulkan_clear_some(struct port_target const *target, DWORD x, DWORD y, D
 		(port_vk_vertex_limit() - port_vk_vertex_used >= PORT_VK_CLEAR_CORNER_BYTES ||
 			(port_vk_ring_turn() && port_vk_begin())))
 	{
-		float const half = (float)PORT_HOST_VIEWPORT_HALF;
+		float const half = (float)PORT_HOST_VIEWPORT_HALF * (float)image->scale;
 		/* centred on the window's corner: the scale is the half size, the
 		   offset 0 */
 		VkViewport const view = { -half, -half, 2.0f * half, 2.0f * half, 0.0f, 1.0f };
@@ -68,6 +68,7 @@ int port_vulkan_clear_some(struct port_target const *target, DWORD x, DWORD y, D
 		scissor.offset.y = (int32_t)y;
 		scissor.extent.width = width;
 		scissor.extent.height = height;
+		scissor = port_vk_scaled(scissor, image->scale);
 		port_vk_layout(image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 		port_vk_pass_on(image, NULL);
 		/* Record any pending draw before the clear changes its pipeline and viewport. */

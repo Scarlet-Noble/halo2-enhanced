@@ -114,6 +114,9 @@ void port_shader_key_of(struct port_pixel_state const *state, struct port_shader
 enum { PORT_LIGHT_FLAT, PORT_LIGHT_CUBE, PORT_LIGHT_VOLUME };
 #define PORT_FIXED_LIGHT_KIND 29
 #define PORT_LIGHT_KIND_OF(fixed) ((int)((fixed) >> PORT_FIXED_LIGHT_KIND & 3u))
+
+/* whether shaders draw into targets with more pixels than the console's (HALO2_PORT_PICTURE_SCALE) */
+void port_shader_scaled_told(int on);
 #define PORT_FIXED_SET 1u             /* the stage's numbers below are the key's */
 #define PORT_FIXED_MAG_LINEAR 2u
 #define PORT_FIXED_MIN_LINEAR 4u
@@ -204,7 +207,10 @@ enum
 	/* after them, in the block of a shape with a stipple pattern alone: 8 vectors of whole numbers, the pattern's
 	   32 rows, a bit a column, the lowest the first column's (port_stipple_rows) */
 	PORT_U_STIPPLE = 54,
-	PORT_U_STIPPLE_VECTORS = 8
+	PORT_U_STIPPLE_VECTORS = 8,
+	/* with a larger picture alone: one over the scale of the draw's target; then each stage's scale */
+	PORT_U_SCALE = 62,
+	PORT_U_SCALE_VECTORS = 2
 };
 /* one over a stage's divisors of an image of bytes, put into the draw's uniform vectors (u):
    PORT_U_OVER and PORT_U_OVER_REST */

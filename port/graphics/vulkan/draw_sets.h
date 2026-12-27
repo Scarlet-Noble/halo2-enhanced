@@ -27,8 +27,8 @@ static int port_vk_both_framebuffer(struct port_vulkan_image *image, struct port
 	info.renderPass = image->stencil_bytes ? port_vk_stencil_pass : port_vk_passes[PORT_VK_KEPT][PORT_VK_KEPT];
 	info.attachmentCount = 2;
 	info.pAttachments = views;
-	info.width = image->width;
-	info.height = image->height;
+	info.width = image->width * image->scale;
+	info.height = image->height * image->scale;
 	info.layers = 1;
 	if (vkCreateFramebuffer(port_vk_device, &info, NULL, &image->both_framebuffer) != VK_SUCCESS)
 	{
@@ -96,14 +96,17 @@ static void port_vk_pixel_uniforms(struct port_pixel_state const *pixel, struct 
 	   on z it is in the triangle's plane already */
 	uniforms[4 * PORT_U_TESTS + 3] = pixel->depth == 2 && pixel->depth_offset ? pixel->depth_offset_units : 0.0f;
 
+	uniforms[4 * PORT_U_SCALE] = 1.0f / (float)port_vk_drawing_scale;
 	for (k = 0; k < PORT_TEXTURE_STAGES; k++)
 	{
 		struct port_sampler const *sampler = &pixel->samplers[k];
 		float *texel = uniforms + 4 * (PORT_U_TEXEL + 3 * k);
+		int const larger = textures && textures[k] && textures[k]->scale > 1 ? textures[k]->scale : 1;
+		uniforms[4 * PORT_U_SCALE + 4 + k] = (float)larger;
 		port_stage_lod_numbers(sampler, uniforms + 4 * (PORT_U_LOD + 2 * k));
 
-		texel[0] = (float)sampler->width;
-		texel[1] = (float)sampler->height;
+		texel[0] = (float)(sampler->width * larger);
+		texel[1] = (float)(sampler->height * larger);
 		texel[2] = (float)sampler->address_u;
 		texel[3] = (float)sampler->address_v;
 		texel[4] = sampler->mag_filter == D3DTEXF_LINEAR ? 1.0f : 0.0f;

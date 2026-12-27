@@ -625,6 +625,10 @@ static uint32_t port_shader_level(struct port_fragment *f, DWORD stage, struct p
 	struct port_shader_places addressed;
 	uint32_t zero = port_const_f(s, 0.0f), half = port_const_f(s, 0.5f), offset = port_select(s, read->linear, half, zero);
 	uint32_t texels = cube ? 0 : port_relation(s, OP_FGREATER, port_uniform(f, at + 1, 2), half);
+	/* (places in texels are the console's) */
+	if (!cube && port_shader_scaled())
+		for (k = 0; k < 2; k++)
+			coord[k] = port_select(s, texels, port_mul(s, coord[k], port_shader_scale_part(f, 1, (int)stage)), coord[k]);
 	for (k = 0; k < 2; k++)
 	{
 		uint32_t base = port_uniform(f, at, k);

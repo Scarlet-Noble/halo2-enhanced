@@ -61,6 +61,7 @@ struct port_vulkan_texture
 	BYTE const *bits;
 	DWORD const *palette;
 	DWORD format, width, height, pitch, size, face_bytes;
+	int scale;                           /* a larger target's, or a copy of one: 0 or 1 for others */
 	DWORD levels;                        /* the image's mip levels */
 	int kind;                            /* how its texels are read (one format has kinds of its own,
 	                                        some of a pair's parts signed) */

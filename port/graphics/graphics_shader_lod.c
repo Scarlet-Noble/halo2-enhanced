@@ -149,8 +149,8 @@ void port_fragment_lods(struct port_fragment *f, uint32_t entry)
 	if (flat || needs)
 	{
 		uint32_t place = port_load(s, s->t_vec4, f->frag_coord);
-		across = port_sub(s, port_sub(s, port_extract(s, place, 0), port_const_f(s, 0.5f)), f->loaded[7][3]);
-		down = port_sub(s, port_sub(s, port_extract(s, place, 1), port_const_f(s, 0.5f)), f->loaded[8][0]);
+		across = port_sub(s, port_shader_place(f, place, 0), f->loaded[7][3]);
+		down = port_sub(s, port_shader_place(f, place, 1), f->loaded[8][0]);
 		/* (with the depth on w the depth word began with the same steps) */
 		w = f->w ? f->w : port_inverse(s, port_add(s,
 			port_add(s, f->loaded[7][0], port_mul(s, f->loaded[7][1], across)),

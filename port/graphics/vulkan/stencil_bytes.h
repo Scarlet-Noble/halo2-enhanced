@@ -61,6 +61,7 @@ static int port_vk_stencils_make(struct port_vulkan_image *depth)
 	bytes->used = 1;
 	bytes->stencil_bytes = 1;
 	bytes->physical = depth->physical;
+	bytes->scale = depth->scale;
 	bytes->width = depth->width;
 	bytes->height = depth->height;
 	bytes->pitch = depth->width * 4;     /* (in texels of four bytes, as port_vk_copy_region has it) */
@@ -90,7 +91,7 @@ static int port_vk_stencils_move(struct port_vulkan_image *depth, int apart)
 	VkBufferImageCopy regions[2], own, *read = apart ? &regions[1] : &own, *written = apart ? &own : &regions[1];
 	/* (as much of the buffer as the conversion of this image takes, so that it grows once) */
 	port_vk_words_ready();
-	if (!port_vk_words_room((VkDeviceSize)PORT_VK_WORDS_GROUPS(depth->width * depth->height) * PORT_VK_WORDS_OF_ALL * 4) ||
+	if (!port_vk_words_room((VkDeviceSize)PORT_VK_WORDS_GROUPS(depth->width * depth->height * depth->scale * depth->scale) * PORT_VK_WORDS_OF_ALL * 4) ||
 		!port_vk_begin())
 		return 0;
 	port_vk_copy_regions(depth, regions);

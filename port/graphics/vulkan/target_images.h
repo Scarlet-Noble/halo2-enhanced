@@ -10,6 +10,9 @@ static void port_vk_stencils_forget(struct port_vulkan_image *depth);
 static int port_vk_stencils_join(struct port_vulkan_image *depth);
 
 /* the image goes with all that was made for it; what it holds is lost */
+static void port_vk_layout(struct port_vulkan_image *image, uint32_t layout);
+static int port_vk_image_create(struct port_vulkan_image *image, struct port_target const *target);
+static int port_vk_scale_of(struct port_target const *target);
 static void port_vk_image_destroy(struct port_vulkan_image *image)
 {
 	int i;
@@ -21,6 +24,12 @@ static void port_vk_image_destroy(struct port_vulkan_image *image)
 	/* nor a texture read from it (its views) */
 	port_vk_textures_forget(image);
 	port_vk_stencils_forget(image);
+	if (image->plain)
+	{
+		port_vk_image_destroy(image->plain);
+		free(image->plain);
+		image->plain = NULL;
+	}
 	if (image->framebuffer)
 		vkDestroyFramebuffer(port_vk_device, image->framebuffer, NULL);
 	if (image->both_framebuffer)
@@ -59,8 +68,8 @@ static int port_vk_image_picture(struct port_vulkan_image *image, uint32_t forma
 	info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
 	info.imageType = VK_IMAGE_TYPE_2D;
 	info.format = format;
-	info.extent.width = image->width;
-	info.extent.height = image->height;
+	info.extent.width = image->width * image->scale;
+	info.extent.height = image->height * image->scale;
 	info.extent.depth = 1;
 	info.mipLevels = 1;
 	info.arrayLayers = 1;
@@ -132,8 +141,8 @@ static int port_vk_image_attachment(struct port_vulkan_image *image, uint32_t fo
 		port_vk_passes[PORT_VK_KEPT][PORT_VK_ABSENT];
 	framebuffer.attachmentCount = 1;
 	framebuffer.pAttachments = &image->view;
-	framebuffer.width = image->width;
-	framebuffer.height = image->height;
+	framebuffer.width = image->width * image->scale;
+	framebuffer.height = image->height * image->scale;
 	framebuffer.layers = 1;
 	return vkCreateFramebuffer(port_vk_device, &framebuffer, NULL, &image->framebuffer) == VK_SUCCESS;
 }
@@ -152,11 +161,19 @@ static int port_vk_image_staging(struct port_vulkan_image *image)
    allocates a copy of the game's pixels for comparison (shadow).
    Returns 0 if the format is unavailable or any creation or allocation fails.
    The caller then destroys whatever was made. */
+static int port_vk_plain_making;
+static int port_vk_scale_of(struct port_target const *target)
+{
+	return port_vk_scale > 1 && !port_vk_plain_making && !target->swizzled && target->width == 640 && target->height == 480 ?
+		port_vk_scale : 1;
+}
+
 static int port_vk_image_create(struct port_vulkan_image *image, struct port_target const *target)
 {
 	uint32_t const format = target->depth ? port_vk_depth_format : VK_FORMAT_B8G8R8A8_UNORM;
 	memset(image, 0, sizeof(*image));
 	image->used = 1;
+	image->scale = port_vk_scale_of(target);
 	image->depth = target->depth;
 	image->swizzled = target->swizzled;
 	if (!format)
@@ -180,12 +197,12 @@ static int port_vk_image_create(struct port_vulkan_image *image, struct port_tar
 static void port_vk_copy_region(struct port_vulkan_image const *image, VkBufferImageCopy *region)
 {
 	memset(region, 0, sizeof(*region));
-	region->bufferRowLength = image->pitch / 4;
-	region->bufferImageHeight = image->height;
+	region->bufferRowLength = image->pitch / 4 * image->scale;
+	region->bufferImageHeight = image->height * image->scale;
 	region->imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	region->imageSubresource.layerCount = 1;
-	region->imageExtent.width = image->width;
-	region->imageExtent.height = image->height;
+	region->imageExtent.width = image->width * image->scale;
+	region->imageExtent.height = image->height * image->scale;
 	region->imageExtent.depth = 1;
 }
 
@@ -197,10 +214,10 @@ static uint32_t port_vk_copy_regions(struct port_vulkan_image const *image, VkBu
 	port_vk_copy_region(image, &region[0]);
 	if (!image->depth)
 		return 1;
-	region[0].bufferRowLength = image->width;
+	region[0].bufferRowLength = image->width * image->scale;
 	region[0].imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
 	region[1] = region[0];
-	region[1].bufferOffset = (VkDeviceSize)image->width * image->height * 4;
+	region[1].bufferOffset = (VkDeviceSize)image->width * image->height * 4 * image->scale * image->scale;
 	region[1].imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
 	return 2;
 }
@@ -495,9 +512,91 @@ static int port_vk_upload_changes(struct port_vulkan_image *image)
 
 /* what the memory has and the image lacks goes to the image, before the
    backend works on the image and when the frame is presented */
+static int port_vk_stencils_join(struct port_vulkan_image *depth);
+
+/* one image over the other, whatever their scales */
+static void port_vk_scale_copy(struct port_vulkan_image *from, struct port_vulkan_image *to)
+{
+	VkImageBlit blit;
+	port_vk_layout(from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+	port_vk_layout(to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	memset(&blit, 0, sizeof(blit));
+	blit.srcSubresource.aspectMask = from->depth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT :
+		VK_IMAGE_ASPECT_COLOR_BIT;
+	blit.srcSubresource.layerCount = 1;
+	blit.dstSubresource = blit.srcSubresource;
+	blit.srcOffsets[1].x = (int32_t)(from->width * from->scale);
+	blit.srcOffsets[1].y = (int32_t)(from->height * from->scale);
+	blit.srcOffsets[1].z = 1;
+	blit.dstOffsets[1].x = (int32_t)(to->width * to->scale);
+	blit.dstOffsets[1].y = (int32_t)(to->height * to->scale);
+	blit.dstOffsets[1].z = 1;
+	port_time_count(PORT_COUNT_COPIES);
+	port_vk_close_pass();
+	vkCmdBlitImage(port_vk_commands, from->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to->image,
+		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, !from->depth && from->scale > to->scale ? VK_FILTER_LINEAR :
+		VK_FILTER_NEAREST);
+}
+
+/* the image of the console's size that goes with a larger one, not filled; NULL when there is no memory for it */
+static struct port_vulkan_image *port_vk_plain_of(struct port_vulkan_image *image)
+{
+	struct port_target target;
+	if (image->plain)
+		return image->plain;
+	memset(&target, 0, sizeof(target));
+	target.physical = image->physical;
+	target.width = image->width;
+	target.height = image->height;
+	target.pitch = image->pitch;
+	target.depth = image->depth;
+	image->plain = calloc(1, sizeof(*image->plain));
+	port_vk_plain_making = 1;
+	if (image->plain && !port_vk_image_create(image->plain, &target))
+	{
+		port_vk_image_destroy(image->plain);
+		free(image->plain);
+		image->plain = NULL;
+	}
+	port_vk_plain_making = 0;
+	return image->plain;
+}
+
+unsigned long port_vk_plain_made;
+/* the image in the console's size, with what was drawn: itself where it has that size */
+static struct port_vulkan_image *port_vk_plain_now(struct port_vulkan_image *image)
+{
+	struct port_vulkan_image *plain;
+	if (image->scale == 1)
+		return image;
+	if (!(plain = port_vk_plain_of(image)) || !port_vk_stencils_join(image) || !port_vk_begin())
+		return NULL;
+	if (image->plain_changes != image->changes)
+	{
+		port_vk_scale_copy(image, plain);
+		plain->memory_newer = 0;
+		image->plain_changes = image->changes;
+		port_vk_plain_made++;
+	}
+	return plain;
+}
+
 static int port_vk_bring_memory(struct port_vulkan_image *image)
 {
 	int done;
+	if (image->scale > 1 && image->memory_newer)
+	{
+		struct port_vulkan_image *plain = port_vk_plain_of(image);
+		if (!plain)
+			return 0;
+		plain->memory_newer = 1;
+		if (!port_vk_bring_memory(plain) || !port_vk_begin())
+			return 0;
+		port_vk_scale_copy(plain, image);
+		image->memory_newer = 0;
+		image->plain_changes = image->changes;
+		return 1;
+	}
 	/* (nothing to bring, as at nearly every draw: no look at the clock) */
 	if (!image->memory_newer && !image->shadow)
 		return 1;
@@ -531,6 +630,8 @@ static int port_vk_to_staging(struct port_vulkan_image *image, int why)
 static int port_vk_download(struct port_vulkan_image *image, unsigned char *rows, size_t line_stride)
 {
 	DWORD row;
+	if (image->scale > 1)
+		return port_vk_plain_now(image) && port_vk_download(image->plain, rows, line_stride);
 	port_raster_wait(PORT_STEP_BACKEND);
 	port_time_enter(PORT_TIME_MEMORY);
 	if (!port_vk_to_staging(image, PORT_DRAIN_COPY_BACK))

@@ -32,6 +32,7 @@ static struct port_vulkan_texture *port_vk_target_view(struct port_sampler const
 	texture->used = 1;
 	texture->filled = 1;
 	texture->target = held;
+	texture->scale = held->scale;
 	texture->image = held->image;
 	texture->bits = s->bits;
 	texture->format = s->format;
@@ -62,6 +63,13 @@ static struct port_vulkan_texture *port_vk_target_texture(struct port_sampler co
 	if (!held || s->cube || s->volume || held->physical != s->physical ||
 		held->width != s->width || held->height != s->height)
 		return NULL;
+	/* A larger target is read as it is by a draw into a larger one. Others get it in the console's size, and so does
+	   every reader of its depths */
+	if (held->scale > 1 && (held->depth || port_vk_drawing_scale == 1))
+	{
+		if (!port_vk_bring_memory(held) || !(held = port_vk_plain_now(held)))
+			return NULL;
+	}
 	/* a shadow map: a depth target read through the shadow compare, whose depths port_vk_texture_of asks
 	   for raw (PORT_SHADOW_RAW) */
 	if (held->depth && s->format == PORT_SHADOW_FORMAT && s->shadow_function == PORT_SHADOW_RAW)

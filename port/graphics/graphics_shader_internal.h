@@ -430,6 +430,10 @@ int port_fragment_outputs(struct port_fragment *f, uint32_t *interface);
 void port_fragment_uniforms(struct port_fragment *f);
 void port_fragment_textures(struct port_fragment *f);
 uint32_t port_shader_stipple(struct port_fragment *f, uint32_t frag_coord);
+/* the console's column (0) or row (1) of the pixel, a whole number where the picture has the console's size */
+uint32_t port_shader_place(struct port_fragment *f, uint32_t place, int axis);
+int port_shader_scaled(void);
+uint32_t port_shader_scale_part(struct port_fragment *f, int vector, int part);
 
 /* graphics_shader_light.c: the lighter way's fragment shader, and its reads by the card's own filter */
 uint32_t *port_light_fragment(struct port_shader_key const *key, size_t *count);
