@@ -138,8 +138,8 @@ int port_vulkan_give(void);
 /* the window's next frame among those copied after frame
    `after`: the newest before frame `now` (this present's), its commands
    waited for if need be; else this present's own if its commands are
-   known to have finished. With own_wanted it is this present's own, waited
-   for if need be.
+   known to have finished. With own_wanted it is this present's own while the
+   card is in time.
    1 with its pixels (width * 4 bytes a row), size, format and number; each
    frame is handed once, in order, and any older one left is dropped.
    The pixels stay until port_vulkan_window_shown, which follows each 1:

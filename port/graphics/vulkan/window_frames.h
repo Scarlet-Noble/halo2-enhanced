@@ -193,6 +193,43 @@ unsigned long port_vulkan_given_left_out(void)
 	return port_vk_given_left_out;
 }
 
+/* Whether the card finishes within a few milliseconds. The picture is then still in time for the display's next refresh,
+   which comes 7 ms after a blank with 120 a second (port/macos/host/display.c) */
+static int port_vk_finished_soon(uint64_t number)
+{
+	struct timespec const rest = { 0, 250000 };
+	int tries;
+	for (tries = 0; tries < 16; tries++)
+	{
+		port_vk_finished_look();
+		if (number <= port_vk_finished)
+			return 1;
+		nanosleep(&rest, NULL);
+	}
+	return 0;
+}
+
+/* With even pictures: whether the window gets this present's own frame. When the card is late once, the window goes on a
+   frame behind, evenly, and the game does not wait. After two seconds with every frame in time it gets its own again */
+static int port_vk_own_frame_goes(struct port_vk_window_copy const *own)
+{
+	static int behind, in_time;
+	if (!behind)
+	{
+		if (port_vk_finished_soon(own->number))
+			return 1;
+		behind = 1;
+		in_time = 0;
+		return 0;
+	}
+	port_vk_finished_look();
+	in_time = own->number <= port_vk_finished ? in_time + 1 : 0;
+	if (in_time < 120)
+		return 0;
+	behind = 0;
+	return 1;
+}
+
 int port_vulkan_window_frame(unsigned long now, unsigned long after, int own_wanted, unsigned char const **pixels,
 	DWORD *width, DWORD *height, DWORD *format, unsigned long *frame)
 {
@@ -219,11 +256,8 @@ int port_vulkan_window_frame(unsigned long now, unsigned long after, int own_wan
 			else if (copy->frame == now)
 				own = copy;
 		}
-		if (own && own_wanted)
-		{
-			if (port_vk_wait_number(own->number))
-				best = own;
-		}
+		if (own && own_wanted && port_vk_own_frame_goes(own))
+			best = own;
 		else if (before)
 		{
 			/* given at least a present ago: waited for if need be */
@@ -232,7 +266,7 @@ int port_vulkan_window_frame(unsigned long now, unsigned long after, int own_wan
 		}
 		else if (own && own->number <= port_vk_finished)
 			best = own;   /* known finished at its own present */
-		/* without own_wanted this present's frame is not waited for: a copy not
+		/* this present's frame is not waited for here: a copy not
 		   known finished stays for a later present */
 		if (best)
 		{

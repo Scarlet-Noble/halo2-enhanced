@@ -241,7 +241,7 @@ static void port_window_frame_queued(struct port_target const *target, unsigned 
 /* the drawing backend's frame for the window and for the frame file. The backend copies the image into host memory
    (port_vulkan_present). Take the newest earlier copy still due, waited for if need be, or this present's own if
    already finished. The window normally runs a frame behind while presents go without a wait. With even pictures the
-   present's own is taken: this is the end of its turn, and it is nearly always finished. */
+   present's own is taken while the card is in time: this is the end of its turn. */
 static void port_window_frame_copied(unsigned long number, int window)
 {
 	unsigned char const *copy;
