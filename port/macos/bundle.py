@@ -30,7 +30,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 APP = ROOT / "port/macos/app"
 BREW = Path(os.environ.get("HOMEBREW_PREFIX", "/opt/homebrew"))
-NAME = "Halo 2 Port"
+NAME = "Halo 2 Enhanced"
 # the system's own libraries are not copied
 SYSTEM = ("/System/", "/usr/lib/")
 
@@ -164,7 +164,7 @@ def information(minimum):
     return {
         "CFBundleName": NAME,
         "CFBundleDisplayName": NAME,
-        "CFBundleIdentifier": "local.halo2-port",
+        "CFBundleIdentifier": "local.halo2-enhanced",
         "CFBundleExecutable": NAME,
         "CFBundleIconFile": "icon",
         "CFBundlePackageType": "APPL",

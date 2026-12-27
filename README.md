@@ -1,3 +1,10 @@
+> **Halo 2 Enhanced for the Mac.** This is a changed copy of
+> [kirklandsig/halo2-decompiled](https://github.com/kirklandsig/halo2-decompiled), where the game's source and the port
+> come from. It adds choices that go beyond the Xbox: a picture of 1080, 1440 or 2160 lines, 60 frames a second, and a
+> window before the game to choose them ([how](port/macos/ENHANCED.md)). The game's own source (`src/`, `include/`) is
+> unchanged. For the game as it was on the Xbox, use the original project, or the preset "OG Xbox" here.
+> Nothing of the game's files is in this repository.
+
 # Halo 2 Decompilation
 
 **Halo 2 for the original Xbox, completely decompiled:** the retail game of

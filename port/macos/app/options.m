@@ -221,7 +221,7 @@ static NSInteger place_of(NSString *value, NSString *const *list, NSInteger coun
                                               styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
                                                 backing:NSBackingStoreBuffered
                                                   defer:YES];
-    self.window.title = @"Halo 2 Port";
+    self.window.title = @"Halo 2 Enhanced";
     self.window.releasedWhenClosed = NO;
     NSView *content = self.window.contentView;
     [content addSubview:grid];

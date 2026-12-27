@@ -1,5 +1,5 @@
 #!/bin/sh
-# port/macos/app/launch.sh: what "Halo 2 Port.app" does when opened (port/macos/bundle.py puts it in Resources). It asks
+# port/macos/app/launch.sh: what "Halo 2 Enhanced.app" does when opened (port/macos/bundle.py puts it in Resources). It asks
 # for the player's own game folder the first time, then runs the loader and tells the player if that fails.
 #   --choose-folder   forget the remembered folder and ask again
 #   --options         show the options window, also where the player has switched it off
@@ -7,7 +7,9 @@
 # in place of the two dialogs), HALO2_APP_OPTIONS (in place of the options window; empty: none), HALO2_APP_LOADER (in
 # place of the loader).
 contents=$(cd "$(dirname "$0")/.." && pwd) || exit 70
-support=${HALO2_APP_SUPPORT:-$HOME/Library/Application Support/Halo 2 Port}
+support=${HALO2_APP_SUPPORT:-$HOME/Library/Application Support/Halo 2 Enhanced}
+# the folder of "Halo 2 Port", the build without enhancements. It is only read
+plain=${HALO2_APP_PLAIN-$HOME/Library/Application Support/Halo 2 Port}
 loader=${HALO2_APP_LOADER:-$contents/MacOS/loader}
 remembered=$support/game-folder
 log=$support/logs/halo2.log
@@ -19,7 +21,7 @@ choose() {
     else
         # (one dialog cannot offer both a file and a folder)
         /usr/bin/osascript -e 'on run argv' -e 'activate' \
-            -e 'set chosenButton to button returned of (display dialog (item 1 of argv) with title "Halo 2 Port" buttons {"Cancel", "A folder", "A disc image (ISO)"} default button 3 cancel button 1)' \
+            -e 'set chosenButton to button returned of (display dialog (item 1 of argv) with title "Halo 2 Enhanced" buttons {"Cancel", "A folder", "A disc image (ISO)"} default button 3 cancel button 1)' \
             -e 'if chosenButton is "A folder" then return POSIX path of (choose folder with prompt "The folder with the maps folder and default.xbe")' \
             -e 'return POSIX path of (choose file with prompt "Your Xbox disc image of the game")' -e 'end run' "$1"
     fi
@@ -36,7 +38,7 @@ tell_player() {
     buttons='{"OK"}'
     [ -n "${2:-}" ] && buttons='{"Show Log", "OK"}'
     answer=$(/usr/bin/osascript -e 'on run argv' -e 'activate' \
-        -e "return button returned of (display dialog (item 1 of argv) with title \"Halo 2 Port\" buttons $buttons default button \"OK\" with icon caution)" \
+        -e "return button returned of (display dialog (item 1 of argv) with title \"Halo 2 Enhanced\" buttons $buttons default button \"OK\" with icon caution)" \
         -e 'end run' "$1" 2>>"$support/logs/dialog.log")
     [ "$answer" = "Show Log" ] && /usr/bin/open -R "$2"
 }
@@ -54,8 +56,19 @@ wrong_with() {
     fi
 }
 
+# The first start: the saves of "Halo 2 Port" are copied, and its game folder is used. From then on the two are apart, so
+# that nothing chosen here reaches the build that keeps to the console
+if [ ! -d "$support" ] && [ -n "$plain" ] && [ -d "$plain/saves" ]; then
+    rm -rf "$support.part"
+    if mkdir -p "$support.part" && cp -Rp "$plain/saves" "$support.part/saves"; then
+        [ -f "$plain/game-folder" ] && cp -p "$plain/game-folder" "$support.part/game-folder"
+        mv "$support.part" "$support"
+    else
+        rm -rf "$support.part"
+    fi
+fi
 mkdir -p "$support/saves" "$support/logs" || {
-    tell_player "Halo 2 Port cannot make its folder: $support"
+    tell_player "Halo 2 Enhanced cannot make its folder: $support"
     exit 1
 }
 ask_options=
@@ -82,7 +95,7 @@ while [ -z "$folder" ]; do
         2>"$support/logs/chooser.log"); then
         # -128: the player pressed Cancel
         grep -q -- '-128' "$support/logs/chooser.log" && exit 0
-        tell_player "Halo 2 Port could not ask for the game folder.
+        tell_player "Halo 2 Enhanced could not ask for the game folder.
 
 $(tail -n 3 "$support/logs/chooser.log" | cut -c 1-300)"
         exit 1
@@ -98,7 +111,7 @@ $(tail -n 3 "$support/logs/chooser.log" | cut -c 1-300)"
     if [ -f "$folder" ]; then
         rm -rf "$support/game.part"
         printf '%s\n' "Copying the game out of $folder" >>"$support/logs/dialog.log"
-        [ -n "${HALO2_APP_MESSAGE:-}" ] || /usr/bin/osascript -e 'display notification "This takes a minute or two. The game starts when it is done." with title "Halo 2 Port: copying your disc image"' >/dev/null 2>&1
+        [ -n "${HALO2_APP_MESSAGE:-}" ] || /usr/bin/osascript -e 'display notification "This takes a minute or two. The game starts when it is done." with title "Halo 2 Enhanced: copying your disc image"' >/dev/null 2>&1
         if "$contents/MacOS/xiso" "$folder" "$support/game.part" >"$support/logs/xiso.log" 2>&1; then
             rm -rf "$support/game"
             mv "$support/game.part" "$support/game"
@@ -127,7 +140,7 @@ done
 options=$support/options.txt
 if [ ! -f "$options" ]; then
     cat >"$options" <<'END'
-# Settings for Halo 2 Port: take the # off a line to use it. They count from the next start.
+# Settings for Halo 2 Enhanced: take the # off a line to use it. They count from the next start.
 # Full screen from the start (in the game: Option+Return, or F11):
 # HALO2_PORT_WINDOW_FULLSCREEN=1
 # The window's size in multiples of the game's picture, 1 to 16, or auto:
@@ -187,7 +200,7 @@ export HALO2_PORT_MACOS_LIBRARIES="${HALO2_PORT_MACOS_LIBRARIES:-$contents/Frame
 export HALO2_PORT_DRIVE_D="$folder" HALO2_PORT_XBE="$folder/default.xbe" HALO2_PORT_ROOT="$support/saves"
 
 [ -f "$log" ] && mv -f "$log" "$support/logs/halo2.previous.log"
-echo "Halo 2 Port, $(date), macOS $(sw_vers -productVersion), game folder: $folder" >"$log"
+echo "Halo 2 Enhanced, $(date), macOS $(sw_vers -productVersion), game folder: $folder" >"$log"
 cd "$support" || exit 70
 "$loader" "$contents/Resources/game.elf" >>"$log" 2>&1 &
 child=$!
