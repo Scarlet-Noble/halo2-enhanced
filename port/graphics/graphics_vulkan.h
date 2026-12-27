@@ -21,6 +21,8 @@ float port_vulkan_depth_over(DWORD depth);
 DWORD port_vulkan_depth_word(float fraction);
 /* the host device's name once the backend is on */
 char const *port_vulkan_device_name(void);
+/* whether the target's image has more pixels than the console's (HALO2_PORT_PICTURE) */
+int port_vulkan_scaled(struct port_target const *target);
 /* clears a rectangle of the target's image to a colour (every channel);
    1 when the backend did it, 2 when it did and the caller is to do the
    same clear in the memory too (the check), 0 when it is off or failed */

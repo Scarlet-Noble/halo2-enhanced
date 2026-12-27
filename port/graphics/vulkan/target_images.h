@@ -175,6 +175,11 @@ static int port_vk_scale_of(struct port_target const *target)
 		port_vk_scale : 1;
 }
 
+int port_vulkan_scaled(struct port_target const *target)
+{
+	return port_vk_scale_of(target) > 1;
+}
+
 static int port_vk_image_create(struct port_vulkan_image *image, struct port_target const *target)
 {
 	uint32_t const format = target->depth ? port_vk_depth_format : VK_FORMAT_B8G8R8A8_UNORM;

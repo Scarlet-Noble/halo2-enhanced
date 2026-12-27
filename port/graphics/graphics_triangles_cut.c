@@ -285,7 +285,7 @@ unsigned port_clip_depth_range(struct port_triangle const *triangles, unsigned c
 
    A triangle with a corner far outside the window (the ground under the eye, cut
    at the near plane, has corners thousands of pixels out) is cut at four lines,
-   PORT_GUARD pixels either side of the window's first pixel in x and in y. The
+   PORT_GUARD pixels (port_guard: fewer for a target drawn larger) either side of the window's first pixel in x and in y. The
    drawing backend's viewport reaches a pixel further (graphics_vulkan.c), so its
    host device is never given a triangle it would cut itself, with corners of its
    own making; both paths draw the pieces made here, from the same corners. The
@@ -298,6 +298,19 @@ unsigned port_clip_depth_range(struct port_triangle const *triangles, unsigned c
    edge get the same corner and their pieces still meet along it. A triangle with
    a corner at or behind the eye, or with a place that is NaN, is left as it
    is. */
+
+float port_guard = PORT_GUARD;
+static float port_guard_scaled = PORT_GUARD;
+
+void port_guard_scale_told(int scale)
+{
+	port_guard_scaled = PORT_GUARD_HOST / (float)scale < PORT_GUARD ? PORT_GUARD_HOST / (float)scale : PORT_GUARD;
+}
+
+void port_guard_choose(int scaled)
+{
+	port_guard = scaled ? port_guard_scaled : PORT_GUARD;
+}
 
 struct port_guard_corner
 {

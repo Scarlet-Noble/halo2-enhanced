@@ -75,7 +75,7 @@ static unsigned long port_vk_query_serial[PORT_VULKAN_QUERIES];
 static unsigned char port_vk_query_scale[PORT_VULKAN_QUERIES];   /* the scale of the image it counted in */
 static int port_vk_scale = 1;          /* how much larger the picture is drawn, each way */
 /* half the viewport in the console's pixels. The chips take 16384 pixels from edge to edge, so from 5 times the size on
-   it is smaller than the software path's, and the card cuts the few triangles that pass it */
+   it is smaller than the software path's. The guard lines lie within it (graphics_raster.h, port_guard) */
 #define PORT_VK_HALF_LARGE 1280
 static int port_vk_half = PORT_HOST_VIEWPORT_HALF;
 static DWORD port_vk_picture_lines;     /* HALO2_PORT_PICTURE: the lines the window gets; 0: as many as are drawn */

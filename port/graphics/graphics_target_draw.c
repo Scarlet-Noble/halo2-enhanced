@@ -205,7 +205,7 @@ static unsigned port_target_cut(struct port_target_list *triangles, unsigned mad
 static unsigned port_target_cut_guard(struct port_target_list *triangles, unsigned made)
 {
 	static struct port_target_list guarded;
-	unsigned const cuts = port_guard_count(triangles->at, made, PORT_GUARD);
+	unsigned const cuts = port_guard_count(triangles->at, made, port_guard);
 	if (!cuts)
 		return made;
 	if (!port_target_list_for(&guarded, made + 4 * cuts))
@@ -213,7 +213,7 @@ static unsigned port_target_cut_guard(struct port_target_list *triangles, unsign
 		port_target_counts.undrawn++;
 		return 0;
 	}
-	made = port_clip_guard(triangles->at, made, guarded.at, PORT_GUARD);
+	made = port_clip_guard(triangles->at, made, guarded.at, port_guard);
 	port_target_swap(triangles, &guarded);
 	return made;
 }
@@ -729,6 +729,7 @@ static void port_target_draw_on(D3DPRIMITIVETYPE primitive, struct port_target_v
 	int pixel_on = -1, room;
 	/* the window answers its events within a long frame too */
 	port_target_window_answer();
+	port_guard_choose(port_vulkan_scaled(&target));
 	if (port_target_draw_places(primitive, vertices, &target, mask, &pixel, &pixel_on))
 		return;
 	corners = port_target_corners(vertices);

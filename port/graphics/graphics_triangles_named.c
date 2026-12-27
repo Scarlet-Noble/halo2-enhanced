@@ -20,7 +20,7 @@
      the pixels are covered by, the sides of the draw's rectangle it lies past, and
      whether a texture coordinate the draw reads is a number. No cut touches a
      vertex whose x, y, z and w are finite, whose w is past the eye's plane and the
-     near plane that cuts the draw, whose x and y lie within PORT_GUARD of 0 and,
+     near plane that cuts the draw, whose x and y lie within the guard lines (port_guard) and,
      where the draw is cut at the depth range, whose z lies in it;
    - every triangle, up to four at a time for lists and strips: the cull, on the places
      before the step, and the triangles with two corners at one place
@@ -140,8 +140,8 @@ static unsigned port_corner_look(struct port_corner_draw *draw)
 	/* the bounds of x, y, z and w in two compares of four: a number that is
 	   none fails both */
 	float const w_least = draw->depth == 2 && draw->near > PORT_EYE_NEAR ? draw->near : PORT_EYE_NEAR;
-	__m128 const from = _mm_setr_ps(-PORT_GUARD, -PORT_GUARD, -FLT_MAX, w_least);
-	__m128 const to = _mm_setr_ps(PORT_GUARD, PORT_GUARD, FLT_MAX, FLT_MAX);
+	__m128 const from = _mm_setr_ps(-port_guard, -port_guard, -FLT_MAX, w_least);
+	__m128 const to = _mm_setr_ps(port_guard, port_guard, FLT_MAX, FLT_MAX);
 	__m128 sum = _mm_setzero_ps();
 	unsigned i, any = 0;
 	for (i = 0; i < draw->used; i++)
@@ -251,7 +251,7 @@ static __attribute__((noinline)) int port_corner_cut(struct port_corner_draw *dr
 	draw->left += left;
 	for (i = 0; i < left; i++)
 	{
-		unsigned const last = port_clip_guard(&pieces[i], 1, ends, PORT_GUARD);
+		unsigned const last = port_clip_guard(&pieces[i], 1, ends, port_guard);
 		if (draw->used + 3 * last > draw->room || !port_corner_room_for(draw->used + 3 * last, 0,
 			draw->kept + last + draw->count + 4))
 			return 0;

@@ -116,6 +116,7 @@ static void port_vk_light_choose(void)
 		port_vk_picture_lines == 1080 ? 4 : port_vk_picture_lines ? 6 : 1;
 	port_vk_half = port_vk_scale > 4 ? PORT_VK_HALF_LARGE : PORT_HOST_VIEWPORT_HALF;
 	port_shader_scaled_told(port_vk_scale > 1);
+	port_guard_scale_told(port_vk_scale);
 	memset(&has, 0, sizeof(has));
 	vkGetPhysicalDeviceFeatures(port_vk_physical, &has);
 	vkGetPhysicalDeviceMemoryProperties(port_vk_physical, &memory);

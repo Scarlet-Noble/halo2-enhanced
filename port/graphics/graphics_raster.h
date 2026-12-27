@@ -167,6 +167,15 @@ unsigned port_clip_depth_range(struct port_triangle const *triangles, unsigned c
    most); port_clip_guard: out has room for count plus four times that number */
 #define PORT_HOST_VIEWPORT_HALF 2048
 #define PORT_GUARD 2047.0f
+/* Where the guard lines of the draw being made lie, in the console's pixels: at PORT_GUARD, but closer for a target
+   drawn larger (HALO2_PORT_PICTURE), within PORT_GUARD_HOST of the card's pixels. On triangles that reach further an
+   Apple M3 gets the coordinates between the corners wrong. A surface that reads the picture's copy at its own place
+   (the light on the ground at the player's feet) then showed it bent, and drawn out in stripes.
+   port_guard_scale_told: how much larger such targets are drawn; port_guard_choose: before each draw */
+#define PORT_GUARD_HOST 4096.0f
+extern float port_guard;
+void port_guard_scale_told(int scale);
+void port_guard_choose(int scaled);
 unsigned port_guard_count(struct port_triangle const *triangles, unsigned count, float guard);
 unsigned port_clip_guard(struct port_triangle const *triangles, unsigned count, struct port_triangle *out, float guard);
 

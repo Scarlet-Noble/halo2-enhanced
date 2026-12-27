@@ -17,7 +17,7 @@
    few corners for a triangle: the call must give those back.
 
    The device's way: the list written out, port_assemble, the cut its depth test
-   takes, the cull, the guard lines, every corner at its 1/256 step. Where the
+   takes, the cull, the guard lines (closer ones in half the draws), every corner at its 1/256 step. Where the
    call answers, its triangles must be those:
    - the same bytes in the same order, and as many left by the cull;
    - the same counts of culled and cut ones;
@@ -312,6 +312,7 @@ static void test_one(struct test_draw *d, int fault, struct test_totals *all)
 	int good, answered;
 	test_random_draw(d);
 	test_counts(before);
+	port_guard_choose(d->count & 1);      /* (as for a target drawn larger, in half the draws) */
 	answered = port_assemble_named(d->kind, d->corners, d->different, 4096, d->by_name ? d->order : NULL, d->count, &d->pixel, 1,
 		d->rectangle, &named);
 	test_counts(ours);
@@ -325,7 +326,7 @@ static void test_one(struct test_draw *d, int fault, struct test_totals *all)
 	all->wrong += d->no_triangle;
 	all->cuts += memcmp(before + 1, ours + 1, 5 * sizeof(ours[0])) != 0;
 	left = test_device(d->kind, d->list, d->count, &d->pixel, d->near, a, b, &whole);
-	made = port_clip_guard(whole, left, now, PORT_GUARD);
+	made = port_clip_guard(whole, left, now, port_guard);
 	test_counts(theirs);
 	good = made == named.count && left == named.before_guard && test_nowhere(d) == named.nowhere;
 	for (i = 0; i < 6; i++)
@@ -347,6 +348,7 @@ int main(int argc, char **argv)
 	int const fault = argc > 2 ? atoi(argv[2]) : 0;
 	unsigned i;
 	/* (the window's half size and middle, which the device's cuts read) */
+	port_guard_scale_told(6);
 	for (i = 0; i < 4; i++)
 	{
 		port_graphics.vertex_constants[10][i] = 320.0f;
