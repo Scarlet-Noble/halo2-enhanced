@@ -1,9 +1,9 @@
 #!/bin/sh
 # Build FFmpeg's libavcodec and libavutil for Bink films.
-# The Android build also decodes WMA v2 music.
+# The Android and Mac builds also decode WMA v2 music.
 # For Android set NDK to the root of the NDK for Linux.
 #
-#   film_decoder_build.sh windows|linux|android SOURCE.tar.xz WORK OUT [--jobs N]
+#   film_decoder_build.sh windows|linux|android|mac SOURCE.tar.xz WORK OUT [--jobs N]
 #
 # Download and verify FFmpeg's release archive before running this script.
 # WORK must be new or empty. It holds the source, build and staged installation.
@@ -18,7 +18,7 @@ set -eu
 say() { printf '%s\n' "$*" >&2; }
 stop() { say "film_decoder_build: $*"; exit 1; }
 
-[ $# -ge 4 ] || stop "usage: film_decoder_build.sh windows|linux|android SOURCE.tar.xz WORK OUT [--jobs N]"
+[ $# -ge 4 ] || stop "usage: film_decoder_build.sh windows|linux|android|mac SOURCE.tar.xz WORK OUT [--jobs N]"
 target=$1
 archive=$2
 work=$3
@@ -52,7 +52,12 @@ case $target in
         cc=aarch64-linux-android30-clang
         tools="$cc llvm-ar llvm-nm llvm-ranlib llvm-strip llvm-readelf"
         ;;
-    *) stop "the first argument is windows, linux or android" ;;
+    mac)
+        # MACOS: the oldest macOS the two files are for (port/macos/libraries.sh sets it)
+        cc="clang -arch arm64 -mmacosx-version-min=${MACOS:-15.0}"
+        tools="clang ar nm ranlib strip otool"
+        ;;
+    *) stop "the first argument is windows, linux, android or mac" ;;
 esac
 
 missing=
@@ -62,8 +67,8 @@ done
 [ -z "$missing" ] || stop "these programs are not installed:$missing"
 [ -f "$archive" ] || stop "the source archive is not there: $archive"
 
-# Disable x86 assembly when nasm is missing. Android uses AArch64 assembly.
-if [ "$target" = android ]; then
+# Disable x86 assembly when nasm is missing. Android and the Mac use AArch64 assembly.
+if [ "$target" = android ] || [ "$target" = mac ]; then
     assembly=
     assembly_note="with AArch64 assembly"
 elif command -v nasm >/dev/null 2>&1; then
@@ -145,6 +150,15 @@ case $target in
             --extra-ldflags=-Wl,-z,text,-z,max-page-size=16384 \
             --enable-decoder=wmav2
         ;;
+    mac)
+        set -- "$@" \
+            --arch=arm64 \
+            --target-os=darwin \
+            --cc="$cc" \
+            --install-name-dir=@loader_path \
+            --enable-pthreads \
+            --enable-decoder=wmav2
+        ;;
 esac
 
 (
@@ -214,6 +228,19 @@ case $target in
         util_file=libavutil.so.$util
         cp -L "$installed/lib/$codec_file" "$installed/lib/$util_file" "$out/"
         ;;
+    mac)
+        codec_file=libavcodec.$codec.dylib
+        util_file=libavutil.$util.dylib
+        cp -L "$installed/lib/$codec_file" "$installed/lib/$util_file" "$out/"
+        for file in "$codec_file" "$util_file"; do
+            for need in $(otool -L "$out/$file" | sed -n 's/^[[:space:]]*\([^ ]*\) (compat.*/\1/p'); do
+                case $need in
+                    /usr/lib/*|/System/Library/*|"@loader_path/$codec_file"|"@loader_path/$util_file") ;;
+                    *) stop "$file asks for $need, which is not part of macOS" ;;
+                esac
+            done
+        done
+        ;;
 esac
 
 for file in "$codec_file" "$util_file"; do
@@ -223,7 +250,7 @@ for file in "$codec_file" "$util_file"; do
 done
 cp "$work/source/COPYING.LGPLv2.1" "$out/film-decoder-licence.txt"
 {
-    if [ "$target" = android ]; then
+    if [ "$target" = android ] || [ "$target" = mac ]; then
         echo "$codec_file and $util_file decode the game's films and music."
     else
         echo "$codec_file and $util_file decode the game's films."

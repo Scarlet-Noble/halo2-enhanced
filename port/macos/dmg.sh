@@ -54,7 +54,9 @@ A DualSense over USB works (cross = A, circle = B, Options = Start), or keyboard
 Full screen: Option+Return.
 
 WHAT TO EXPECT
-It has been played past the first level on one Mac (M3 Pro). Most later levels are untried; no online play.
+It is the original game as it was on the Xbox: its picture and its 30 frames a second.
+Every campaign level has been started on one Mac (M3 Pro) by a script. Only the first ones have been played by hand.
+System link is new: it has been tried between copies on one Mac, not yet between two computers.
 The first visit to a place can stutter while shaders are made. The first start can take half a minute.
 
 REPORTING
@@ -65,9 +67,18 @@ Say your Mac's model and macOS version, and attach
 SOURCE AND LICENCES
 The port is GPL-3.0-or-later (LICENSE.txt). It is not affiliated with Microsoft or Bungie.
 Source: https://github.com/Scarlet-Noble/halo2-decompiled (tag port-test-mac-$version)
+END
+if [ -f "$copy/Contents/Resources/film-decoder.txt" ]; then # bundle.py --libraries
+    cat >> "$stage/READ ME FIRST.txt" <<END
+The app carries these libraries under their own licences, which are in its folder Contents/Resources (SDL3 and
+sdl2-compat: zlib; MoltenVK: Apache 2.0; FFmpeg: LGPL 2.1 or later). FFmpeg's source is attached to the same release.
+END
+else
+    cat >> "$stage/READ ME FIRST.txt" <<END
 The app carries these libraries, built by Homebrew, under their own licences (FFmpeg, x264 and x265: GPL;
 LAME and mpg123: LGPL). Their source is attached to the same release.
 END
+fi
 for l in "$copy"/Contents/Frameworks/*.dylib; do basename "$l"; done >> "$stage/READ ME FIRST.txt"
 rm -f "$image"
 hdiutil create -quiet -volname "Halo 2 Port" -srcfolder "$stage" -format UDZO "$image"

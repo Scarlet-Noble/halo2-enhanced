@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """port/macos/bundle.py: makes "Halo 2 Port.app" from a finished build (port/macos/README.md), for this Mac and its owner.
 
-    python3 port/macos/bundle.py [--output "PATH/Halo 2 Port.app"]
+    python3 port/macos/bundle.py [--output "PATH/Halo 2 Port.app"] [--libraries FOLDER]
 
 The application contains the loader, the compiled game image, the launcher and the disc image extractor.
-It includes SDL2, SDL3, MoltenVK, FFmpeg's libavcodec and libavutil, and their non-system dependencies.
+It includes SDL2, SDL3, MoltenVK, FFmpeg's libavcodec and libavutil, and their non-system dependencies: Homebrew's,
+or with --libraries those that libraries.sh made for older systems, with their licences.
 The player supplies the game data as a folder or disc image. See port/macos/README.md for what may be shared.
 
 The bundle uses ad hoc signing without the hardened runtime because the loader maps its own code twice
@@ -41,23 +42,25 @@ def run(*command):
     return done.stdout
 
 
-def roots():
-    """Map each library name needed at run time to its Homebrew file. These loads do not appear in otool's list."""
+def roots(folder):
+    """Map each library name needed at run time to its file in FOLDER, or to Homebrew's without one.
+    These loads do not appear in otool's list."""
+    libraries, codecs = (folder, folder) if folder else (BREW / "lib", BREW / "opt/ffmpeg/lib")
     found = {
-        "libSDL2-2.0.0.dylib": BREW / "lib/libSDL2-2.0.0.dylib",
+        "libSDL2-2.0.0.dylib": libraries / "libSDL2-2.0.0.dylib",
         # sdl2-compat opens SDL3 from beside itself under this name
-        "libSDL3.dylib": BREW / "lib/libSDL3.dylib",
-        "libMoltenVK.dylib": BREW / "lib/libMoltenVK.dylib",
+        "libSDL3.dylib": libraries / "libSDL3.dylib",
+        "libMoltenVK.dylib": libraries / "libMoltenVK.dylib",
     }
     # Pick the newest installed libavcodec supported by movie_decoder.h. Its libavutil major is two lower.
     for number in range(63, 57, -1):
-        codec = BREW / "opt/ffmpeg/lib" / ("libavcodec.%d.dylib" % number)
+        codec = codecs / ("libavcodec.%d.dylib" % number)
         if codec.exists():
             found[codec.name] = codec
             found["libavutil.%d.dylib" % (number - 2)] = codec.with_name("libavutil.%d.dylib" % (number - 2))
             break
     else:
-        sys.exit("bundle.py: no FFmpeg (brew install ffmpeg)")
+        sys.exit("bundle.py: no FFmpeg in %s (brew install ffmpeg)" % codecs)
     for name, path in found.items():
         if not path.exists():
             sys.exit("bundle.py: %s is not there (brew install sdl2-compat molten-vk ffmpeg)" % path)
@@ -87,12 +90,12 @@ def find(name, source, rpaths):
     sys.exit("bundle.py: %s, which %s links, is not there" % (name, source))
 
 
-def copy_libraries(frameworks):
+def copy_libraries(frameworks, folder):
     """Copy the libraries and their non-system dependencies into Frameworks.
     Rewrite each copy's references to its neighbours and return the list of bundled files."""
     frameworks.mkdir(parents=True)
     taken = {}  # name in the bundle: the original's real file
-    pending = [(name, path) for name, path in roots().items()]
+    pending = [(name, path) for name, path in roots(folder).items()]
     while pending:
         name, path = pending.pop()
         real = path.resolve()
@@ -183,12 +186,15 @@ def information(minimum):
         "NSDownloadsFolderUsageDescription": reason,
         "NSRemovableVolumesUsageDescription": reason,
         "NSNetworkVolumesUsageDescription": reason,
+        # macOS asks at the first search or game for system link, and may ask again after a new build
+        "NSLocalNetworkUsageDescription": "System link finds and joins games on your own network.",
     }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--output", type=Path, default=ROOT / "build/port/macos" / (NAME + ".app"))
+    parser.add_argument("--libraries", type=Path, metavar="FOLDER", help="what port/macos/libraries.sh made, not Homebrew's")
     args = parser.parse_args()
     output = args.output.resolve()
     if output.suffix != ".app":
@@ -207,11 +213,13 @@ def main():
         macos, resources = app / "Contents/MacOS", app / "Contents/Resources"
         macos.mkdir(parents=True)
         resources.mkdir()
-        libraries = copy_libraries(app / "Contents/Frameworks")
+        libraries = copy_libraries(app / "Contents/Frameworks", args.libraries)
         shutil.copyfile(loader, macos / "loader")
         (macos / "loader").chmod(0o755)
         shutil.copyfile(image, resources / "game.elf")
         shutil.copyfile(APP / "launch.sh", resources / "launch.sh")
+        for text in sorted(args.libraries.glob("*.txt")) if args.libraries else []:
+            shutil.copyfile(text, resources / text.name)
         minimum = lowest_system(libraries + [loader])
         for source, executable in (("stub.c", NAME), ("xiso.c", "xiso")):
             run("xcrun", "clang", "-arch", "arm64", "-mmacosx-version-min=" + minimum, "-O2", "-Wall", "-Werror",

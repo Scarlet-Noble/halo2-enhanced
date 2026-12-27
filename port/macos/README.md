@@ -1,7 +1,8 @@
 # port/macos: the game on a Mac with Apple Silicon
 
-Early work: levels can be played, with sound and gamepads; network play is not there yet. To play a build that is ready,
-see [Play it](../../README.md#play-it). This page is for building the game on a Mac yourself, and for work on this
+Early work: levels can be played, with sound and gamepads. System link is new: it has run between two copies on one Mac
+only ([Network play](#network-play)). To play a build that is ready, see [Play it](../../README.md#play-it).
+This page is for building the game on a Mac yourself, and for work on this
 folder.
 
 ## The application: "Halo 2 Port.app"
@@ -17,9 +18,16 @@ folder:
     python3 port/macos/build_host.py    # the loader (alone after a change in host/)
     python3 port/macos/bundle.py        # build/port/macos/Halo 2 Port.app
 
-None of these needs the game's files, and none starts the game. The application needs the macOS version of the tools and
-libraries it was built with, or a later one; `bundle.py` prints which. It has Homebrew's libraries in it, so a Mac that
-only plays needs no Homebrew.
+None of these needs the game's files, and none starts the game. The application has Homebrew's libraries in it, so a Mac that
+only plays needs no Homebrew, but it needs the macOS version those were made for, or a later one; `bundle.py` prints
+which.
+
+**For older systems, as a release is made:** the port's own programs run from macOS 15 on, the first whose Metal knows
+`math_mode(safe)`, which keeps the shaders' sums as they are written (`host/metal_source.c`). Libraries for it are built
+from the release archives of SDL3, sdl2-compat and FFmpeg, which you get and check yourself:
+
+    sh port/macos/libraries.sh SDL3-3.4.22.tar.gz sdl2-compat-2.32.76.tar.gz ffmpeg-8.1.4.tar.xz build/work build/libraries
+    python3 port/macos/bundle.py --libraries build/libraries
 
 **The first start** asks for your own copy of the game, a disc image (ISO) or a folder with `maps` and `default.xbe` in
 it, and `bink` beside them for the films, and remembers it. The files of an image are copied once, about 4 GB. The
@@ -62,6 +70,23 @@ before. `sh port/macos/test/run.sh` builds the pass and a small image, loads it 
 | `app/`, `bundle.py`, `dmg.sh` | the application: its launcher and the reader of a disc image; the bundle; a disk image of it |
 | `run.sh`, `play.sh` | the image and the loader built and started, for work on them; the game with your files |
 | `test/` | the small image, its loader and the script that runs them; the gamepads' test ([below](#gamepads)); and `on_linux_test.py`, which tests the plain C of `app/` and `host/` on Linux |
+
+## Network play
+
+System link is the port's own ([port/online](../online/README.md)), the same files as on Linux but for the few lines
+that ask macOS about its network cards. There is no headset and no voice. The
+settings in [Playing together](../online/docs/playing_together.md) go for the Mac too, but for the headset's, which do
+nothing here; in the application they go into `options.txt`. `PORT_ONLINE_ADDRESS=off` turns the network off.
+
+At the first search for games or the first new game, macOS asks whether "Halo 2 Port" may reach devices on the local
+network. Without it nobody is found; it can be turned on later in System Settings, Privacy & Security, Local Network.
+The application is signed ad hoc, so a newer build may be asked about again.
+
+Two copies on one Mac need their own saves folders. With these settings nothing leaves the Mac, as long as
+`PORT_ONLINE_BROADCAST` is not set: the places it names are called first:
+
+    HALO2_PORT_ROOT=ONE PORT_ONLINE_ADDRESS=127.0.0.1 PORT_ONLINE_PORT_BASE=51500 PORT_ONLINE_LINK_BASES=51600 ...
+    HALO2_PORT_ROOT=TWO PORT_ONLINE_ADDRESS=127.0.0.1 PORT_ONLINE_PORT_BASE=51600 PORT_ONLINE_LINK_BASES=51500 ...
 
 ## Gamepads
 

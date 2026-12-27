@@ -16,12 +16,14 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "port/macos"))
+from lowest_system import LOWEST_SYSTEM  # noqa: E402
 LLVM = "/opt/homebrew/opt/llvm@22/bin/"
 # port/runtime/memory.c, player.c and the files for other systems are not built (host/ has what is needed of them);
 # the library's blocks, checksum, encode and pages are part of the image
 LEFT_OUT = re.compile(r"windows|alsa\.c|pulse\.c|evdev|older_linux|arm_faults|sse_fixup|window_system|runtime/memory|runtime/code_memory|runtime/places_linux|sound/android|"
                       r"runtime/player|"
-                      r"library/(blocks|checksum|encode|pages)|online/(online_host|voice_)")
+                      r"library/(blocks|checksum|encode|pages)|online/voice_")
 # libm: the same rules on both sides, and no addresses
 MATH = "acos asin atan atan2 cos exp fmod log log10 pow sin sqrt tan".split()
 
@@ -72,7 +74,7 @@ def build_host_pass(out):
 def compiler_command():
     """Return the compiler and flags common to every loader source."""
     sdk = run(["xcrun", "--show-sdk-path"]).strip()
-    return [LLVM + "clang", "-isysroot", sdk, "-std=gnu11", "-O3", "-g", "-w", "-D_DARWIN_C_SOURCE",
+    return [LLVM + "clang", "-isysroot", sdk, "-mmacosx-version-min=" + LOWEST_SYSTEM, "-std=gnu11", "-O3", "-g", "-w", "-D_DARWIN_C_SOURCE",
             "-fno-strict-aliasing", "-fwrapv", "-fno-delete-null-pointer-checks", "-fno-strict-return"]
 
 
@@ -112,7 +114,7 @@ def compile_sources(out, obj, base, plugin, silent):
     for source in sorted(Path("port/macos/host").glob("*.c")) + [Path("port/macos/loader/loader.c")]:
         if source.name != "table.c":
             jobs.append((str(source), source.stem + ".o",
-                         plugged if source.name in ("compat.c", "crt.c", "net_off.c") else base))
+                         plugged if source.name in ("compat.c", "crt.c", "voice_off.c") else base))
     # the sound output: Apple's headers, and no address of the game's reaches it, so neither the pass nor compat.h
     output, audio = [], ["-framework", "AudioToolbox", "-framework", "CoreAudio"]
     if silent:

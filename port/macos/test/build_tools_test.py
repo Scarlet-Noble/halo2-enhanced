@@ -125,7 +125,7 @@ class BuildTools(unittest.TestCase):
         bundle.ROOT = self.root
         (self.out / "loader").write_bytes(b"HALO2_PORT_MACOS_LIBRARIES")
         (self.out / "game.elf").touch()
-        bundle.copy_libraries = lambda folder: []
+        bundle.copy_libraries = lambda frameworks, folder: []
         bundle.lowest_system = lambda files: "14.1"
         bundle.icon = lambda *args: None
         commands = []
