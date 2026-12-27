@@ -138,13 +138,14 @@ int port_vulkan_give(void);
 /* the window's next frame among those copied after frame
    `after`: the newest before frame `now` (this present's), its commands
    waited for if need be; else this present's own if its commands are
-   known to have finished (this present's is never waited for here).
+   known to have finished. With own_wanted it is this present's own, waited
+   for if need be.
    1 with its pixels (width * 4 bytes a row), size, format and number; each
    frame is handed once, in order, and any older one left is dropped.
    The pixels stay until port_vulkan_window_shown, which follows each 1:
    the program's end on another thread waits for it */
-int port_vulkan_window_frame(unsigned long now, unsigned long after, unsigned char const **pixels, DWORD *width,
-	DWORD *height, DWORD *format, unsigned long *frame);
+int port_vulkan_window_frame(unsigned long now, unsigned long after, int own_wanted, unsigned char const **pixels,
+	DWORD *width, DWORD *height, DWORD *format, unsigned long *frame);
 void port_vulkan_window_shown(void);
 /* a draw through the pixel stage by the drawing backend (graphics_vulkan.c):
    its shader, its textures as host images, the blend, depth and stencil

@@ -193,8 +193,8 @@ unsigned long port_vulkan_given_left_out(void)
 	return port_vk_given_left_out;
 }
 
-int port_vulkan_window_frame(unsigned long now, unsigned long after, unsigned char const **pixels, DWORD *width,
-	DWORD *height, DWORD *format, unsigned long *frame)
+int port_vulkan_window_frame(unsigned long now, unsigned long after, int own_wanted, unsigned char const **pixels,
+	DWORD *width, DWORD *height, DWORD *format, unsigned long *frame)
 {
 	struct port_vk_window_copy *before = NULL, *own = NULL, *best = NULL;
 	int k;
@@ -219,7 +219,12 @@ int port_vulkan_window_frame(unsigned long now, unsigned long after, unsigned ch
 			else if (copy->frame == now)
 				own = copy;
 		}
-		if (before)
+		if (own && own_wanted)
+		{
+			if (port_vk_wait_number(own->number))
+				best = own;
+		}
+		else if (before)
 		{
 			/* given at least a present ago: waited for if need be */
 			if (port_vk_wait_number(before->number))
@@ -227,7 +232,7 @@ int port_vulkan_window_frame(unsigned long now, unsigned long after, unsigned ch
 		}
 		else if (own && own->number <= port_vk_finished)
 			best = own;   /* known finished at its own present */
-		/* this present's frame is never waited for here: a copy not
+		/* without own_wanted this present's frame is not waited for: a copy not
 		   known finished stays for a later present */
 		if (best)
 		{
