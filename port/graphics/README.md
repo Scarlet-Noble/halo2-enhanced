@@ -92,6 +92,10 @@ The tests compare the two paths pixel for pixel.
 | `graphics_time.c`, `graphics_slow.c` | where a frame's time goes; the log's line for a slow frame |
 | `blank_wait.cpp` | the game's own wait for the display. The console's is a loop that keeps the processor busy for most of a picture; here the thread sleeps until the same blank |
 | `held_frames.cpp` | the game's own turn of drawing and showing a picture. With `HALO2_PORT_QUICK_CUTS` the pictures it does not show after a cut are drawn one after the other |
+| `frame_rate.cpp` | `HALO2_PORT_FRAME_RATE`: how much time each picture gets, with 30 or 60 a second |
+| `frame_rate_controls.cpp` | with 60 pictures, hands each press to the world's next step and keeps the controls' speeds |
+| `frame_rate_poses.cpp` | with 60 pictures, draws the places halfway between two steps of the world |
+| `frame_rate_effects.cpp` | with 60 pictures, keeps cloth, chains, wind and fades at the console's speed |
 | `graphics_record.c`, `graphics_passed.c` | a record of the words the game writes into the push buffer itself; the device's own list of what the game sets and it does not carry out |
 | **Headers** | |
 | `graphics.h` | the headers by subject, all of them, for tests and other folders; a file here includes those it uses. `graphics_core.h` is what every file needs. Those with `_internal.h`, `graphics_present.h` and `graphics_stages.h` are for the few files their first lines name. `graphics_test_calls.h` and `pixel_counts.h` have what the tests ask the device besides the game's calls: its counts and switches |

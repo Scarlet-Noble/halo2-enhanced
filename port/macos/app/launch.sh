@@ -130,6 +130,13 @@ if [ ! -f "$options" ]; then
 # HALO2_PORT_WINDOW_PLAYER=
 END
 fi
+# (a file from an earlier version does not name this one yet)
+if ! grep -q HALO2_PORT_FRAME_RATE "$options"; then
+    cat >>"$options" <<'END'
+# 60 pictures a second instead of the Xbox's 30 (games over a network stay at 30):
+# HALO2_PORT_FRAME_RATE=60
+END
+fi
 cr=$(printf '\r')
 while IFS= read -r line || [ -n "$line" ]; do
     line=${line%"$cr"}

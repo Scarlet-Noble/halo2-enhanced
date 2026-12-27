@@ -70,9 +70,8 @@ static s_weapon_pose g_weapons[k_most_users][MAXIMUM_FIRST_PERSON_WEAPONS];
 struct s_camera_pose
 {
 	bool known;
-	bool halfway;
-	long type; /* e_camera_view_type */
-	long time; /* the game's, at that picture */
+	bool stood; /* the last picture's was where the one before had it */
+	long type;  /* e_camera_view_type */
 	s_camera_observer_view last;
 	s_camera_observer_view own;
 };
@@ -324,18 +323,33 @@ static bool unit_shift(long user, vector3f *shift)
 	return true;
 }
 
-/* A camera that is not the player's own goes halfway whole, but for a cut to another place: more than one unit of
-   the world (3 metres) in a step, or a turn of some 25 degrees */
-static void scripted_camera_halfway(s_camera_pose const *pose, s_camera_observer_view *view)
+/* a cut to another place: more than one unit of the world (3 metres) in a picture, or a turn of some 25 degrees */
+static bool is_a_cut(s_camera_observer_view const &before, s_camera_observer_view const &own)
 {
-	if (distance_squared(pose->last.position, view->position) > 1.0f || dot(pose->last.forward, view->forward) < 0.9f ||
-		dot(pose->last.up, view->up) < 0.9f)
+	return distance_squared(before.position, own.position) > 1.0f || dot(before.forward, own.forward) < 0.9f ||
+		dot(before.up, own.up) < 0.9f;
+}
+
+/* A camera that is not the player's own is shown as it was a sixtieth of a second before, when the world shown was the
+   world's. Most move with every picture: that is the last picture's. Some move with the steps, and stood still
+   in the last picture: theirs is halfway */
+static void scripted_camera_before(s_camera_pose const *pose, bool stepped, s_camera_observer_view *view)
+{
+	s_camera_observer_view const own = *view;
+	*view = pose->last;
+	if (!stepped || !pose->stood)
 		return;
-	point_halfway(pose->last.position, view->position, &view->position);
-	direction_halfway(pose->last.forward, view->forward, &view->forward);
-	direction_halfway(pose->last.up, view->up, &view->up);
+	point_halfway(pose->last.position, own.position, &view->position);
+	direction_halfway(pose->last.forward, own.forward, &view->forward);
+	direction_halfway(pose->last.up, own.up, &view->up);
 	make_perpendicular(view->forward, &view->up);
-	view->vertical_field_of_view = (pose->last.vertical_field_of_view + view->vertical_field_of_view) * 0.5f;
+	view->vertical_field_of_view = (pose->last.vertical_field_of_view + own.vertical_field_of_view) * 0.5f;
+}
+
+/* the place a camera shows: where it is and looks */
+static bool is_the_same_place(s_camera_observer_view const &a, s_camera_observer_view const &b)
+{
+	return !memcmp(&a.position, &b.position, sizeof(a.position)) && !memcmp(&a.forward, &b.forward, sizeof(a.forward));
 }
 
 static void cameras_begin(bool stepped)
@@ -345,28 +359,24 @@ static void cameras_begin(bool stepped)
 		s_camera_pose *pose = &g_cameras[user];
 		s_camera_observer_view *view = &g_camera_observer_cameras[user].view;
 		long const type = camera_get_view_type(user);
-		long const time = g_game_time_globals->game_time;
+		bool const follows = pose->known && pose->type == type;
 		vector3f shift;
 		pose->own = *view;
-		pose->halfway = stepped;
-		if (stepped)
+		if (type == _camera_view_first_person || type == _camera_view_following)
 		{
-			if (type == _camera_view_first_person || type == _camera_view_following)
+			/* the look is of this picture: only the place is between two steps */
+			if (stepped && unit_shift(user, &shift))
 			{
-				/* the look is of this picture: only the place is between */
-				if (unit_shift(user, &shift))
-				{
-					view->position.x += shift.i;
-					view->position.y += shift.j;
-					view->position.z += shift.k;
-				}
+				view->position.x += shift.i;
+				view->position.y += shift.j;
+				view->position.z += shift.k;
 			}
-			else if (pose->known && pose->type == type && pose->time == time - 1)
-				scripted_camera_halfway(pose, view);
 		}
+		else if (follows && !is_a_cut(pose->last, pose->own))
+			scripted_camera_before(pose, stepped, view);
+		pose->stood = follows && is_the_same_place(pose->last, pose->own);
 		pose->last = pose->own;
 		pose->type = type;
-		pose->time = time;
 		pose->known = true;
 	}
 }
@@ -374,21 +384,22 @@ static void cameras_begin(bool stepped)
 static void cameras_end(void)
 {
 	for (long user = 0; user < (long)k_most_users; user++)
-		if (g_cameras[user].halfway)
+		if (g_cameras[user].known)
 			g_camera_observer_cameras[user].view = g_cameras[user].own;
 }
 
 void port_poses_begin(void)
 {
-	bool const stepped = g_noted_at != NONE && g_game_time_globals->game_time == g_noted_at + 1;
 	if (g_noted_at == NONE)
 		return;
+	bool const stepped = g_game_time_globals->game_time == g_noted_at + 1;
 	if (stepped)
 	{
 		objects_begin();
 		weapons_begin();
 	}
 	cameras_begin(stepped);
+	port_fades_begin(stepped);
 }
 
 void port_poses_end(void)
@@ -398,5 +409,6 @@ void port_poses_end(void)
 	cameras_end();
 	weapons_end();
 	objects_end();
+	port_fades_end();
 	g_noted_at = NONE; /* (a picture without a turn of the world notes nothing) */
 }
