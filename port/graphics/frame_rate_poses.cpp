@@ -10,12 +10,15 @@
    poses into the game's records and port_poses_end puts the game's own back, bit by bit, so the
    world never sees them. Both stand around the drawing (held_frames.cpp).
 
+   The player's own camera is shown halfway too, but looks where the controls turned it with this picture.
+
    A pose is halfway only where the thing moved: what is new, was moved to another place, or turned
    by more than a quarter turn is drawn where it is.
 
    This file uses the game's build flags. */
 
 #include "base_definitions.h"
+#include "bit_vector.h"
 #include "globals.h"
 #include "camera_modes.h"
 #include "cutscene_state.h"
@@ -23,9 +26,16 @@
 #include "first_person_storage.h"
 #include "game_loop.h"
 #include "local_player_lookup.h"
+#include "matrix4x3.h"
+#include "matrix_products.h"
+#include "model_tag.h"
 #include "object_datum.h"
+#include "object_tag_definitions.h"
+#include "object_transforms.h"
 #include "player_datum.h"
 #include "real_math_types.h"
+#include "scratch_pose.h"
+#include "render_model_tag.h"
 #include <math.h>
 #include <string.h>
 #include "frame_rate_poses.h"
@@ -45,8 +55,9 @@ struct s_object_pose
 {
 	short identifier;
 	short bytes;
-	long at; /* in g_before and in g_own */
+	long at; /* in g_before, g_own and g_halfway */
 	bool halfway;
+	bool unfinished; /* the game left some nodes out, for the drawing to finish */
 	point3f position;
 	point3f bounds_center;
 	point3f world_bounding_sphere_center;
@@ -55,6 +66,7 @@ static s_object_pose g_objects[k_most_objects];
 static long g_objects_noted;
 static byte g_before[k_pose_bytes];
 static byte g_own[k_pose_bytes];
+static byte g_halfway[k_pose_bytes];
 
 struct s_weapon_pose
 {
@@ -222,6 +234,35 @@ static bool was_moved_away(s_object_pose const *pose, s_object_common_datum cons
 		object_nodes((s_object_common_datum *)object)->position) > most * most;
 }
 
+static bool is_unfinished(s_object_common_datum const *object)
+{
+	return (bool)((object->object_flags >> _object_has_deferred_nodes_bit) & 1);
+}
+
+/* The game leaves some nodes out of a step, those of a face for one, and finishes them once, when the object is
+   first drawn (object_nodes_complete_for_rendering). The turns it stored are the step's, but it has put the
+   nodes on the halfway pose. This puts them on the game's own, as that function does. (For a unit that speaks it
+   finishes a copy, made anew at each drawing, and leaves the unit's own nodes as they are) */
+static void finish_nodes(s_object_common_datum *object)
+{
+	s_object_definition const *definition =
+		(s_object_definition const *)g_tag_instances[object->definition_index & k_tag_index_mask].bytes;
+	s_model_tag_view const *model =
+		(s_model_tag_view const *)g_tag_instances[definition->model_tag_index & k_tag_index_mask].bytes;
+	s_render_model_tag_view const *render_model =
+		(s_render_model_tag_view const *)g_tag_instances[model->render_model_index & k_tag_index_mask].bytes;
+	rigid_transform_scaled const *turns = (rigid_transform_scaled const *)((byte const *)object + object->orientations_offset);
+	transform4x3f *nodes = object_nodes(object);
+	long const count = object->orientations_size / (long)sizeof(rigid_transform_scaled);
+	for (long node = 1; node < count; node++)
+		if (bit_vector_test(model->deferred_node_mask, node))
+		{
+			s_render_model_node const *own = TABLE_ENTRY(s_render_model_node, render_model->nodes, node);
+			matrix4x3_from_orientation(&nodes[node], &turns[node]);
+			matrix4x3_concatenate(&nodes[own->parent_node_index], &nodes[node], &nodes[node]);
+		}
+}
+
 static void objects_begin(void)
 {
 	long const count = g_object_headers->high_water_index < g_objects_noted ?
@@ -247,6 +288,8 @@ static void objects_begin(void)
 		pose->position = position;
 		pose->bounds_center = bounds;
 		pose->world_bounding_sphere_center = sphere;
+		memcpy(g_halfway + pose->at, object_nodes(object), pose->bytes);
+		pose->unfinished = is_unfinished(object);
 		pose->halfway = true;
 	}
 }
@@ -259,10 +302,14 @@ static void objects_end(void)
 		if (!pose->halfway)
 			continue;
 		s_object_common_datum *object = object_header(slot)->object;
+		bool const finished = pose->unfinished && !is_unfinished(object) &&
+			memcmp(object_nodes(object), g_halfway + pose->at, pose->bytes) != 0;
 		memcpy(object_nodes(object), g_own + pose->at, pose->bytes);
 		object->position = pose->position;
 		object->bounds_center = pose->bounds_center;
 		object->world_bounding_sphere_center = pose->world_bounding_sphere_center;
+		if (finished)
+			finish_nodes(object);
 		pose->halfway = false;
 	}
 }
@@ -296,33 +343,6 @@ static void weapons_end(void)
 		}
 }
 
-/* how far the object at the root of the player's unit (a vehicle, or the unit itself) stands from its own place now */
-static bool unit_shift(long user, vector3f *shift)
-{
-	long const player_index = player_get_index(user);
-	long object_index = player_index != NONE ? PLAYER_DATUM_AT(player_index)->unit_index : NONE;
-	long slot;
-	if (object_index == NONE)
-		return false;
-	for (;;)
-	{
-		slot = object_index & 0xffff;
-		if (slot >= g_objects_noted || !object_header(slot)->object)
-			return false;
-		if (object_header(slot)->object->parent_index == NONE)
-			break;
-		object_index = object_header(slot)->object->parent_index;
-	}
-	if (!g_objects[slot].halfway)
-		return false;
-	point3f const &shown = object_nodes(object_header(slot)->object)->position;
-	point3f const &own = ((transform4x3f const *)(g_own + g_objects[slot].at))->position;
-	shift->i = shown.x - own.x;
-	shift->j = shown.y - own.y;
-	shift->k = shown.z - own.z;
-	return true;
-}
-
 /* a cut to another place: more than one unit of the world (3 metres) in a picture, or a turn of some 25 degrees */
 static bool is_a_cut(s_camera_observer_view const &before, s_camera_observer_view const &own)
 {
@@ -330,10 +350,10 @@ static bool is_a_cut(s_camera_observer_view const &before, s_camera_observer_vie
 		dot(before.up, own.up) < 0.9f;
 }
 
-/* A camera that is not the player's own is shown as it was a sixtieth of a second before, when the world shown was the
+/* A camera is shown as it was a sixtieth of a second before, when the world shown was the
    world's. Most move with every picture: that is the last picture's. Some move with the steps, and stood still
    in the last picture: theirs is halfway */
-static void scripted_camera_before(s_camera_pose const *pose, bool stepped, s_camera_observer_view *view)
+static void camera_before(s_camera_pose const *pose, bool stepped, s_camera_observer_view *view)
 {
 	s_camera_observer_view const own = *view;
 	*view = pose->last;
@@ -346,10 +366,14 @@ static void scripted_camera_before(s_camera_pose const *pose, bool stepped, s_ca
 	view->vertical_field_of_view = (pose->last.vertical_field_of_view + own.vertical_field_of_view) * 0.5f;
 }
 
-/* the place a camera shows: where it is and looks */
 static bool is_the_same_place(s_camera_observer_view const &a, s_camera_observer_view const &b)
 {
-	return !memcmp(&a.position, &b.position, sizeof(a.position)) && !memcmp(&a.forward, &b.forward, sizeof(a.forward));
+	return !memcmp(&a.position, &b.position, sizeof(a.position));
+}
+
+static bool is_the_same_look(s_camera_observer_view const &a, s_camera_observer_view const &b)
+{
+	return !memcmp(&a.forward, &b.forward, sizeof(a.forward));
 }
 
 static void cameras_begin(bool stepped)
@@ -360,21 +384,23 @@ static void cameras_begin(bool stepped)
 		s_camera_observer_view *view = &g_camera_observer_cameras[user].view;
 		long const type = camera_get_view_type(user);
 		bool const follows = pose->known && pose->type == type;
-		vector3f shift;
 		pose->own = *view;
 		if (type == _camera_view_first_person || type == _camera_view_following)
 		{
-			/* the look is of this picture: only the place is between two steps */
-			if (stepped && unit_shift(user, &shift))
+			/* the player's: the look is this picture's, at once, and only the place is of the time before */
+			if (follows && distance_squared(pose->last.position, pose->own.position) <= 1.0f)
 			{
-				view->position.x += shift.i;
-				view->position.y += shift.j;
-				view->position.z += shift.k;
+				camera_before(pose, stepped, view);
+				view->forward = pose->own.forward;
+				view->up = pose->own.up;
+				view->vertical_field_of_view = pose->own.vertical_field_of_view;
 			}
 		}
 		else if (follows && !is_a_cut(pose->last, pose->own))
-			scripted_camera_before(pose, stepped, view);
-		pose->stood = follows && is_the_same_place(pose->last, pose->own);
+			camera_before(pose, stepped, view);
+		/* (a player turns the own camera with every picture, also where its place goes with the steps) */
+		pose->stood = follows && is_the_same_place(pose->last, pose->own) && (type == _camera_view_first_person ||
+			type == _camera_view_following || is_the_same_look(pose->last, pose->own));
 		pose->last = pose->own;
 		pose->type = type;
 		pose->known = true;
