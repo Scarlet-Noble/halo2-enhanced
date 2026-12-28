@@ -167,6 +167,8 @@ ROW("`0`: on a Mac with 60 or 120 pictures a second, each is shown when its draw
 SETTING("HALO2_PORT_EVEN_PICTURES", "0|1", "1")
 ROW("so many pictures a second in place of the console's 30. The world keeps its 30 steps a second, and the pictures between two steps show everything on its way. With `120` the menus stay at 60, and on a Mac whose display shows fewer it is `60`. Games over a network stay at 30")
 SETTING("HALO2_PORT_FRAME_RATE", "30|60|120", "30")
+ROW("the pause menu of the campaign has a row for the field of view, 70 to 110 degrees; the number here is the one before the player chose any (`70`: the console's). The choice is kept in `field_of_view.txt` with the saves. Unset: no row, and the console's view")
+SETTING("HALO2_PORT_FIELD_OF_VIEW", "70..110", "")
 ROW("the picture drawn larger: the lines the window gets, or how many times the console's lines are drawn, 2 to 6. Shaded in the lighter way (unset: the console's 480)")
 SETTING("HALO2_PORT_PICTURE", "1080|1440|2160", "")
 SETTING("HALO2_PORT_PICTURE_SCALE", "2..6", "")

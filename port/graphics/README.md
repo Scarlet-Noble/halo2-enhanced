@@ -92,6 +92,7 @@ The tests compare the two paths pixel for pixel.
 | `graphics_time.c`, `graphics_slow.c` | where a frame's time goes; the log's line for a slow frame |
 | `blank_wait.cpp` | the game's own wait for the display. The console's is a loop that keeps the processor busy for most of a picture; here the thread sleeps until the same blank |
 | `held_frames.cpp` | the game's own turn of drawing and showing a picture. With `HALO2_PORT_QUICK_CUTS` the pictures it does not show after a cut are drawn one after the other |
+| `field_of_view.cpp`, `field_of_view_row.cpp`, `graphics_view.c` | `HALO2_PORT_FIELD_OF_VIEW`: a wider view for the drawing of a picture alone, its row in the campaign's pause menu, and its value from game to game |
 | `frame_rate.cpp` | `HALO2_PORT_FRAME_RATE`: how much time each picture gets, with 30, 60 or 120 a second |
 | `frame_rate_controls.cpp` | with 60 or 120, hands each press to the world's next step and keeps the controls' speeds |
 | `frame_rate_poses.cpp` | with 60 or 120, draws the places between two steps of the world |

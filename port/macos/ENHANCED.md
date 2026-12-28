@@ -20,9 +20,14 @@ A window comes before the game. `open -a "Halo 2 Enhanced" --args --options` sho
 - **60 or 120 frames a second** changes only what is shown. The game's own steps stay at 30 a second, and network games are
   shown at 30. With 120 the menus stay at 60, and a display that shows fewer than 120 gets 60.
 
+- **The field of view** is a row of the campaign's pause menu: 70 (the Xbox's) to 110, left and right change it. Only the
+  drawing knows of it: aiming, saves and network games stay as they are. Cutscenes keep their own view and scopes their
+  magnification. "OG Xbox" has no such row.
+
 | Setting in `options.txt` | Values | Without it |
 | --- | --- | --- |
 | `HALO2_PORT_PRESET` | `xbox`, `sharper`, `custom` | the window works it out from the others |
 | `HALO2_PORT_PICTURE` | `1080`, `1440`, `2160` | the Xbox's picture |
 | `HALO2_PORT_FRAME_RATE` | `60`, `120` | 30 |
+| `HALO2_PORT_FIELD_OF_VIEW` | `70` to `110`: the view before one is chosen in the pause menu | 70 |
 | `HALO2_PORT_ASK_OPTIONS` | `0`: the game starts without the window | the window comes first |

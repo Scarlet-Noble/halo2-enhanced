@@ -21,6 +21,7 @@
 #include "simulation_world_and_updates.h"
 #include "frame_rate.h"
 #include "frame_rate_poses.h"
+#include "field_of_view.h"
 
 extern long g_geometry_cache_wait_frame_count;
 
@@ -52,6 +53,7 @@ void render_draw_and_present_frame(void)
 		g_current_game->active_bsp_index != NONE && !simulation_is_waiting_to_run())
 	{
 		port_poses_begin();
+		port_field_of_view_begin();
 		if (picture_is_held() && port_quick_cuts())
 		{
 			/* a picture that is not shown is only for the game's requests for textures and geometry */
@@ -66,6 +68,7 @@ void render_draw_and_present_frame(void)
 		}
 		else
 			render_draw_game_views();
+		port_field_of_view_end();
 		port_poses_end();
 	}
 	else
