@@ -117,7 +117,7 @@ enum
 /* the GLSL450 extended instructions, */
 enum
 {
-	GLSL_ROUND_EVEN = 2, GLSL_FABS = 4, GLSL_FLOOR = 8, GLSL_SQRT = 31, GLSL_SCLAMP = 45, GLSL_NCLAMP = 81
+	GLSL_ROUND_EVEN = 2, GLSL_FABS = 4, GLSL_FLOOR = 8, GLSL_SQRT = 31, GLSL_FMIN = 37, GLSL_FMAX = 40, GLSL_SCLAMP = 45, GLSL_NCLAMP = 81
 };
 /* what a decoration says, */
 enum

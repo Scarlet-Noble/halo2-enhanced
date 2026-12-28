@@ -96,6 +96,9 @@ static int port_vk_draw_shape(struct port_vk_draw *draw, uint64_t number)
 		by_hand = port_vk_light && port_vk_light_by_hand(&pixel->samplers[stage], bytes && !texture->biased, draw->stencils);
 		shape->fixed[stage] = port_vk_fixed_of(&pixel->samplers[stage], mode, shape->shadow_functions[stage] != 0, bytes,
 			texture->texel_bytes == PORT_VK_FOURS ? texture->divisors : NULL, by_hand);
+		if (!by_hand)
+			shape->fixed[stage] |= port_vk_enlarged(pixel, &pixel->samplers[stage], mode,
+				texture->target || texture->snapshot || texture->depth_copy);
 		/* (a texture's own bytes hold the sign already) */
 		if (bytes && !texture->biased)
 			shape->signs |= (DWORD)(pixel->samplers[stage].signs & 15) << 4 * stage;

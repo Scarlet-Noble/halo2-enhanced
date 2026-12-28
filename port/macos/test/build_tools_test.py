@@ -134,7 +134,7 @@ class BuildTools(unittest.TestCase):
             bundle.main()
         compiles = [cmd for cmd in commands if cmd[0] == "xcrun"]
         self.assertEqual([(cmd[-3].name, cmd[-1].name) for cmd in compiles],
-                         [("stub.c", bundle.NAME), ("xiso.c", "xiso")])
+                         [("stub.c", bundle.NAME), ("xiso.c", "xiso"), ("options.m", "options")])
         self.assertEqual(compiles[0][:-3], compiles[1][:-3])
         self.assertIn("-mmacosx-version-min=14.1", compiles[0])
 

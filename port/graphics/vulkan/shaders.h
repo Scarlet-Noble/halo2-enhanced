@@ -219,6 +219,22 @@ PORT_VK_INLINE int port_vk_cube_mode(DWORD mode)
 	return mode == 3 || mode == 11 || mode == 12;
 }
 
+/* Whether a stage of a draw reads one of the small pictures of the menus and the display, which a larger picture shows
+   with clean edges (port_light_enlarged): the draw has no depth test, and the texture is the game's own, a flat one, and no
+   film's picture (linear and 640 wide; a target drawn into is surface). HALO2_PORT_CLEAN_LETTERS=0 turns it off */
+static int port_vk_clean_letters = -1;
+static DWORD port_vk_enlarged(struct port_pixel_state const *state, struct port_sampler const *s, DWORD mode, int surface)
+{
+	if (port_vk_clean_letters < 0)
+	{
+		char const *v = getenv("HALO2_PORT_CLEAN_LETTERS");
+		port_vk_clean_letters = !(v && *v == '0');
+	}
+	return port_vk_light && port_vk_scale > 1 && port_vk_clean_letters && !surface && !state->depth && !state->stencil &&
+		mode == 1 && !s->cube && !s->volume && s->format != PORT_SHADOW_FORMAT && s->mag_filter == D3DTEXF_LINEAR &&
+		!(s->linear && s->width > 512) ? PORT_FIXED_ENLARGED : 0;
+}
+
 /* Returns the PORT_FIXED_ bits for one texture stage in the shader key (graphics_shader.h).
    These encode flags and modes from port_vk_pixel_uniforms. Texture sizes stay in the uniform buffer.
    bytes means the stage reads an image of bytes. fours gives the divisors for an image of fours,

@@ -17,6 +17,8 @@ A window comes before the game. `open -a "Halo 2 Enhanced" --args --options` sho
 - **A larger picture** is drawn larger still (4 times the Xbox's for 1080 lines, 6 times for 1440 and 2160) and averaged
   down, which smooths the edges. It is shaded in the faster way ([the lighter way](../graphics/docs/shaders.md)), so
   colours can differ slightly from the Xbox's.
+- **Letters, logos and the display** are small pictures made for the Xbox's 640 by 480. In a larger picture they get
+  clean edges ([how](../graphics/docs/shaders.md#small-pictures-drawn-large)). The films keep their own size.
 - **60 or 120 frames a second** changes only what is shown. The game's own steps stay at 30 a second, and network games are
   shown at 30. With 120 the menus stay at 60, and a display that shows fewer than 120 gets 60.
 
@@ -24,5 +26,6 @@ A window comes before the game. `open -a "Halo 2 Enhanced" --args --options` sho
 | --- | --- | --- |
 | `HALO2_PORT_PRESET` | `xbox`, `sharper`, `custom` | the window works it out from the others |
 | `HALO2_PORT_PICTURE` | `1080`, `1440`, `2160` | the Xbox's picture |
+| `HALO2_PORT_CLEAN_LETTERS` | `0`: letters and logos as the card enlarges them | clean edges |
 | `HALO2_PORT_FRAME_RATE` | `60`, `120` | 30 |
 | `HALO2_PORT_ASK_OPTIONS` | `0`: the game starts without the window | the window comes first |
