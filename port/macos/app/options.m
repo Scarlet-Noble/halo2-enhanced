@@ -12,6 +12,7 @@
 #define PICTURE @"HALO2_PORT_PICTURE"
 #define FRAME_RATE @"HALO2_PORT_FRAME_RATE"
 #define DETAIL @"HALO2_PORT_SPLIT_SCREEN_DETAIL"
+#define SHADOWS @"HALO2_PORT_STENCIL_SHADOWS"
 /* a setting of the console's own, so every preset leaves it to the player */
 #define WIDESCREEN @"HALO2_PORT_WIDESCREEN"
 #define FULL_SCREEN @"HALO2_PORT_WINDOW_FULLSCREEN"
@@ -74,7 +75,7 @@ static NSInteger place_of(NSString *value, NSString *const *list, NSInteger coun
 @property NSWindow *window;
 @property NSSegmentedControl *preset;
 @property NSPopUpButton *picture, *rate;
-@property NSButton *detail, *widescreen, *fullScreen, *ask;
+@property NSButton *detail, *shadows, *widescreen, *fullScreen, *ask;
 @property NSTextField *note;
 @end
 
@@ -91,6 +92,7 @@ static NSInteger place_of(NSString *value, NSString *const *list, NSInteger coun
     [self.picture selectItemAtIndex:place_of(value_of(self.lines, PICTURE), pictures, COUNT(pictures))];
     [self.rate selectItemAtIndex:place_of(value_of(self.lines, FRAME_RATE), rates, COUNT(rates))];
     self.detail.state = [value_of(self.lines, DETAIL) isEqual:@"1"];
+    self.shadows.state = [value_of(self.lines, SHADOWS) isEqual:@"1"];
     self.widescreen.state = [value_of(self.lines, WIDESCREEN) isEqual:@"1"];
     self.fullScreen.state = [value_of(self.lines, FULL_SCREEN) isEqual:@"1"];
     self.ask.state = ![value_of(self.lines, ASK) isEqual:@"0"];
@@ -107,6 +109,7 @@ static NSInteger place_of(NSString *value, NSString *const *list, NSInteger coun
     set_value(self.lines, PICTURE, pictures[self.picture.indexOfSelectedItem]);
     set_value(self.lines, FRAME_RATE, rates[self.rate.indexOfSelectedItem]);
     set_value(self.lines, DETAIL, self.detail.state ? @"1" : nil);
+    set_value(self.lines, SHADOWS, self.shadows.state ? @"1" : nil);
     set_value(self.lines, WIDESCREEN, self.widescreen.state ? @"1" : nil);
     set_value(self.lines, FULL_SCREEN, self.fullScreen.state ? @"1" : nil);
     set_value(self.lines, ASK, self.ask.state ? nil : @"0");
@@ -125,6 +128,7 @@ static NSInteger place_of(NSString *value, NSString *const *list, NSInteger coun
         [self.picture selectItemAtIndex:preset == SHARPER ? SHARPER_PICTURE : 0];
         [self.rate selectItemAtIndex:preset == SHARPER ? SHARPER_RATE : 0];
         self.detail.state = NSControlStateValueOff;
+        self.shadows.state = NSControlStateValueOff;
     }
     self.preset.selectedSegment = preset;
     self.note.stringValue = preset == XBOX
@@ -149,7 +153,7 @@ static NSInteger place_of(NSString *value, NSString *const *list, NSInteger coun
 - (void)choiceChanged:(id)sender
 {
     NSInteger picture = self.picture.indexOfSelectedItem, rate = self.rate.indexOfSelectedItem;
-    BOOL plain = !self.detail.state;
+    BOOL plain = !self.detail.state && !self.shadows.state;
     if (plain && !picture && !rate)
         [self choose:XBOX];
     else if (plain && picture == SHARPER_PICTURE && rate == SHARPER_RATE)
@@ -192,6 +196,9 @@ static NSInteger place_of(NSString *value, NSString *const *list, NSInteger coun
     self.picture = [self list:@[ @"Xbox (640 × 480)", @"1080p (1440 × 1080)", @"1440p (1920 × 1440)", @"4K (2880 × 2160)" ]];
     self.rate = [self list:@[ @"Xbox (30 a second)", @"60 a second", @"120 a second" ]];
     self.detail = [NSButton checkboxWithTitle:@"Full detail in split screen" target:self action:@selector(choiceChanged:)];
+    self.shadows = [NSButton checkboxWithTitle:@"Stencil shadows: sharp, and on characters too"
+                                        target:self
+                                        action:@selector(choiceChanged:)];
     self.widescreen = [NSButton checkboxWithTitle:@"Widescreen, 16:9 (the Xbox had this setting too)" target:nil action:nil];
     self.fullScreen = [NSButton checkboxWithTitle:@"Start in full screen" target:nil action:nil];
     self.ask = [NSButton checkboxWithTitle:@"Show this window before the game" target:nil action:nil];
@@ -211,6 +218,7 @@ static NSInteger place_of(NSString *value, NSString *const *list, NSInteger coun
         @[ [NSTextField labelWithString:@"Picture:"], self.picture ],
         @[ [NSTextField labelWithString:@"Frames:"], self.rate ],
         @[ none, self.detail ],
+        @[ none, self.shadows ],
         @[ none, self.note ],
         @[ none, self.widescreen ],
         @[ none, self.fullScreen ],

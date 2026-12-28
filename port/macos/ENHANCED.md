@@ -24,10 +24,15 @@ A window comes before the game. `open -a "Halo 2 Enhanced" --args --options` sho
   drawing knows of it: aiming, saves and network games stay as they are. Cutscenes keep their own view and scopes their
   magnification. "OG Xbox" has no such row.
 
+- **Stencil shadows**, off until chosen, are shadows with sharp edges that fall on the level, on other characters and on
+  the character itself, in cutscenes too. The Xbox's are soft and fall on the level alone. "OG Xbox" and "Sharper" keep
+  the Xbox's.
+
 | Setting in `options.txt` | Values | Without it |
 | --- | --- | --- |
 | `HALO2_PORT_PRESET` | `xbox`, `sharper`, `custom` | the window works it out from the others |
 | `HALO2_PORT_PICTURE` | `1080`, `1440`, `2160` | the Xbox's picture |
 | `HALO2_PORT_FRAME_RATE` | `60`, `120` | 30 |
 | `HALO2_PORT_FIELD_OF_VIEW` | `70` to `110`: the view before one is chosen in the pause menu | 70 |
+| `HALO2_PORT_STENCIL_SHADOWS` | `1`: stencil shadows | the Xbox's shadows |
 | `HALO2_PORT_ASK_OPTIONS` | `0`: the game starts without the window | the window comes first |

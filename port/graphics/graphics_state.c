@@ -18,6 +18,7 @@
 #include "graphics_vertex.h"
 #include "graphics_shapes.h"
 #include "graphics_passed.h"
+#include "graphics_stencil_shadows.h"
 
 /* the render state table: a dword per state, indexed by the render state
    (on the console sprite_set_default_states clears D3DRS_ALPHATESTENABLE's entry
@@ -294,6 +295,8 @@ void WINAPI port_D3DDevice_SetScissors(DWORD count, BOOL exclusive, void const *
 	(void)exclusive;
 	if (count && port_passed_asked())
 		port_passed_other(PORT_PASSED_SCISSORS);
+	if (!count)
+		port_stencil_shadow_light_end();        /* (the game's sign that a light is done) */
 }
 
 /* D3DDevice_SetDepthClipPlanes(near, far, flags): three game files pass

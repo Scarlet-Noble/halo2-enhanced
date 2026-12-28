@@ -20,6 +20,7 @@
 #include "graphics_visibility.h"
 #include "graphics_time.h"
 #include "graphics_passed.h"
+#include "graphics_stencil_shadows.h"
 
 /* ---- drawing in the memory ---- */
 
@@ -813,11 +814,18 @@ void port_target_draw(D3DPRIMITIVETYPE primitive, struct port_vertex_out *vertic
 	unsigned const *order, unsigned count)
 {
 	struct port_target_vertices const named = { vertices, order, used, room, count };
+	int shadow;
 	port_time_enter(PORT_TIME_DRAW);
 	port_stop_begin();
 	if (port_passed_asked())
 		port_passed_draw(primitive);
-	port_target_draw_timed(primitive, &named);
+	shadow = port_stencil_shadow_draw(primitive, vertices, order, count);
+	if (shadow == PORT_STENCIL_SHADOW_LIT)
+		port_stencil_shadow_test(1);
+	if (shadow != PORT_STENCIL_SHADOW_TAKEN)
+		port_target_draw_timed(primitive, &named);
+	if (shadow == PORT_STENCIL_SHADOW_LIT)
+		port_stencil_shadow_test(0);
 	port_stop_end();
 	port_time_leave();
 }
