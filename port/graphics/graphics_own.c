@@ -81,6 +81,7 @@ struct port_own_row
 #define OWN_ALPHA 0x1000000u
 #define OWN_BLUE 0x1u
 #define OWN_TRANSITION_OP 0xf006u        /* screen_transition_draw_bitmap sets this operation */
+#define OWN_SENSOR_BORDER 0x46000000u    /* the motion sensor's: k_pulse_border_color, src/radar_blip_rendering.cpp */
 
 /* ---- the programs ---- */
 
@@ -647,7 +648,9 @@ static void port_own_set(struct port_own_program const *p, struct port_own_state
 		s[D3DTSS_MIPFILTER] = D3DTEXF_NONE;
 		s[D3DTSS_MIPMAPLODBIAS] = 0;
 		s[D3DTSS_MAXMIPLEVEL] = 0;
-		s[D3DTSS_BORDERCOLOR] = 0;
+		/* (the lighter way has another shader for a border that is neither black nor white: port_vk_light_by_hand) */
+		s[D3DTSS_BORDERCOLOR] = p == &port_own_programs[P_SENSOR_PULSE] || p == &port_own_programs[P_SENSOR_MASK] ?
+			OWN_SENSOR_BORDER : 0;
 	}
 }
 
