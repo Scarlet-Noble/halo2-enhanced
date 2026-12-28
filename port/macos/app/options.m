@@ -21,11 +21,13 @@ enum preset { XBOX, SHARPER, CUSTOM };
 static NSString *const preset_names[] = {@"xbox", @"sharper", @"custom"};
 /* the values of the two lists, in their order. The first is the console's, for which the file has no line */
 static NSString *const pictures[] = {nil, @"1080", @"1440", @"2160"};
-static NSString *const rates[] = {nil, @"60"};
+static NSString *const rates[] = {nil, @"60", @"120"};
 #define COUNT(list) ((NSInteger)(sizeof(list) / sizeof(*(list))))
 /* what "Sharper" chooses */
 #define SHARPER_PICTURE 2
 #define SHARPER_RATE 1
+/* 120 a second */
+#define FASTEST_RATE 2
 
 /* the name a line of the file sets, or nil for a remark or an empty line */
 static NSString *name_of(NSString *line)
@@ -127,6 +129,11 @@ static NSInteger place_of(NSString *value, NSString *const *list, NSInteger coun
     self.preset.selectedSegment = preset;
     self.note.stringValue = preset == XBOX
         ? @"The game as the Xbox showed it: its picture, its 30 frames a second, its exact shading."
+        : self.rate.indexOfSelectedItem == FASTEST_RATE && NSScreen.mainScreen.maximumFramesPerSecond < 120
+        ? @"This display shows fewer than 120 frames a second, so the game will run at 60."
+        : self.rate.indexOfSelectedItem == FASTEST_RATE
+        ? @"120 frames a second needs a fast Mac. If it stutters, choose a smaller picture or 60. "
+          @"The menus stay at 60, and network games at 30."
         : self.picture.indexOfSelectedItem
         ? @"A larger picture has smoother edges. It is shaded in a faster way, so it can differ slightly from the Xbox. "
           @"The game's rules and speed stay the same."
@@ -183,7 +190,7 @@ static NSInteger place_of(NSString *value, NSString *const *list, NSInteger coun
                                                           target:self
                                                           action:@selector(presetChanged:)];
     self.picture = [self list:@[ @"Xbox (640 × 480)", @"1080p (1440 × 1080)", @"1440p (1920 × 1440)", @"4K (2880 × 2160)" ]];
-    self.rate = [self list:@[ @"Xbox (30 a second)", @"60 a second" ]];
+    self.rate = [self list:@[ @"Xbox (30 a second)", @"60 a second", @"120 a second" ]];
     self.detail = [NSButton checkboxWithTitle:@"Full detail in split screen" target:self action:@selector(choiceChanged:)];
     self.widescreen = [NSButton checkboxWithTitle:@"Widescreen, 16:9 (the Xbox had this setting too)" target:nil action:nil];
     self.fullScreen = [NSButton checkboxWithTitle:@"Start in full screen" target:nil action:nil];

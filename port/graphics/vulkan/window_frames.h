@@ -209,13 +209,13 @@ unsigned long port_vulkan_given_left_out(void)
 	return port_vk_given_left_out;
 }
 
-/* Whether the card finishes within a few milliseconds. The picture is then still in time for the display's next refresh,
+/* Whether the card finishes within a few milliseconds (4, and 2 with 120 pictures a second). The picture is then still in time for the display's next refresh,
    which comes 7 ms after a blank with 120 a second (port/macos/host/display.c) */
 static int port_vk_finished_soon(uint64_t number)
 {
 	struct timespec const rest = { 0, 250000 };
 	int tries;
-	for (tries = 0; tries < 16; tries++)
+	for (tries = 0; tries < (port_frame_rate() == 120 ? 8 : 16); tries++)
 	{
 		port_vk_finished_look();
 		if (number <= port_vk_finished)
@@ -240,7 +240,7 @@ static int port_vk_own_frame_goes(struct port_vk_window_copy const *own)
 	}
 	port_vk_finished_look();
 	in_time = own->number <= port_vk_finished ? in_time + 1 : 0;
-	if (in_time < 120)
+	if (in_time < 2 * port_frame_rate())
 		return 0;
 	behind = 0;
 	return 1;

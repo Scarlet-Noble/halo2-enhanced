@@ -1,5 +1,5 @@
-/* The places between two steps of the world, for 60 pictures a second (frame_rate_poses.cpp).
-   Without HALO2_PORT_FRAME_RATE=60 these do nothing. */
+/* The places between two steps of the world, for 60 or 120 pictures a second (frame_rate_poses.cpp).
+   Without HALO2_PORT_FRAME_RATE these do nothing. */
 
 #ifndef PORT_FRAME_RATE_POSES_H
 #define PORT_FRAME_RATE_POSES_H

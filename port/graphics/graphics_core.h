@@ -275,6 +275,9 @@ void port_record_close(void);
 /* the vertical blank (graphics_device.c) */
 void port_vblank_start(void);
 void port_blank_wait(long long const volatile *count, long long until);
+long long port_half_blanks(void);
+void port_half_blank_wait(long long until);
+void port_half_blank_pace(int half);
 int port_quick_cuts(void);
 int port_frame_rate(void);
 int port_even_pictures(void);

@@ -10,6 +10,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -50,6 +51,17 @@ static pthread_cond_t port_blank_told = PTHREAD_COND_INITIALIZER;
 #endif
 static unsigned long port_blanks = PORT_BLANKS_FROM;
 static unsigned long port_pacing_blank = PORT_BLANKS_FROM;
+
+/* With 120 pictures a second the thread wakes twice a blank, and port_blanks and port_pacing_blank count these halves. The
+   game is told of every second one, so its own count stays at 60 a second: its network, its steps and its films go by that.
+   port_halves are those the game was given (frame_rate.cpp), and port_half_paced says that the picture is to stay one */
+static long long volatile port_halves;
+static int port_half_paced;
+
+static int port_blank_parts(void)
+{
+	return port_frame_rate() == 120 ? 2 : 1;
+}
 
 /* what port_host_fault_stack reports for the vertical blank's thread (1 room
    for a fault report, 0 none), -1 before the thread first runs, for the tests
@@ -122,7 +134,7 @@ static int port_stop_blank(long period)
 }
 
 /* whether each picture is handed to the window at a blank, and the blanks keep step with the display's refreshes, so that
-   every picture stays as long as the next (port/macos/host/display.c): on a Mac with 60 pictures a second in a window that
+   every picture stays as long as the next (port/macos/host/display.c): on a Mac with 60 pictures a second or more in a window that
    waits for the refresh. HALO2_PORT_EVEN_PICTURES=0 turns it off, 1 on without the others */
 int port_even_pictures(void)
 {
@@ -133,7 +145,7 @@ int port_even_pictures(void)
 #ifdef __APPLE__
 		{
 			char const *v = getenv("HALO2_PORT_EVEN_PICTURES"), *wait = getenv("HALO2_PORT_WINDOW_VSYNC");
-			even = v && *v ? *v == '1' : port_frame_rate() == 60 && port_window_wanted() && wait && *wait == '1';
+			even = v && *v ? *v == '1' : port_frame_rate() > 30 && port_window_wanted() && wait && *wait == '1';
 		}
 #endif
 	}
@@ -196,8 +208,8 @@ static void *port_vblank_main(void *unused)
 	while (!port_vblank_stopping)
 	{
 		port_d3dvblankcallback callback;
-		long period = port_vblank_period();
-		int given;
+		long period = port_vblank_period() / port_blank_parts();
+		int given, whole;
 		port_vblank_missed(&next);
 		next.tv_nsec += period;
 #ifdef __APPLE__
@@ -217,10 +229,16 @@ static void *port_vblank_main(void *unused)
 		pthread_cond_broadcast(&port_blank_signal);
 		pthread_mutex_unlock(&port_blank_lock);
 		given = port_stop_blank(period);
-		port_vblank_data.port_vblanks++;
-		port_vblank_data.port_swaps = (DWORD)port_graphics.swaps;
+		if (given)
+			__atomic_add_fetch(&port_halves, 1, __ATOMIC_RELEASE);
+		whole = port_blank_parts() == 1 || (given && port_halves % 2 == 0);
+		if (whole)
+		{
+			port_vblank_data.port_vblanks++;
+			port_vblank_data.port_swaps = (DWORD)port_graphics.swaps;
+		}
 		callback = port_vblank_callback;
-		if (callback && given && !port_vblank_stopping)
+		if (callback && given && whole && !port_vblank_stopping)
 #ifdef PORT_APP
 			port_app_callback(port_app_blank, callback);
 #else
@@ -278,6 +296,23 @@ void port_blank_wait(long long const volatile *count, long long until)
 	port_time_leave();
 }
 
+/* the halves of a blank the game was given, for 120 pictures a second (frame_rate.cpp) */
+long long port_half_blanks(void)
+{
+	return __atomic_load_n(&port_halves, __ATOMIC_ACQUIRE);
+}
+
+void port_half_blank_wait(long long until)
+{
+	port_blank_wait(&port_halves, until);
+}
+
+/* whether the pictures from here on stay half a blank (1), or as long as the presentation block asks (0) */
+void port_half_blank_pace(int half)
+{
+	port_half_paced = half;
+}
+
 /* whether the pictures the game draws and does not show after a cut come without a wait between them
    (held_frames.cpp): HALO2_PORT_QUICK_CUTS, or on a Mac 1 and elsewhere 0 */
 int port_quick_cuts(void)
@@ -295,14 +330,30 @@ int port_quick_cuts(void)
 	return wanted;
 }
 
-/* the pictures a second in a level (frame_rate.cpp): HALO2_PORT_FRAME_RATE, 60, or the console's 30 */
+/* the pictures a second in a level (frame_rate.cpp): HALO2_PORT_FRAME_RATE, 60 or 120, or the console's 30. A window on a
+   Mac's display that shows fewer than 120 a second gets 60 */
 int port_frame_rate(void)
 {
 	static int rate;
 	if (!rate)
 	{
 		char const *v = getenv("HALO2_PORT_FRAME_RATE");
-		rate = v && strcmp(v, "60") == 0 ? 60 : 30;
+		int asked = v && strcmp(v, "60") == 0 ? 60 : v && strcmp(v, "120") == 0 ? 120 : 30;
+#ifdef __APPLE__
+		if (asked == 120 && port_window_wanted())
+		{
+			int const shown = port_mac_display_rate();
+			if (shown > 0 && shown < 115)
+			{
+				char text[160];
+				snprintf(text, sizeof(text), "graphics: the display shows %d pictures a second, so the game draws 60 "
+					"and not 120 (HALO2_PORT_FRAME_RATE)", shown);
+				port_graphics_note(text);
+				asked = 60;
+			}
+		}
+#endif
+		rate = asked;
 	}
 	return rate;
 }
@@ -604,13 +655,15 @@ static void port_present_wait(void)
 		blanks = 1;
 	if (blanks > 4)
 		blanks = 4;
+	if (!port_half_paced)
+		blanks *= (DWORD)port_blank_parts();
 	pthread_mutex_lock(&port_blank_lock);
 	target = port_pacing_blank + blanks;
 	/* by the difference of the two. With a 32-bit long the count comes
 	   round after 2^32 blanks, about 828 days at 60 Hz, and a frame late
 	   just there would wait for all of them again */
 	if ((long)(port_blanks - target) >= 0)
-		port_pacing_blank = late_at_once ? port_blanks : port_blanks + 1;
+		port_pacing_blank = late_at_once ? port_blanks : port_blanks + (port_half_paced ? 1 : (unsigned long)port_blank_parts());
 	else
 	{
 		while ((long)(port_blanks - target) < 0 && !port_vblank_stopping)

@@ -1,4 +1,4 @@
-/* port/macos/host/display.c: when the Mac's display shows its pictures, for the game's clock of 60 blanks a second
+/* port/macos/host/display.c: when the Mac's display shows its pictures, for the game's clock of 60 or 120 blanks a second
    (graphics_device.c's port_vblank_main).
 
    By a clock of its own a picture comes now shortly before a refresh and now shortly after one. On a display with 120
@@ -6,6 +6,7 @@
    clock is moved, by a ten-thousandth of a second a blank at most, until each blank comes shortly after a refresh.
 
    CoreVideo is opened by name, so that a Mac without this call only goes on by the clock. */
+#include <CoreGraphics/CoreGraphics.h>
 #include <CoreVideo/CVDisplayLink.h>
 #include <dlfcn.h>
 #include <mach/mach_time.h>
@@ -44,6 +45,24 @@ void port_mac_display_begin(void)
     mach_timebase_info(&base);
     if (make && tell && start && make(&link) == kCVReturnSuccess && tell(link, on_refresh, NULL) == kCVReturnSuccess)
         start(link);
+}
+
+/* the most pictures a second that the main display shows, 0 when it does not say */
+int port_mac_display_rate(void)
+{
+    void *graphics = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_NOW);
+    if (!graphics)
+        return 0;
+    __typeof__(&CGMainDisplayID) display = dlsym(graphics, "CGMainDisplayID");
+    __typeof__(&CGDisplayCopyDisplayMode) mode_of = dlsym(graphics, "CGDisplayCopyDisplayMode");
+    __typeof__(&CGDisplayModeGetRefreshRate) rate_of = dlsym(graphics, "CGDisplayModeGetRefreshRate");
+    __typeof__(&CGDisplayModeRelease) release = dlsym(graphics, "CGDisplayModeRelease");
+    CGDisplayModeRef const mode = display && mode_of && rate_of && release ? mode_of(display()) : NULL;
+    if (!mode)
+        return 0;
+    double const rate = rate_of(mode);
+    release(mode);
+    return (int)(rate + 0.5);
 }
 
 /* how far the blank at NEXT (CLOCK_MONOTONIC) is to be moved, in nanoseconds. PERIOD is the time between two. 0 for a

@@ -1,8 +1,8 @@
-/* What the console's game moves by one step a picture, with 60 pictures a second
+/* What the console's game moves by one step a picture, with 60 or 120 pictures a second
    (HALO2_PORT_FRAME_RATE, frame_rate.cpp).
 
-   Cloth, chains and the wind of a level take one step a picture whatever time has gone by. With 60
-   pictures they step only with the world, 30 times a second, and get the time of both pictures.
+   Cloth, chains and the wind of a level take one step a picture whatever time has gone by. With
+   more they step only with the world, 30 times a second, and get the time of all pictures since.
    Particles, trails, sounds and the camera's shake go by the time of each picture.
 
    Without the setting this does what game_loop_frame_update in src/game_loop.cpp does.
@@ -30,12 +30,10 @@
 #include "scenario_value_interpolation.h"
 #include "sound_frame_sources.h"
 #include <string.h>
+#include "frame_rate.h"
 #include "frame_rate_poses.h"
 
 extern real g_game_loop_frame_seconds;
-
-/* graphics_device.c: 30 or 60 */
-extern "C" int __cdecl port_frame_rate(void);
 
 static long g_effects_at; /* the game's time at the last step of these */
 static real g_effects_seconds; /* the time gone by since */
@@ -43,7 +41,7 @@ static real g_effects_seconds; /* the time gone by since */
 /* the time for what steps once a picture, or 0 where this picture has none */
 static real step_seconds(real seconds)
 {
-	if (port_frame_rate() != 60)
+	if (port_frame_rate() <= 30)
 		return seconds;
 	long const now = g_game_time_globals->game_time;
 	g_effects_seconds += seconds;

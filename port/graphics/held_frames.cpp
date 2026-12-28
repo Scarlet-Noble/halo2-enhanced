@@ -19,6 +19,7 @@
 #include "render_device.h"
 #include "render_frame_views.h"
 #include "simulation_world_and_updates.h"
+#include "frame_rate.h"
 #include "frame_rate_poses.h"
 
 extern long g_geometry_cache_wait_frame_count;
@@ -72,5 +73,9 @@ void render_draw_and_present_frame(void)
 	bool can_present = !picture_is_held();
 	main_time_wait_for_vblank();
 	if (can_present)
+	{
+		port_pace_by_halves(true);
 		back_buffer_swap(0, 0);
+		port_pace_by_halves(false);
+	}
 }

@@ -7,6 +7,7 @@
 
 #include "vertical_blank_counts.h"
 #include "main_frame_timing.h"
+#include "frame_rate.h"
 
 /* the start of the game's record, whose whole is in main_frame_timing.cpp */
 struct s_frame_timing
@@ -30,6 +31,8 @@ void main_time_wait_for_vblank(void)
 {
 	__int64 elapsed;
 
+	if (port_wait_by_halves())
+		return;
 	/* Wait until one blank before the target so the buffers can swap
 	   on the next blank. Both samples include that next blank. */
 	g_main_time_wait_begin_vblank_count = VBLANK_COUNT + 1;

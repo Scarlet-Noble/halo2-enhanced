@@ -1,12 +1,12 @@
-/* The players' controls with 60 pictures a second (HALO2_PORT_FRAME_RATE, frame_rate.cpp).
+/* The players' controls with 60 or 120 pictures a second (HALO2_PORT_FRAME_RATE, frame_rate.cpp).
 
    The game reads the gamepads once a picture and its world takes the last action in each of its 30
-   steps a second. With 60 pictures there is one between two steps whose action the next one's would
+   steps a second. With more pictures there are some between two steps whose action the next one's would
    replace: a button let go within a sixtieth of a second would never have been pressed. So an action
    that no step has taken adds its buttons to the next. The view and the sticks are the newest.
 
    player_control_build_action also counts pictures and moves the view by a share a picture. Here it
-   counts every second one, and its shares are of half a step.
+   counts those with a step, and its shares are of a picture's part of a step.
 
    Without the setting this does what player_control_submit_local_actions in
    src/player_control_action_submission.cpp does.
@@ -29,13 +29,11 @@
 #include "player_lifecycle.h"
 #include "player_slots.h"
 #include "simulation_world_and_updates.h"
+#include "frame_rate.h"
 #include "frame_rate_poses.h"
 
 enum { k_local_users = 4 };
-static real const k_half_limit_step = 0.012271847f * 0.5f; /* player_control_view.cpp's k_pitch_limit_step */
-
-/* graphics_device.c: 30 or 60 */
-extern "C" int __cdecl port_frame_rate(void);
+static real const k_limit_step = 0.012271847f; /* a step of the world's: player_control_view.cpp's k_pitch_limit_step */
 
 /* what has been asked for since the last step of the world */
 struct s_asked
@@ -65,21 +63,22 @@ static void add_asked(s_player_action *action, s_asked const *asked)
 		action->offhand_weapon_pressure = asked->offhand_pressure;
 }
 
-static real half_of_limit_step(real before, real now)
+static real part_of_limit_step(real before, real now)
 {
 	real const way = now - before;
-	return before + (way > k_half_limit_step ? k_half_limit_step : way < -k_half_limit_step ? -k_half_limit_step : way);
+	real const most = k_limit_step * port_picture_share();
+	return before + (way > most ? most : way < -most ? -most : way);
 }
 
-/* The view's limits up and down go to a seat's by a small step a picture. With 60 pictures the step is half as long, and
+/* The view's limits up and down go to a seat's by a small step a picture. With more pictures the step is as much shorter, and
    a view that a limit pushes moves evenly */
 static void ease_pitch_limits(s_player_control_action_state const &before, s_player_control_action_state *state,
 	s_player_action *action)
 {
 	real const lowest = state->minimum_pitch;
 	real const highest = state->maximum_pitch;
-	state->minimum_pitch = half_of_limit_step(before.minimum_pitch, lowest);
-	state->maximum_pitch = half_of_limit_step(before.maximum_pitch, highest);
+	state->minimum_pitch = part_of_limit_step(before.minimum_pitch, lowest);
+	state->maximum_pitch = part_of_limit_step(before.maximum_pitch, highest);
 	if (state->facing.pitch == lowest && state->minimum_pitch < lowest)
 		state->facing.pitch = state->minimum_pitch;
 	else if (state->facing.pitch == highest && state->maximum_pitch > highest)
@@ -87,7 +86,7 @@ static void ease_pitch_limits(s_player_control_action_state const &before, s_pla
 	action->facing_pitch = state->facing.pitch;
 }
 
-static void build_action_at_60(long user_index, long player_index, real frame_seconds, real elapsed_seconds, bool between,
+static void build_action_of_part(long user_index, long player_index, real frame_seconds, real elapsed_seconds, bool between,
 	s_player_action *action)
 {
 	s_player_control_action_state *state = (s_player_control_action_state *)&g_player_control_globals->entries[user_index];
@@ -96,7 +95,7 @@ static void build_action_at_60(long user_index, long player_index, real frame_se
 	s_asked asked;
 
 	/* the view levels itself by the way of one step (player_control_apply_look_delta) */
-	g_game_time_globals->seconds_per_tick = step * 0.5f;
+	g_game_time_globals->seconds_per_tick = step * port_picture_share();
 	player_control_build_action(player_index, frame_seconds, elapsed_seconds, action);
 	g_game_time_globals->seconds_per_tick = step;
 	if (between)
@@ -122,21 +121,21 @@ void __stdcall player_control_submit_local_actions(real frame_seconds, real elap
 {
 	s_player_action actions[k_local_users];
 	dword user_mask = 0;
-	bool const at_60 = port_frame_rate() == 60 && !game_mode_uses_network() && !game_time_is_paused();
-	bool const between = at_60 && is_between_steps();
+	bool const more = port_frame_rate() > 30 && !game_mode_uses_network() && !game_time_is_paused();
+	bool const between = more && is_between_steps();
 
 	for (long user_index = 0; user_index < (long)k_local_users; user_index++)
 	{
 		long const player_index = player_get_index(user_index);
 		if (player_index == NONE)
 			continue;
-		if (at_60)
-			build_action_at_60(user_index, player_index, frame_seconds, elapsed_seconds, between, &actions[user_index]);
+		if (more)
+			build_action_of_part(user_index, player_index, frame_seconds, elapsed_seconds, between, &actions[user_index]);
 		else
 			player_control_build_action(player_index, frame_seconds, elapsed_seconds, &actions[user_index]);
 		user_mask |= 1 << user_index;
 	}
-	g_asked_mask = at_60 ? user_mask : 0;
+	g_asked_mask = more ? user_mask : 0;
 	g_asked_at = g_game_time_globals->game_time;
 
 	/* the steps of this picture come next */
