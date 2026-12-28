@@ -396,6 +396,8 @@ GROUP_OUTSIDE("The Mac's test driver (port/macos/drive)", "macos")
 ROW("a socket at which the driver asks for the game's memory; a file that gets the time of each picture")
 SETTING("HALO2_PORT_MACOS_LOOK", "file", "")
 SETTING("HALO2_PORT_MACOS_RECORD", "file", "")
+ROW("`0`: on a Mac the window library copies the finished picture to the window, in place of the shorter way that shows it from where the card left it")
+SETTING("HALO2_PORT_MACOS_SHOW", "0", "")
 
 GROUP_OUTSIDE("The program's own notes, and the tools", "runtime, compat, winplay")
 ROW("another settings file; `0`: none is read or written")

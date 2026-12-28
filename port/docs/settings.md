@@ -183,6 +183,7 @@ set.
 | `HALO2_PORT_VULKAN_RING_PARTS`, `HALO2_PORT_VULKAN_RING_ROOM` | the tests' own: the parts and the size of the rings |  |
 | **The Mac's test driver (port/macos/drive) (`macos/`)** | | |
 | `HALO2_PORT_MACOS_LOOK`, `HALO2_PORT_MACOS_RECORD` | a socket at which the driver asks for the game's memory; a file that gets the time of each picture |  |
+| `HALO2_PORT_MACOS_SHOW` | `0`: on a Mac the window library copies the finished picture to the window, in place of the shorter way that shows it from where the card left it |  |
 | **The program's own notes, and the tools (`runtime/`, `compat/`, `winplay/`)** | | |
 | `HALO2_PORT_SETTINGS_FILE` | another settings file; `0`: none is read or written |  |
 | `HALO2_PORT_FILE_FIRST` | the names of settings that a player's start chose, and not the player, so that the settings file goes before them |  |

@@ -55,8 +55,9 @@ A DualSense over USB works (cross = A, circle = B, Options = Start), or keyboard
 Full screen: Option+Return.
 
 WHAT TO EXPECT
-A window before the game has the choices: the picture's size, 60 frames a second, and the preset "OG Xbox", which is the
-game as it was on the Xbox. For that alone, take "Halo 2 Port". The two keep their saves and settings apart.
+A window before the game has the choices: the picture's size, 60 or 120 frames a second, and the preset "OG Xbox", which
+is the game as it was on the Xbox. 120 needs a display that can show it and a fast Mac.
+In the campaign's pause menu, FIELD OF VIEW goes from 70 to 110 with left and right (not with "OG Xbox"). For that alone, take "Halo 2 Port". The two keep their saves and settings apart.
 Every campaign level has been started on one Mac (M3 Pro) by a script. Only the first ones have been played by hand.
 System link is new: it has been tried between copies on one Mac, not yet between two computers.
 The first visit to a place can stutter while shaders are made. The first start can take half a minute.
