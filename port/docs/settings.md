@@ -101,7 +101,6 @@ set.
 | `HALO2_PORT_EVEN_PICTURES` | `0`: on a Mac with 60 or 120 pictures a second, each is shown when its drawing is done and not in step with the display | `1` |
 | `HALO2_PORT_FRAME_RATE` | so many pictures a second in place of the console's 30. The world keeps its 30 steps a second, and the pictures between two steps show everything on its way. With `120` the menus stay at 60, and on a Mac whose display shows fewer it is `60`. Games over a network stay at 30 | `30` |
 | `HALO2_PORT_PICTURE`, `HALO2_PORT_PICTURE_SCALE` | the picture drawn larger: the lines the window gets, or how many times the console's lines are drawn, 2 to 6. Shaded in the lighter way (unset: the console's 480) |  |
-| `HALO2_PORT_CLEAN_LETTERS` | `0`: in a larger picture the letters and signs of the menus and the display are enlarged by the card's own filter, and not with clean edges | `1` |
 | `HALO2_PORT_OWN_SHAPES` | the shapes of the game's own passes (the menus' pictures, the glow, the fog, the sun, the scopes), made ready at the start: `0` none, `1` the usual ones, `2` all (unset: `2` on a graphics card, else `1`) |  |
 | `HALO2_PORT_DRIVER_CODE` | `0`: the graphics driver's finished code is not kept. Unset: a file, `driver-code.bin`, and a folder, `driver-code`, with the saves keep it, 288 MB at most, so that a start has less to make; both may be deleted at any time | `1` |
 | **The sound (`sound/`)** | | |

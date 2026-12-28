@@ -29,7 +29,7 @@
                                             the game's have 800 to 1,220 */
 #define PORT_VK_ASKED_ROOM 512           /* extra room for shapes draws ask for and pipelines kept from earlier levels */
 #endif
-#define PORT_VK_OWN_ROOM 384             /* and of the game's own passes, some of them twice in a larger picture */
+#define PORT_VK_OWN_ROOM 256             /* and of the game's own passes */
 #define PORT_VK_SHAPES_THREADS 8         /* the most threads that make them */
 #define PORT_VK_SHAPES_LATER 0x40000000u /* a turn after every one of a level's */
 #define PORT_VK_LEVEL_LATER 0x10000000u  /* and one after those of a level that are sure to be drawn */

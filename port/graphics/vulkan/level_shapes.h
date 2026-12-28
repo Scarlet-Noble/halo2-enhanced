@@ -91,8 +91,6 @@ static int port_vk_pass_record(struct port_level_pass const *pass, struct port_v
 		by_hand = port_vk_light && port_vk_light_by_hand(s, (pass->surfaces & 1u << stage) != 0, stencils);
 		record.shape.fixed[stage] = port_vk_fixed_of(s, mode, record.shape.shadow_functions[stage] != 0, bytes == 4,
 			bytes == PORT_VK_FOURS ? divisors : NULL, by_hand);
-		if (!by_hand)
-			record.shape.fixed[stage] |= port_vk_enlarged(&pixel, s, mode, (pass->surfaces & 1u << stage) != 0);
 		if (bytes == 4 && (!port_vk_light || (pass->surfaces & 1u << stage)))
 			record.shape.signs |= (DWORD)(s->signs & 15) << 4 * stage;
 	}
@@ -130,15 +128,17 @@ static int port_vk_pass_there(struct port_vk_shape_record const *record)
    make them beside the game, before what is left of the file's. A pass that the
    file has too keeps its place there and is made in the game's own turn, also
    where the file's part had no room for it */
-static int port_vk_own_record(struct port_vk_shape_record const *record)
+static int port_vk_own_pass(struct port_level_pass const *pass, void *unused)
 {
+	struct port_vk_shape_record record;
 	int i = port_vk_shapes_count, own = i - port_vk_shapes_filed, filed;
 	unsigned const turn = PORT_VK_SHAPES_LATER - PORT_VK_OWN_ROOM + (unsigned)port_vk_own_turn;
+	(void)unused;
 	if (own == PORT_VK_OWN_ROOM || port_vk_shapes_first + port_vk_own_turn >= port_vk_pipelines_most())
 		return 0;
-	if (port_vk_pass_there(record))
+	if (!port_vk_pass_record(pass, &record) || port_vk_pass_there(&record))
 		return 1;
-	filed = port_vk_shapes_find(record);
+	filed = port_vk_shapes_find(&record);
 	/* (one that both the menus and the levels draw comes twice and is counted
 	   once, or the last passes would have no place) */
 	if (filed >= port_vk_shapes_filed || (filed >= 0 && port_vk_shapes[filed].turn < PORT_VK_SHAPES_LATER))
@@ -153,34 +153,14 @@ static int port_vk_own_record(struct port_vk_shape_record const *record)
 		pthread_mutex_unlock(&port_vk_shapes_lock);
 		return 1;
 	}
-	port_vk_own_records[own] = *record;
+	port_vk_own_records[own] = record;
 	pthread_mutex_lock(&port_vk_shapes_lock);
-	port_vk_shapes_set(i, &port_vk_own_records[own], port_vk_key_hash(record, sizeof(*record)), turn, PORT_VK_SHAPE_WAITS,
+	port_vk_shapes_set(i, &port_vk_own_records[own], port_vk_key_hash(&record, sizeof(record)), turn, PORT_VK_SHAPE_WAITS,
 		VK_NULL_HANDLE);
 	port_vk_shapes_count = port_vk_shapes_listed = i + 1;
 	port_vk_own_counts[0]++;
 	pthread_mutex_unlock(&port_vk_shapes_lock);
 	return 1;
-}
-
-/* A pass is known before its picture. In a larger one it may be a small picture's, enlarged with clean edges, or a film's
-   or a target's, which is not (port_vk_enlarged): then both shapes go on the list */
-static int port_vk_own_pass(struct port_level_pass const *pass, void *unused)
-{
-	struct port_vk_shape_record record;
-	DWORD enlarged = 0;
-	int stage;
-	(void)unused;
-	if (!port_vk_pass_record(pass, &record))
-		return 1;
-	if (!port_vk_own_record(&record))
-		return 0;
-	for (stage = 0; stage < PORT_TEXTURE_STAGES; stage++)
-	{
-		enlarged |= record.shape.fixed[stage] & PORT_FIXED_ENLARGED;
-		record.shape.fixed[stage] &= ~PORT_FIXED_ENLARGED;
-	}
-	return !enlarged || port_vk_own_record(&record);
 }
 
 /* Reads the shader settings and tries to reserve records for level passes and later draw requests. */

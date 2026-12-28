@@ -115,10 +115,6 @@ enum { PORT_LIGHT_FLAT, PORT_LIGHT_CUBE, PORT_LIGHT_VOLUME };
 #define PORT_FIXED_LIGHT_KIND 29
 #define PORT_LIGHT_KIND_OF(fixed) ((int)((fixed) >> PORT_FIXED_LIGHT_KIND & 3u))
 
-/* and, for a flat one of the menus' and the display's small pictures in a larger picture: enlarged along its edges
-   (port_light_enlarged) */
-#define PORT_FIXED_ENLARGED 0x10000000u
-
 /* whether shaders draw into targets with more pixels than the console's (HALO2_PORT_PICTURE_SCALE) */
 void port_shader_scaled_told(int on);
 #define PORT_FIXED_SET 1u             /* the stage's numbers below are the key's */
