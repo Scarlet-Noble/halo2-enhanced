@@ -283,6 +283,9 @@ static void port_vk_release_buffers(void)
 	port_vk_carry_state = 0;
 	for (i = 0; i < PORT_VULKAN_WINDOW_COPIES; i++)
 	{
+#ifdef PORT_MACOS_COMPAT_H
+		port_mac_show_forget(port_vk_window_copies[i].bytes);
+#endif
 		PORT_VK_GO(vkDestroyBuffer, port_vk_window_copies[i].buffer);
 		PORT_VK_GO(vkFreeMemory, port_vk_window_copies[i].memory);
 		memset(&port_vk_window_copies[i], 0, sizeof(port_vk_window_copies[i]));

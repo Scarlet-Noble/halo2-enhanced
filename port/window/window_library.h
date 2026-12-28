@@ -163,6 +163,7 @@ struct port_library_calls
 	int (*window_display)(void *window); /* both: the display the window is on, and the mode that display is in */
 	int (*display_mode)(int display, struct port_library_mode *mode);
 	void *(*driver_call)(const char *name);
+	void *(*metal_layer)(void *renderer); /* a Mac's: what the renderer draws in */
 };
 extern struct port_library_calls port_library;
 

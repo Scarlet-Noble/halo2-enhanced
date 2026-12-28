@@ -36,6 +36,11 @@ void port_mac_rank_clock(void);
 void port_mac_display_begin(void);
 int port_mac_display_rate(void);
 long port_mac_display_nudge(const struct timespec *next, long period);
+/* shown.c */
+int port_mac_show(void *layer, const void *pixels, unsigned width, unsigned height, unsigned pitch, int x, int y,
+                  unsigned to_width, unsigned to_height);
+int port_mac_show_reads(const void *pixels);
+void port_mac_show_forget(const void *pixels);
 int port_mac_yield(void);
 #define sched_yield port_mac_yield
 

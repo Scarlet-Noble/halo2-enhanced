@@ -14,7 +14,12 @@
    wait. Frames reach it in order, and any older copies left are dropped.
    Each copy keeps the number of the submission that carries it (port_vk_submitted), so it is
    known finished once port_vk_finished reaches it. */
+#ifdef PORT_MACOS_COMPAT_H
+/* (the Mac's window reads a frame where it lies, and for two or three more pictures: port/macos/host/shown.c) */
+#define PORT_VULKAN_WINDOW_COPIES 6
+#else
 #define PORT_VULKAN_WINDOW_COPIES 3
+#endif
 struct port_vk_window_copy
 {
 	VkBuffer buffer;
@@ -96,6 +101,17 @@ static struct port_vulkan_image *port_vk_window_sized(struct port_vulkan_image *
 		port_vk_window_image : image;
 }
 
+/* whether the window still reads the frame it was handed from this buffer */
+static int port_vk_window_reads(struct port_vk_window_copy const *copy)
+{
+#ifdef PORT_MACOS_COMPAT_H
+	return port_mac_show_reads(copy->bytes);
+#else
+	(void)copy;
+	return 0;
+#endif
+}
+
 static int port_vk_window_record(struct port_vulkan_image *image, struct port_target const *target, unsigned long frame)
 {
 	struct port_vk_window_copy *copy = NULL;
@@ -110,7 +126,7 @@ static int port_vk_window_record(struct port_vulkan_image *image, struct port_ta
 	   handed on or passed over was finished, so nothing still writes it);
 	   with none, the oldest frame not handed on is let go, once finished */
 	for (k = 0; k < PORT_VULKAN_WINDOW_COPIES && !copy; k++)
-		if (!port_vk_window_copies[k].filled)
+		if (!port_vk_window_copies[k].filled && !port_vk_window_reads(&port_vk_window_copies[k]))
 			copy = &port_vk_window_copies[k];
 	if (!copy)
 		for (k = 0; k < PORT_VULKAN_WINDOW_COPIES; k++)
@@ -119,6 +135,11 @@ static int port_vk_window_record(struct port_vulkan_image *image, struct port_ta
 	if (copy->filled && !port_vk_wait_number(copy->number) && !port_vk_flush(PORT_DRAIN_BUFFER))
 		return 0;
 	copy->filled = 0;
+	for (k = 0; k < 400 && port_vk_window_reads(copy); k++)
+	{
+		struct timespec const rest = { 0, 250000 };
+		nanosleep(&rest, NULL);
+	}
 	if (copy->size < size)
 	{
 		if (copy->buffer)
@@ -127,6 +148,9 @@ static int port_vk_window_record(struct port_vulkan_image *image, struct port_ta
 			   is let go */
 			if (!port_vk_flush(PORT_DRAIN_BUFFER))
 				return 0;
+#ifdef PORT_MACOS_COMPAT_H
+			port_mac_show_forget(copy->bytes);
+#endif
 			vkDestroyBuffer(port_vk_device, copy->buffer, NULL);
 			vkFreeMemory(port_vk_device, copy->memory, NULL);
 			memset(copy, 0, sizeof(*copy));

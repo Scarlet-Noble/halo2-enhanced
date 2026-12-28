@@ -91,6 +91,7 @@ static const struct port_library_name port_library_renderer_optional[] = {
 	{&port_library.display_mode, "SDL_GetCurrentDisplayMode"},
 	{&port_library.render_target, "SDL_SetRenderTarget"},
 	{&port_library.driver_call, "SDL_GL_GetProcAddress"},
+	{&port_library.metal_layer, "SDL_RenderGetMetalLayer"},
 	{NULL, NULL}};
 
 /* a table's calls looked up: the first name the library lacks, or NULL when it has them all */

@@ -493,6 +493,30 @@ static void port_library_hand_over(void)
 	port_library_trouble.failing = 0;
 }
 
+/* a Mac's graphics chip draws the frame from the memory it lies in, with no copy (port/macos/host/shown.c): 1, or 0 for the
+   renderer's way */
+static int port_library_shown_in_place(const unsigned char *pixels, unsigned width, unsigned height, unsigned pitch,
+	const struct port_window_picture *picture, int smooth)
+{
+#ifdef PORT_MACOS_COMPAT_H
+	const double began = port_window_clock();
+	if (!port_library.metal_layer || port_library_drawing.software || port_library_kept.wanted ||
+		smooth == PORT_WINDOW_SHARP || (smooth == PORT_WINDOW_NEAREST && (picture->width != width || picture->height != height)) ||
+		!port_mac_show(port_library.metal_layer(port_library_drawing.renderer), pixels, width, height, pitch, (int)picture->x,
+			(int)picture->y, picture->width, picture->height))
+		return 0;
+	if (port_library_drawing.waits)
+		port_window_on_waited(port_window_clock() - began);
+	port_window_on_part(PORT_WINDOW_PART_HANDOVER, port_window_clock() - began);
+	port_library_trouble.drew = 1;
+	port_library_trouble.failing = 0;
+	return 1;
+#else
+	(void)pixels, (void)width, (void)height, (void)pitch, (void)picture, (void)smooth;
+	return 0;
+#endif
+}
+
 /* a frame by the renderer: 1; 0 where it is left out; -1 when the renderer gave up, and the surface has to draw it */
 static int port_library_render(const unsigned char *pixels, unsigned width, unsigned height, unsigned pitch,
 	struct port_window_picture *picture)
@@ -512,6 +536,8 @@ static int port_library_render(const unsigned char *pixels, unsigned width, unsi
 	smooth = port_library_smoothing(width, height, picture);
 	if (smooth < 0)
 		return 0;
+	if (port_library_shown_in_place(pixels, width, height, pitch, picture, smooth))
+		return 1;
 	if (!port_library_ready_frame(width, height, smooth == PORT_WINDOW_LINEAR))
 		return port_library_renderer_failed("make a texture of the frame's size");
 	began = port_window_clock();
