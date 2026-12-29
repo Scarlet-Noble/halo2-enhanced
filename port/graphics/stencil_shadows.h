@@ -19,7 +19,7 @@ extern "C" void __cdecl port_stencil_shadow_objects(void);
 extern "C" void __cdecl port_stencil_shadow_object(long object, float strength, int seen, int kind);
 /* its kind: the leaves of scenery cast nothing. What is no character has hard edges: its sides away from the light are dark
    by the game's own shading, and its own shadow does not darken them once more */
-enum { k_stencil_object_is_scenery = 1, k_stencil_object_keeps_dark_side = 2 };
+enum { k_stencil_object_is_scenery = 1, k_stencil_object_keeps_dark_side = 2, k_stencil_object_in_cutscene = 4 };
 /* Where the light at hand is, once its constants are set. Then how far the shadow of its object goes before the level stops
    it: the middle of the object, the two ways across the light, how far the K_SHADOW_GROUND_SIDE squared places reach to
    each side, and at each how far past the middle the level is, along the light */

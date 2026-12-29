@@ -38,6 +38,7 @@
 #include "screen_transition_drawing.h"
 #include "light_visibility_storage.h"
 #include "shadow_light_definition.h"
+#include "cutscene_state.h"
 #include "shadow_light_frame.h"
 #include "light_datum.h"
 #include "cache_file_record.h"
@@ -401,7 +402,8 @@ bool __stdcall object_shadow_render(long object_index, real input_alpha)
 						port_stencil_shadow_object(object_index, seen * strength, !is_first_person_unit,
 							(object->object_type == _object_kind_scenery ? k_stencil_object_is_scenery : 0) |
 								(object->object_type == _object_kind_biped || object->object_type == _object_kind_vehicle ||
-									object->object_type == _object_kind_creature ? 0 : k_stencil_object_keeps_dark_side));
+									object->object_type == _object_kind_creature ? 0 : k_stencil_object_keeps_dark_side) |
+								(g_cutscene_globals && g_cutscene_globals->is_playing ? k_stencil_object_in_cutscene : 0));
 						// Fit a cylinder around the object and its attachments along the shadow direction.
 						vector3f const *direction = &lighting->shadow_direction;
 						object_shadow_bounds_extend(object_index, &object->bounds_center, direction, &radial, &axial);

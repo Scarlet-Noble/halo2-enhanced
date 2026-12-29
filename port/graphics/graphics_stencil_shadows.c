@@ -157,6 +157,7 @@ struct port_shadow_work
 	unsigned own_vertices;        /* the vertices of the volume at hand without those that cuts have made */
 	int outside;                  /* the eye is outside the volume at hand (port_shadow_eye_outside) */
 	int close_up;                 /* the eye is in the character at hand (port_shadow_eye_within) */
+	int in_cutscene;              /* a cutscene plays */
 	int taking_sheer;             /* the triangles being kept are of a cut-out texture */
 	int whole;                    /* the light at hand has a map of its own (port_shadow_light) */
 	/* How far the level lets the shadow of the object at hand go (stencil_shadows.h) */
@@ -1436,7 +1437,8 @@ static int port_shadow_eye_within(void)
 	float eye[3], to[3], half[3], radius_squared;
 	unsigned i, k;
 	/* (the player's own body is not in the picture, and its shadow stays) */
-	if (shadow.unseen || shadow.keeps_dark_side || shadow.level_corners != UINT32_MAX || !port_shadow_eye(eye))
+	/* (in play a crowding ally would lose the shadow and get it back a step later) */
+	if (!shadow.in_cutscene || shadow.unseen || shadow.keeps_dark_side || shadow.level_corners != UINT32_MAX || !port_shadow_eye(eye))
 		return 0;
 	for (i = 0; i < shadow.corner_count; i++)
 		if (shadow.corners[i].number)
@@ -2489,6 +2491,7 @@ void port_stencil_shadow_object(int32_t object, float strength, int seen, int ki
 	shadow.unseen = !seen;
 	shadow.scenery = (kind & 1) != 0;
 	shadow.keeps_dark_side = (kind & 2) != 0;
+	shadow.in_cutscene = (kind & 4) != 0;
 	shadow.step = part >= 1.0f ? PORT_SHADOW_STEPS : part > 0.0f ? (int)(part * PORT_SHADOW_STEPS + 0.5f) : 0;
 }
 
