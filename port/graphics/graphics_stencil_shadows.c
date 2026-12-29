@@ -109,6 +109,7 @@ struct port_shadow_corner
 	float spread;                 /* how large they are together: near the normal's length where they lie almost flat */
 	float behind;                 /* how far behind it the volume begins, in the world's units */
 	uint32_t number;              /* its place among the volume's corners plus one: 0 for one of dark triangles alone */
+	uint32_t sheer;               /* of a cut-out texture, which has holes (port_shadow_texture_holes) */
 	uint32_t next;
 };
 struct port_shadow_edge
@@ -156,6 +157,7 @@ struct port_shadow_work
 	unsigned own_vertices;        /* the vertices of the volume at hand without those that cuts have made */
 	int outside;                  /* the eye is outside the volume at hand (port_shadow_eye_outside) */
 	int close_up;                 /* the eye is in the character at hand (port_shadow_eye_within) */
+	int taking_sheer;             /* the triangles being kept are of a cut-out texture */
 	int whole;                    /* the light at hand has a map of its own (port_shadow_light) */
 	/* How far the level lets the shadow of the object at hand go (stencil_shadows.h) */
 	struct { int known; float middle[3], forward[3], right[3], up[3], reach, depths[PORT_GROUND_SIDE * PORT_GROUND_SIDE]; } ground;
@@ -385,7 +387,7 @@ static uint32_t port_shadow_corner_of(struct port_vertex_out const *v)
 	memset(corner->normal, 0, sizeof(corner->normal));
 	corner->spread = 0.0f;
 	corner->behind = PORT_LIGHT_BEHIND;
-	corner->number = 0;
+	corner->number = corner->sheer = 0;
 	corner->next = shadow.corner_slots[slot];
 	return (shadow.corner_slots[slot] = ++shadow.corner_count) - 1;
 }
@@ -408,6 +410,8 @@ static uint32_t port_shadow_corner_named(struct port_vertex_out const *vertices,
 		port_shadow_named[at].corner = port_shadow_corner_of(&vertices[at]);
 		port_shadow_named[at].draw = port_shadow_draw_number;
 	}
+	if (shadow.taking_sheer)
+		shadow.corners[port_shadow_named[at].corner].sheer = 1;
 	return port_shadow_named[at].corner;
 }
 
@@ -1082,7 +1086,7 @@ static void port_shadow_level_cast(float radius)
 						way[j] = made->at[j] - shadow.light[j];
 					made->key[0] = (float)name;
 					made->key[2] = sqrtf(port_shadow_dot(way, way)) / radius;
-					made->number = 0;
+					made->number = made->sheer = 0;
 					made->behind = surface->both_sides ? PORT_SHEET_BEHIND : -PORT_LEVEL_BEFORE;
 					made->next = name;            /* (to forget its number by) */
 					port_level.named[name] = shadow.corner_count++;
@@ -1224,8 +1228,15 @@ int port_stencil_shadow_draw(D3DPRIMITIVETYPE primitive, struct port_vertex_out 
 	/* (nothing of an object goes to the map, which is never cleared: port_stencil_shadow_clears) */
 	if (shadow.lost || (!shadow.triangle_count && !port_shadow_light(0)))
 		return PORT_STENCIL_SHADOW_TAKEN;
-	if (!shadow.scenery || !port_shadow_texture_holes())
-		port_shadow_take(primitive, vertices, order, count);
+	{
+		int const holes = port_shadow_texture_holes();
+		if (!shadow.scenery || !holes)
+		{
+			shadow.taking_sheer = holes;
+			port_shadow_take(primitive, vertices, order, count);
+			shadow.taking_sheer = 0;
+		}
+	}
 	return PORT_STENCIL_SHADOW_TAKEN;
 }
 
@@ -1560,6 +1571,7 @@ static void port_shadow_soften(void)
 		part = part < 0.0f ? 0.0f : part > 1.0f ? 1.0f : part * part * (3.0f - 2.0f * part);
 		port_shadow_vertex(corner->at, out);
 		out->w *= 1.0f - PORT_SOFT_NEARER;
+		out->point_size = corner->sheer ? 2.0f : 1.0f;     /* (read by port_shadow_floating; triangles have no size) */
 		part = 1.0f - part * (1.0f - port_shadow_left_own(shadow.step));
 		out->color[0] = out->color[1] = out->color[2] = part;
 		out->color[3] = 1.0f;
@@ -1885,17 +1897,27 @@ static void port_shadow_step_end(void)
 }
 
 #define PORT_SOFT_FURTHER 0.008f
-/* The triangles drawn again a little farther off. Where they still are in front of the picture, they float before it (glass,
-   a hologram, the holes of a cut-out texture), and nothing is painted there */
-static void port_shadow_floating(struct port_vertex_out *at, unsigned used, unsigned room, unsigned const *order, unsigned count)
+/* The shaded triangles of cut-out textures drawn again a little farther off. Where they still are in front of the picture,
+   they float before it (the holes of the texture), and nothing is painted there */
+static void port_shadow_floating(struct port_vertex_out const *at, unsigned const *order, unsigned count)
 {
+	static struct port_vertex_out *made;
+	static unsigned *made_order, room, order_room;
 	float const further = (1.0f + PORT_SOFT_FURTHER) / (1.0f - PORT_SOFT_NEARER);
-	unsigned i;
-	for (i = 0; i < used; i++)
-		at[i].w *= further;
-	port_target_draw(D3DPT_TRIANGLELIST, at, used, room, order, count);
-	for (i = 0; i < used; i++)
-		at[i].w /= further;
+	unsigned i, k, n = 0;
+	if (!port_shadow_room((void **)&made, &room, 2 * count + PORT_SHADOW_SPARE, sizeof(*made)) ||
+		!port_shadow_room((void **)&made_order, &order_room, count, sizeof(*made_order)))
+		return;
+	for (i = 0; i + 2 < count; i += 3)
+		if (at[order[i]].point_size > 1.5f && at[order[i + 1]].point_size > 1.5f && at[order[i + 2]].point_size > 1.5f)
+			for (k = 0; k < 3; k++, n++)
+			{
+				made[n] = at[order[i + k]];
+				made[n].w *= further;
+				made_order[n] = n;
+			}
+	if (n)
+		port_target_draw(D3DPT_TRIANGLELIST, made, n, room, made_order, n);
 }
 
 /* The sides that keep their own shade are marked as dark before the first volume is darkened, so nothing is taken from them */
@@ -1958,7 +1980,7 @@ static void port_shadow_darken(void)
 		D3D__RenderState[D3DRS_COLORWRITEENABLE] = 0;
 		D3D__RenderState[D3DRS_ZENABLE] = D3DZB_USEW;
 		port_shadow_part_of(passing.soft, passing.soft_count, passing.all_part.low, passing.all_part.high);
-		port_shadow_floating(passing.soft, passing.soft_count, passing.soft_room, passing.soft_order, passing.soft_order_count);
+		port_shadow_floating(passing.soft, passing.soft_order, passing.soft_order_count);
 		D3D__RenderState[D3DRS_STENCILWRITEMASK] = 255;
 		D3D__RenderState[D3DRS_STENCILFUNC] = D3DCMP_EQUAL;
 		D3D__RenderState[D3DRS_STENCILREF] = 0;
