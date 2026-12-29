@@ -79,8 +79,8 @@ enum { PORT_ROW_PROJECTION = 0, PORT_ROW_WINDOW = 8, PORT_ROW_LIGHT = 31, PORT_R
 /* ...and on a character, whose face and armor are to be seen all the same */
 #define PORT_SHADOW_LEFT_OWN 130
 /* An object's shadow is as strong as stencil_shadow_objects.cpp says. Shadows of one step are darkened together */
-enum { PORT_SHADOW_STEPS = 16, PORT_SHADOW_IS_DARK = 0x80, PORT_SHADOW_IS_OWN = 0x40, PORT_SHADOW_IS_SELF = 0x20,
-	PORT_SHADOW_COUNT_BITS = 0x1f };
+enum { PORT_SHADOW_STEPS = 16, PORT_SHADOW_IS_DARK = 0x80, PORT_SHADOW_IS_OWN = 0x40,
+	PORT_SHADOW_COUNT_BITS = 0x3f };
 /* A light's shadow reaches a little past the end of its light. Its near end lies this far behind the lit surfaces, in the
    world's units (a third of an inch), or they would lie in their own shadow. Further behind, a helmet's shadow would begin
    in the middle of a face, and with steps. The second is for the level's thin sheets */
@@ -1752,7 +1752,6 @@ static void port_shadow_sides(void)
 	}
 }
 
-static int port_shadow_not_self;      /* the volume at hand leaves out the pixels marked as its caster's own */
 
 /* The volume drawn into these bits of the stencil: up where it is entered and down where it is left */
 static void port_shadow_volume_draw(unsigned bits)
@@ -1763,9 +1762,9 @@ static void port_shadow_volume_draw(unsigned bits)
 	port_shadow_states_keep(1);
 	port_shadow_textures_away(1);
 	D3D__RenderState[D3DRS_STENCILENABLE] = TRUE;
-	D3D__RenderState[D3DRS_STENCILFUNC] = port_shadow_not_self ? D3DCMP_EQUAL : D3DCMP_ALWAYS;
+	D3D__RenderState[D3DRS_STENCILFUNC] = D3DCMP_ALWAYS;
 	D3D__RenderState[D3DRS_STENCILREF] = 0;
-	D3D__RenderState[D3DRS_STENCILMASK] = port_shadow_not_self ? PORT_SHADOW_IS_SELF : 255;
+	D3D__RenderState[D3DRS_STENCILMASK] = 255;
 	D3D__RenderState[D3DRS_STENCILWRITEMASK] = bits;
 	D3D__RenderState[D3DRS_STENCILFAIL] = D3D__RenderState[D3DRS_STENCILPASS] = D3D__RenderState[D3DRS_STENCILZFAIL] =
 		D3DSTENCILOP_KEEP;
@@ -2256,24 +2255,6 @@ int port_stencil_shadow_clears(void)
 		(*port_shadow_view & (PORT_VIEW_OBJECT_SHADOW | PORT_VIEW_FULL_MAP)) == PORT_VIEW_OBJECT_SHADOW;
 }
 
-/* A character (not a vehicle, whose flat plates take a shadow well) casts no shadow on itself: its own shadow on its own
-   few, large triangles is all steps and spikes. Its
-   pixels are marked while its volume is counted, and it is left out there. It still casts on everything else and lies in
-   the shadows of everything else. (Doom 3, id Software, has materials do this: noSelfShadow. The way here is our own) */
-static void port_shadow_self_mark(int mark)
-{
-	port_shadow_dark_states(1);
-	D3D__RenderState[D3DRS_STENCILFUNC] = D3DCMP_ALWAYS;
-	D3D__RenderState[D3DRS_STENCILPASS] = D3DSTENCILOP_REPLACE;
-	D3D__RenderState[D3DRS_STENCILREF] = mark ? PORT_SHADOW_IS_SELF : 0;
-	D3D__RenderState[D3DRS_STENCILWRITEMASK] = PORT_SHADOW_IS_SELF;
-	D3D__RenderState[D3DRS_ALPHABLENDENABLE] = FALSE;
-	D3D__RenderState[D3DRS_COLORWRITEENABLE] = 0;
-	D3D__RenderState[D3DRS_ZENABLE] = mark ? D3DZB_USEW : FALSE;
-	port_target_draw(D3DPT_TRIANGLELIST, shadow.soft, shadow.soft_count, shadow.soft_room, shadow.skin, shadow.skin_count);
-	port_shadow_dark_states(0);
-}
-
 /* The volumes that wait, one after another */
 static void port_shadow_works_draw(void)
 {
@@ -2321,18 +2302,10 @@ static void port_shadow_works_draw(void)
 				port_shadow_part_empty(passing.all_part.low, passing.all_part.high);
 			}
 			passing.waiting_step = shadow.step;
-			port_shadow_not_self = !shadow.close_up && !shadow.keeps_dark_side && !shadow.vehicle && shadow.skin_count &&
-				port_shadow_room((void **)&shadow.soft, &shadow.soft_room, 2 * shadow.soft_count + PORT_SHADOW_SPARE,
-					sizeof(*shadow.soft));
-			if (port_shadow_not_self)
-				port_shadow_self_mark(1);
 			port_shadow_fills.open = 1;
 			if (!shadow.close_up)
 				port_shadow_volume_draw(PORT_SHADOW_COUNT_BITS);
 			port_shadow_fills.open = 0;
-			if (port_shadow_not_self)
-				port_shadow_self_mark(0);
-			port_shadow_not_self = 0;
 			for (i = 0; i < 2; i++)
 			{
 				passing.step_part.low[i] = fminf(passing.step_part.low[i], shadow.part_low[i]);

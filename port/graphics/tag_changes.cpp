@@ -87,6 +87,8 @@ s_bolt_light const g_bolt_lights[] =
 	{ "\\plasma_turret_bolt", 1.2f, { 1.0f, 0.4f, 0.88f } },
 	{ "\\phantom_turret", 1.2f, { 1.0f, 0.4f, 0.88f } },
 	{ "\\flak_bolt", 1.3f, { 0.4f, 0.98f, 0.5f } },
+	{ "\\flak_projectile", 1.5f, { 0.4f, 0.98f, 0.5f } },           /* the fuel rod */
+	{ "\\scarab_main_gun_beam", 4.0f, { 0.45f, 1.0f, 0.6f } },     /* (no further: all the level near it casts) */
 };
 enum { k_bolt_lights = sizeof(g_bolt_lights) / sizeof(g_bolt_lights[0]), k_light_tag_size = 228, k_most_tags = 0x4000,
 	k_most_bolt_attachments = 8, k_attachments = 0x94, k_attachment_size = 0x18,

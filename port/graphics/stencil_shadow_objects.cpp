@@ -274,6 +274,10 @@ static s_lighting_record const *stencil_shadow_lighting(long object_index)
 /* The vehicles whose tags say never, which are the dropships */
 enum { k_shadow_flyers = 16 };
 static long g_shadow_flyers[k_shadow_flyers], g_shadow_flyer_count;
+#define k_shadow_least_flyer 4.0f          /* (no turret or anything that is driven is as large) */
+
+/* what stencil_shadow_material_cut_out found, by tag: 0 not looked, 1 whole, 2 cut out */
+static byte g_shadow_cut_outs[0x10000];
 
 static bool stencil_shadow_is_flyer(long definition_index)
 {
@@ -728,8 +732,8 @@ enum
 };
 #define k_shadow_fade_radii 7.0f
 #define k_shadow_fade_threshold 0.095f
-#define k_shadow_reach_least 14.0f
-#define k_shadow_reach_radii 10.0f
+#define k_shadow_reach_least 30.0f
+#define k_shadow_reach_radii 20.0f
 void __fastcall object_get_distance_fades(long object_index, real distance, byte *object_opacity, byte *shadow_opacity)
 {
 	s_object_common_datum *object = OBJECT_DATUM_AT(object_index);
@@ -881,9 +885,6 @@ static long stencil_shadow_gather(c_entry_list const *list, s_fade_list_input *o
 		if ((object->object_type == _object_kind_machine && object->bounds_radius > k_shadow_building_part) ||
 			(object->object_type == _object_kind_crate && object->bounds_radius > k_shadow_least_room))
 			continue;
-		/* (from inside a dropship everything would be in its shade, whoever stands there too) */
-		if (large >= 1.0f && stencil_shadow_is_flyer(object->definition_index))
-			continue;
 		if (object->bounds_radius > k_shadow_least_room && large > k_shadow_in_the_middle &&
 			object->object_type != _object_kind_biped && object->object_type != _object_kind_vehicle)
 			continue;
@@ -954,6 +955,7 @@ static void stencil_shadow_modes_apply()
 	done_count = cache_file_globals.tags->instance_count;
 	strncpy(done_map, cache_file_globals.header.name, sizeof(done_map));
 	g_shadow_flyer_count = 0;
+	memset(g_shadow_cut_outs, 0, sizeof(g_shadow_cut_outs));
 	for (long i = 0; i < done_count; i++)
 	{
 		dword const group = (dword)g_tag_instances[i].group_tag;
@@ -965,7 +967,8 @@ static void stencil_shadow_modes_apply()
 		/* (a Pelican flying or crashed with no shadow looks like a picture stuck on the level) */
 		if (group == 'vehi')
 		{
-			if (definition->lightmap_shadow_mode == 1 && g_shadow_flyer_count < k_shadow_flyers)
+			if (definition->lightmap_shadow_mode == 1 && definition->cull_radius >= k_shadow_least_flyer &&
+				g_shadow_flyer_count < k_shadow_flyers)
 			{
 				g_shadow_flyers[g_shadow_flyer_count++] = i;
 				definition->lightmap_shadow_mode = 2;
@@ -1132,6 +1135,16 @@ static bool stencil_shadow_material_cut_out(long shader_tag)
 	return false;
 }
 
+static bool stencil_shadow_material_cut_out_kept(long shader_tag)
+{
+	if (shader_tag == NONE)
+		return false;
+	byte *const kept = &g_shadow_cut_outs[shader_tag & k_tag_index_mask];
+	if (!*kept)
+		*kept = stencil_shadow_material_cut_out(shader_tag) ? 2 : 1;
+	return *kept == 2;
+}
+
 /* The game's own (src/render_device.cpp) but for telling the stencil shadows what casts */
 void __fastcall visible_part_apply_shader(byte const *source, long stage, byte screen_size_weight, short entry_index,
 	long shader_tag, long group, long pass, long variant)
@@ -1149,7 +1162,7 @@ void __fastcall visible_part_apply_shader(byte const *source, long stage, byte s
 		real slope = 2.0f;
 		g_render_state_cache[_render_state_polygon_offset_slope] = *(dword *)&slope;
 		D3DDevice_SetRenderState(D3DRS_POLYGONOFFSETZSLOPESCALE, *(dword *)&slope);
-		port_stencil_shadow_part(port_stencil_shadow_all_lights() && stencil_shadow_material_cut_out(shader_tag));
+		port_stencil_shadow_part(port_stencil_shadow_all_lights() && stencil_shadow_material_cut_out_kept(shader_tag));
 	}
 	shader_inputs_set_context(VISIBLE_ENTRY_OBJECT(entry));
 	shader_pass_set(shader_tag, group, stage, pass, variant, scale);
