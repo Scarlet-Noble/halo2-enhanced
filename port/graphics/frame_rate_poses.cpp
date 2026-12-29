@@ -133,6 +133,7 @@ struct s_camera_pose
 {
 	bool known;
 	bool stood; /* it moves with the steps: it stood still in the pictures from the step before the last to that one */
+	bool turns;                     /* and yet turned */
 	long type;  /* e_camera_view_type */
 	long since_step; /* the pictures since the last step's */
 	s_camera_observer_view own;
@@ -511,9 +512,17 @@ static void view_between(s_camera_observer_view const &before, s_camera_observer
 }
 
 /* the place a camera shows: where it is and looks */
-static bool is_the_same_place(s_camera_observer_view const &a, s_camera_observer_view const &b)
+/* Whether a camera is at the same place in two views, and looks the same way (the game works the directions out anew with
+   each picture, so those of one that does not turn differ in their last bits) */
+static bool has_the_same_position(s_camera_observer_view const &a, s_camera_observer_view const &b)
 {
-	return !memcmp(&a.position, &b.position, sizeof(a.position)) && !memcmp(&a.forward, &b.forward, sizeof(a.forward));
+	return distance_squared(a.position, b.position) < 1.0e-8f;
+}
+
+static bool has_the_same_look(s_camera_observer_view const &a, s_camera_observer_view const &b)
+{
+	return (real)fabs(a.forward.i - b.forward.i) < 2.0e-5f && (real)fabs(a.forward.j - b.forward.j) < 2.0e-5f &&
+		(real)fabs(a.forward.k - b.forward.k) < 2.0e-5f;
 }
 
 static void view_keep(s_camera_pose *pose, s_camera_observer_view const &view, bool follows)
@@ -554,16 +563,26 @@ static double seconds_behind(void)
 
 /* A camera that is not the player's own is shown as it was when the world shown was the world's. Most move with every
    picture: that is a view of a picture gone by. Some move with the steps, and stood still in the pictures between: theirs is
-   between, as an object's is */
+   between, as an object's is. A cutscene's camera can ride along with the steps and yet turn with every picture: its place is
+   then as an object's and its look as it was. Taken whole from a picture gone by, it stood a step behind what rides with it
+   in every other picture */
 static void camera_before(s_camera_pose const *pose, real part, s_camera_observer_view *view)
 {
-	if (pose->stood && is_the_same_place(pose->at_step, pose->own))
+	if (!pose->stood || !has_the_same_position(pose->at_step, pose->own))
+		view_at(pose, port_picture_clock() - seconds_behind(), view);
+	else if (!pose->turns && has_the_same_look(pose->at_step, pose->own))
 	{
 		if (part < 1.0f)
 			view_between(pose->before, pose->own, part, view);
 	}
 	else
+	{
 		view_at(pose, port_picture_clock() - seconds_behind(), view);
+		if (part < 1.0f)
+			point_between(pose->before.position, pose->own.position, part, &view->position);
+		else
+			view->position = pose->own.position;
+	}
 }
 
 /* with a step: what the pictures until the next one go by */
@@ -576,7 +595,8 @@ static void camera_step(s_camera_pose *pose, s_camera_observer_view const &last,
 	pose->way_back.i = is_near ? last.position.x - own.position.x : 0.0f;
 	pose->way_back.j = is_near ? last.position.y - own.position.y : 0.0f;
 	pose->way_back.k = is_near ? last.position.z - own.position.z : 0.0f;
-	pose->stood = follows && pose->since_step > 0 && is_the_same_place(last, pose->at_step);
+	pose->stood = follows && pose->since_step > 0 && has_the_same_position(last, pose->at_step);
+	pose->turns = pose->stood && !has_the_same_look(last, pose->at_step);
 	pose->since_step = 0;
 	pose->before = last;
 	pose->at_step = own;

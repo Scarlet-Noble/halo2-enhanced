@@ -271,16 +271,36 @@ static s_lighting_record const *stencil_shadow_lighting(long object_index)
 }
 
 /* The game's own measure, but that a body's shadow does not go a second after its death */
+/* The vehicles whose tags say never, which are the dropships */
+enum { k_shadow_flyers = 16 };
+static long g_shadow_flyers[k_shadow_flyers], g_shadow_flyer_count;
+
+static bool stencil_shadow_is_flyer(long definition_index)
+{
+	for (long i = 0; i < g_shadow_flyer_count; i++)
+		if (g_shadow_flyers[i] == (definition_index & k_tag_index_mask))
+			return true;
+	return false;
+}
+
 static bool stencil_shadow_opacity(long object_index, real *alpha, bool *is_round)
 {
 	bool const seen = object_get_shadow_opacity(object_index, alpha, is_round);
 	if (!port_stencil_shadow_all_lights())
 		return seen;
 	s_object_common_datum *object = OBJECT_DATUM_AT(object_index);
+	byte object_opacity, opacity;
+	/* (a dropship's tag switches its shadow off on the object too) */
+	if (!seen && object->parent_index == NONE && stencil_shadow_is_flyer(object->definition_index))
+	{
+		object_get_distance_fades(object_index, object_view_distance(&object->bounds_center), &object_opacity, &opacity);
+		*alpha = opacity * (1.0f / 255.0f);
+		*is_round = false;
+		return *alpha > 0.0f;
+	}
 	if (object->signed_object_type != _object_kind_biped || object->parent_index != NONE || !TEST_FIELD_BIT(object->body_depleted) ||
 		(object->object_flags & (1 << _object_shadow_disabled_bit)))
 		return seen;
-	byte object_opacity, opacity;
 	real const hidden = ((s_unit_record *)object)->camouflage_strength;
 	object_get_distance_fades(object_index, object_view_distance(&object->bounds_center), &object_opacity, &opacity);
 	*alpha = opacity * (1.0f / 255.0f) * (hidden > 0.0f ? hidden < 1.0f ? 1.0f - hidden : 0.0f : 1.0f);
@@ -403,7 +423,8 @@ bool __stdcall object_shadow_render(long object_index, real input_alpha)
 							(object->object_type == _object_kind_scenery ? k_stencil_object_is_scenery : 0) |
 								(object->object_type == _object_kind_biped || object->object_type == _object_kind_vehicle ||
 									object->object_type == _object_kind_creature ? 0 : k_stencil_object_keeps_dark_side) |
-								(g_cutscene_globals && g_cutscene_globals->is_playing ? k_stencil_object_in_cutscene : 0));
+								(g_cutscene_globals && g_cutscene_globals->is_playing ? k_stencil_object_in_cutscene : 0) |
+								(object->object_type == _object_kind_vehicle ? k_stencil_object_is_vehicle : 0));
 						// Fit a cylinder around the object and its attachments along the shadow direction.
 						vector3f const *direction = &lighting->shadow_direction;
 						object_shadow_bounds_extend(object_index, &object->bounds_center, direction, &radial, &axial);
@@ -860,6 +881,9 @@ static long stencil_shadow_gather(c_entry_list const *list, s_fade_list_input *o
 		if ((object->object_type == _object_kind_machine && object->bounds_radius > k_shadow_building_part) ||
 			(object->object_type == _object_kind_crate && object->bounds_radius > k_shadow_least_room))
 			continue;
+		/* (from inside a dropship everything would be in its shade, whoever stands there too) */
+		if (large >= 1.0f && stencil_shadow_is_flyer(object->definition_index))
+			continue;
 		if (object->bounds_radius > k_shadow_least_room && large > k_shadow_in_the_middle &&
 			object->object_type != _object_kind_biped && object->object_type != _object_kind_vehicle)
 			continue;
@@ -929,14 +953,25 @@ static void stencil_shadow_modes_apply()
 	done_tags = (dword)(long)g_tag_instances[0].bytes;
 	done_count = cache_file_globals.tags->instance_count;
 	strncpy(done_map, cache_file_globals.header.name, sizeof(done_map));
+	g_shadow_flyer_count = 0;
 	for (long i = 0; i < done_count; i++)
 	{
 		dword const group = (dword)g_tag_instances[i].group_tag;
 		s_object_definition *definition = (s_object_definition *)g_tag_instances[i].bytes;
-		if (!definition || (group != 'scen' && group != 'bloc' && group != 'mach' && group != 'weap'))
+		if (!definition || (group != 'scen' && group != 'bloc' && group != 'mach' && group != 'weap' && group != 'vehi'))
 			continue;
 		if (definition->cull_radius > k_shadow_largest_scenery || stencil_shadow_is_set(definition))
 			continue;
+		/* (a Pelican flying or crashed with no shadow looks like a picture stuck on the level) */
+		if (group == 'vehi')
+		{
+			if (definition->lightmap_shadow_mode == 1 && g_shadow_flyer_count < k_shadow_flyers)
+			{
+				g_shadow_flyers[g_shadow_flyer_count++] = i;
+				definition->lightmap_shadow_mode = 2;
+			}
+			continue;
+		}
 		if (definition->lightmap_shadow_mode == 0 || (group == 'bloc' && definition->lightmap_shadow_mode == 1))
 			definition->lightmap_shadow_mode = 2;
 	}
