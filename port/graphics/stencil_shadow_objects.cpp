@@ -773,6 +773,7 @@ extern "C" char const port_link_replaces_object_get_distance_fades = 1;
 enum { k_stencil_casters = 48 };
 #define k_shadow_beside_eye 6.0f          /* an object outside the picture casts into it from as far as this and its own size */
 #define k_shadow_least_room 4.0f
+#define k_shadow_building_part 1.0f       /* a machine this large is a door, a lift or a moving piece of the walls */
 #define k_shadow_in_the_middle 6.25f      /* (0.4 of its radius from its middle) */
 /* Whether a character sits inside the scenery, as in a drop pod: then it is a room, which would lie in its own shadow */
 #define k_shadow_least_pod 0.6f
@@ -852,6 +853,11 @@ static long stencil_shadow_gather(c_entry_list const *list, s_fade_list_input *o
 		real const z = object->bounds_center.z - g_render_view_storage.camera.position.z;
 		real const large = object->bounds_radius * object->bounds_radius / (x * x + y * y + z * z + 0.01f);
 		/* (what the eye is in the middle of is a room too: the inside of a ship) */
+		/* (doors, lifts and whatever is as large as a room are the building: the console gives them next to no shadow, and a
+		   volume of one lies over its own sides in black) */
+		if ((object->object_type == _object_kind_machine && object->bounds_radius > k_shadow_building_part) ||
+			(object->object_type == _object_kind_crate && object->bounds_radius > k_shadow_least_room))
+			continue;
 		if (object->bounds_radius > k_shadow_least_room && large > k_shadow_in_the_middle &&
 			object->object_type != _object_kind_biped && object->object_type != _object_kind_vehicle)
 			continue;
