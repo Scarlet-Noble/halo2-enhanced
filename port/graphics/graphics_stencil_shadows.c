@@ -2494,6 +2494,19 @@ void port_stencil_shadow_objects(void)
 	kept.triangle_count = kept.object_count = 0;
 }
 
+/* From inside the body only loose pieces of its shadow are in the picture, a hand or the gun's end on a wall, and they read
+   as black marks. Doom 3 has its player cast none either */
+int port_stencil_shadow_own(void)
+{
+	static int on = -1;
+	if (on < 0)
+	{
+		char const *v = getenv("HALO2_PORT_OWN_SHADOW");
+		on = v && atoi(v) != 0;
+	}
+	return on;
+}
+
 void port_stencil_shadow_object(int32_t object, float strength, int seen, int kind)
 {
 	float const part = strength;

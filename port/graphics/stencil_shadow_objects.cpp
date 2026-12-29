@@ -405,7 +405,7 @@ bool __stdcall object_shadow_render(long object_index, real input_alpha)
 	{
 		bool is_first_person_unit;
 		bool can_be_rendered = object_can_be_rendered(object_index, &is_first_person_unit);
-		if (can_be_rendered)
+		if (can_be_rendered && !(is_first_person_unit && port_stencil_shadow_all_lights() && !port_stencil_shadow_own()))
 		{
 			if (!is_round)
 			{
@@ -1093,7 +1093,8 @@ void visibility_submit_objects(s_visibility_query *query, bool includes_children
 		bool used_first_person = visibility_submit_object(query, (short)list_index, only_casts_shadow,
 			&group_counter, NONE, includes_children);
 		only_casts_shadow = false;
-		if (used_first_person && query->mode == _visibility_query_light && !spared)
+		if (used_first_person && query->mode == _visibility_query_light && !spared &&
+			(!port_stencil_shadow_all_lights() || port_stencil_shadow_own()))
 		{
 			only_casts_shadow = true;
 			list_index--;
