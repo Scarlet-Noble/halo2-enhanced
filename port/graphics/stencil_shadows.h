@@ -49,7 +49,5 @@ extern "C" int __cdecl port_stencil_shadow_post_cast(int post, float const *ligh
 extern "C" void __cdecl port_stencil_shadow_marked(int on);
 /* 1 where every light but a sphere is to cast shadows */
 extern "C" int __cdecl port_stencil_shadow_all_lights(void);
-/* Whether the body of the player who looks out of it casts a shadow too */
-extern "C" int __cdecl port_stencil_shadow_own(void);
 
 #endif
