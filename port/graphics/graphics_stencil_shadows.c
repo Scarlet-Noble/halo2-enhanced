@@ -159,6 +159,7 @@ struct port_shadow_work
 	int close_up;                 /* the eye is in the character at hand (port_shadow_eye_within) */
 	int in_cutscene;              /* a cutscene plays */
 	int taking_sheer;             /* the triangles being kept are of a cut-out texture */
+	int cut_out;                  /* the part that casts has a shape in its texture alone (port_stencil_shadow_part) */
 	int whole;                    /* the light at hand has a map of its own (port_shadow_light) */
 	/* How far the level lets the shadow of the object at hand go (stencil_shadows.h) */
 	struct { int known; float middle[3], forward[3], right[3], up[3], reach, depths[PORT_GROUND_SIDE * PORT_GROUND_SIDE]; } ground;
@@ -810,7 +811,7 @@ static int port_shadow_light_draw(D3DPRIMITIVETYPE primitive, struct port_vertex
 		if (passing.light_state == PORT_LIGHT_LEFT)
 			return PORT_STENCIL_SHADOW_NONE;
 		/* (a texture with holes has them in the map alone, whose dots are coarse: it casts no shadow) */
-		if (passing.light_state == PORT_LIGHT_TAKING && !port_shadow_texture_holes())
+		if (passing.light_state == PORT_LIGHT_TAKING && !shadow.cut_out && !port_shadow_texture_holes())
 			port_shadow_take(primitive, vertices, order, count);
 		return PORT_STENCIL_SHADOW_TAKEN;
 	}
@@ -1231,7 +1232,8 @@ int port_stencil_shadow_draw(D3DPRIMITIVETYPE primitive, struct port_vertex_out 
 		return PORT_STENCIL_SHADOW_TAKEN;
 	{
 		int const holes = port_shadow_texture_holes();
-		if (!shadow.scenery || !holes)
+		/* (a tree's needles are on cards whose texture the game binds for no shadow: each would be a slab) */
+		if (!shadow.scenery || !(holes || shadow.cut_out))
 		{
 			shadow.taking_sheer = holes;
 			port_shadow_take(primitive, vertices, order, count);
@@ -1239,6 +1241,11 @@ int port_stencil_shadow_draw(D3DPRIMITIVETYPE primitive, struct port_vertex_out 
 		}
 	}
 	return PORT_STENCIL_SHADOW_TAKEN;
+}
+
+void port_stencil_shadow_part(long cut_out)
+{
+	shadow.cut_out = cut_out != 0;
 }
 
 int port_stencil_shadow_light_place(float at[3])

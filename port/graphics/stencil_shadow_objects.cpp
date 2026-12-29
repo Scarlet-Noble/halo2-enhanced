@@ -1064,3 +1064,59 @@ void visibility_submit_objects(s_visibility_query *query, bool includes_children
 	}
 }
 extern "C" char const port_link_replaces_visibility_submit_objects = 1;
+
+/* Whether a material cuts texels out of its triangles when it is lit: its lightmap pass tests alpha. The pass that casts
+   shadows says nothing of it (it binds a blank texture for some of these) */
+static bool stencil_shadow_material_cut_out(long shader_tag)
+{
+	if (shader_tag == NONE || g_tag_instances[(short)shader_tag].group_tag != _tag_code_shader)
+		return false;
+	s_material_shader_data const *material = ((s_material_shader *)g_tag_instances[shader_tag & k_tag_index_mask].bytes)->data;
+	s_material_shader_template *definition = (s_material_shader_template *)g_tag_instances[material->template_index & k_tag_index_mask].bytes;
+	s_shader_pass_tables *tables = definition->tables;
+	for (long g = 0; g < tables->group_count; g++)
+	{
+		word const range = TABLE_ENTRY(s_shader_stage_group, tables->groups, g)->stage_range;
+		if (SHADER_RANGE_COUNT(range) <= _render_mode_lightmap)
+			continue;
+		word const passes = tables->stage_ranges[SHADER_RANGE_FIRST(range) + _render_mode_lightmap];
+		for (long i = 0; i < SHADER_RANGE_COUNT(passes); i++)
+		{
+			s_shader_pass_entry *pass = TABLE_ENTRY(s_shader_pass_entry, tables->passes, SHADER_RANGE_FIRST(passes) + i);
+			s_shader_pass_definition *d = ((s_shader_pass_tag *)g_tag_instances[pass->pass_tag & k_tag_index_mask].bytes)->definition;
+			for (long v = 0; v < d->variant_count; v++)
+			{
+				word const used = TABLE_ENTRY(s_shader_pass_program_view, d->variants, v)->render_state_range;
+				s_shader_render_state const *states = TABLE_ENTRY(s_shader_render_state, d->render_states, SHADER_RANGE_FIRST(used));
+				for (long k = 0; k < SHADER_RANGE_COUNT(used); k++)
+					if (states[k].state == D3DRS_ALPHATESTENABLE && states[k].value)
+						return true;
+			}
+		}
+	}
+	return false;
+}
+
+/* The game's own (src/render_device.cpp) but for telling the stencil shadows what casts */
+void __fastcall visible_part_apply_shader(byte const *source, long stage, byte screen_size_weight, short entry_index,
+	long shader_tag, long group, long pass, long variant)
+{
+	s_visible_geometry_entry *entry = &g_visible_geometry.visible_geometry_entries[entry_index];
+	real scale = screen_size_weight * ((s_geometry_part_range const *)source)->sort_priority *
+		g_render_detail_scale * k_pixels_per_screen_size_weight;
+	if (stage == _render_mode_shadow_casters)
+	{
+		g_render_state_cache[_render_state_solid_offset_enabled] = 1;
+		D3DDevice_SetRenderState(D3DRS_SOLIDOFFSETENABLE, 1);
+		real offset = 550.0f;
+		g_render_state_cache[_render_state_polygon_offset] = *(dword *)&offset;
+		D3DDevice_SetRenderState(D3DRS_POLYGONOFFSETZOFFSET, *(dword *)&offset);
+		real slope = 2.0f;
+		g_render_state_cache[_render_state_polygon_offset_slope] = *(dword *)&slope;
+		D3DDevice_SetRenderState(D3DRS_POLYGONOFFSETZSLOPESCALE, *(dword *)&slope);
+		port_stencil_shadow_part(port_stencil_shadow_all_lights() && stencil_shadow_material_cut_out(shader_tag));
+	}
+	shader_inputs_set_context(VISIBLE_ENTRY_OBJECT(entry));
+	shader_pass_set(shader_tag, group, stage, pass, variant, scale);
+}
+extern "C" char const port_link_replaces_visible_part_apply_shader = 1;
