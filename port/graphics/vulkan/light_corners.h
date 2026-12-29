@@ -178,12 +178,46 @@ static unsigned port_vk_light_cut(float const *corners, float far, float *out)
 	}
 }
 
+/* a triangle of a shadow volume: each corner's place times its w, whatever that is, and 1 over w for its depth. Nothing else
+   of it is read */
+static inline void port_vk_record_uncut(struct port_pixel_state const *pixel, struct port_vertex_out const *vertices,
+	unsigned const place[3], float *out)
+{
+	int i;
+	for (i = 0; i < 3; i++, out += PORT_PIXEL_CORNER_FLOATS)
+	{
+		struct port_vertex_out const *const v = &vertices[place[i]];
+		__m128 const at = port_vk_light_places(_mm_loadu_ps(&v->x)), w = _mm_set1_ps(v->w);
+		memset(out, 0, PORT_PIXEL_CORNER_FLOATS * sizeof(*out));
+		_mm_storeu_ps(out, _mm_mul_ps(at, w));
+		out[2] = pixel->depth == 2 ? 1.0f : 0.5f * v->w;
+		out[3] = v->w;
+	}
+}
+
+static void port_vk_fill_run(struct port_shadow_fill const *fill)
+{
+	struct port_pixel_state pixel;
+	float *corners = fill->corners;
+	unsigned t;
+	pixel.depth = fill->depth;
+	for (t = 0; t < fill->count; t++, corners += PORT_VULKAN_LIGHT_FLOATS)
+		port_vk_record_uncut(&pixel, fill->vertices, fill->places[t], corners);
+}
+
 /* a draw's triangles, from TRIANGLES written out or (NULL) from their places
    among the vertices. How many were written: up to twice as many as came */
 static unsigned port_vk_record_lights(struct port_pixel_state const *pixel, struct port_triangle const *triangles,
 	struct port_vertex_out const *vertices, unsigned const (*places)[3], unsigned count, float *corners)
 {
 	unsigned t, written = 0;
+	if (port_target_uncut && !triangles)
+	{
+		struct port_shadow_fill const fill = { port_vk_fill_run, vertices, places, count, corners, pixel->depth };
+		if (!port_stencil_shadow_fill(&fill, PORT_PIXEL_CORNER_FLOATS))
+			port_vk_fill_run(&fill);
+		return count;
+	}
 	for (t = 0; t < count; t++)
 	{
 		float *out = corners + (size_t)written * PORT_VULKAN_LIGHT_FLOATS, whole[PORT_VULKAN_LIGHT_FLOATS];

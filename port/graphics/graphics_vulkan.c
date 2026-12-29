@@ -38,7 +38,9 @@
 #include <unistd.h>
 
 #include "graphics_shader.h"
+#include "graphics_raster.h"
 #include "graphics_vulkan.h"
+#include "graphics_stencil_shadows.h"
 #include "graphics_shapes.h"
 #include "graphics_visibility.h"
 #include "graphics_time.h"
@@ -609,6 +611,11 @@ int port_vulkan_on(void)
 	state = port_vulkan_state;
 	pthread_mutex_unlock(&port_vulkan_lock);
 	return state > 0;
+}
+
+int port_vulkan_cuts(void)
+{
+	return port_vk_light && port_vk_clamps;
 }
 
 /* 1 where the pixel stage's shaders read the triangle's flat

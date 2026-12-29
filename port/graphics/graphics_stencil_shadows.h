@@ -21,5 +21,21 @@ void port_stencil_shadow_light_end(void);
 
 /* 1 where every light but a sphere is to cast shadows (stencil_shadows.cpp) */
 int port_stencil_shadow_all_lights(void);
+/* Triangles of a volume to be written for the graphics chip, by the threads that make the volumes: straight into the memory
+   that the chip reads. RUN does COUNT of them. 0 where the caller has to do it itself. All of them are through after
+   port_stencil_shadow_fills_wait, which comes before the chip is told to begin */
+struct port_shadow_fill
+{
+	void (*run)(struct port_shadow_fill const *fill);
+	struct port_vertex_out const *vertices;
+	unsigned const (*places)[3];
+	unsigned count;
+	float *corners;
+	int depth;
+};
+int port_stencil_shadow_fill(struct port_shadow_fill const *fill, size_t corner_floats);
+void port_stencil_shadow_fills_wait(void);
+/* whether a clear is one of the object shadow map, which stencil shadows leave alone */
+int port_stencil_shadow_clears(void);
 
 #endif

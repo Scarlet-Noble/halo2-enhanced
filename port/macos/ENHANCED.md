@@ -25,8 +25,12 @@ A window comes before the game. `open -a "Halo 2 Enhanced" --args --options` sho
   magnification. "OG Xbox" has no such row.
 
 - **Stencil shadows**, off until chosen, are shadows with sharp edges that fall on the level, on other characters and on
-  the character itself, in cutscenes too. The Xbox's are soft and fall on the level alone. "OG Xbox" and "Sharper" keep
-  the Xbox's.
+  the character itself, in cutscenes too. Scenery and objects cast them, and gunfire and explosions throw them from the
+  level's walls. The Xbox's are soft and fall on the level alone. "OG Xbox" and "Sharper" keep the Xbox's. The method is
+  shadow volumes; ideas for it came from id Software's released source of Doom 3 (GPL-3.0).
+- **Brighter gunfire**, off until chosen: gunfire, grenades and explosions light further around them and shine on metal,
+  plasma shots light what they pass, and the red lamps that turn on Cairo Station's walls cast shadows.
+- **Draw distance**, off until chosen: objects are seen from further away, with their shadows.
 
 | Setting in `options.txt` | Values | Without it |
 | --- | --- | --- |
@@ -35,4 +39,6 @@ A window comes before the game. `open -a "Halo 2 Enhanced" --args --options` sho
 | `HALO2_PORT_FRAME_RATE` | `60`, `120` | 30 |
 | `HALO2_PORT_FIELD_OF_VIEW` | `70` to `110`: the view before one is chosen in the pause menu | 70 |
 | `HALO2_PORT_STENCIL_SHADOWS` | `1`: stencil shadows | the Xbox's shadows |
+| `HALO2_PORT_MUZZLE_LIGHT` | `1`: brighter gunfire, plasma shots, Cairo's lamps | the Xbox's lights |
+| `HALO2_PORT_DRAW_DISTANCE` | `1` to `8` times as far (the window's box: `4`) | the Xbox's distances |
 | `HALO2_PORT_ASK_OPTIONS` | `0`: the game starts without the window | the window comes first |

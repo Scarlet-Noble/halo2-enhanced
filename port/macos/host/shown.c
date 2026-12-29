@@ -12,6 +12,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -126,13 +127,34 @@ int port_mac_show_reads(const void *pixels)
     return known && __atomic_load_n(&known->reads, __ATOMIC_ACQUIRE) > 0;
 }
 
-/* the memory is let go: what was made over it goes too, once the chip has read it */
+
+/* The place in the window that a picture is drawn into comes from the system, which may keep it back for as long as a second:
+   while the window is covered, or while something else takes the screen's pictures. The game does not stand still for that.
+   A thread of its own waits, and the newest picture takes the place of one that still waits */
+static struct showing { object layer; struct picture *picture; int x, y; unsigned width, height; } waiting;
+static pthread_mutex_t show_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t show_more = PTHREAD_COND_INITIALIZER;
+
+static void let_go(struct picture *picture)
+{
+    __atomic_sub_fetch(&picture->reads, 1, __ATOMIC_ACQ_REL);
+}
+
+/* the memory is let go: what was made over it goes too, once the chip has read it. (The system keeps a place back for a
+   second at most) */
 void port_mac_show_forget(const void *pixels)
 {
     struct picture *const known = pixels ? picture_at(pixels) : NULL;
     if (!known)
         return;
-    for (int tries = 0; tries < 1000 && port_mac_show_reads(pixels); tries++)
+    pthread_mutex_lock(&show_lock);
+    int const waits = waiting.picture == known;
+    if (waits)
+        waiting.picture = NULL;
+    pthread_mutex_unlock(&show_lock);
+    if (waits)
+        let_go(known);
+    for (int tries = 0; tries < 3000 && port_mac_show_reads(pixels); tries++)
         usleep(1000);
     SAY(void)(known->texture, NAMED("release"));
     SAY(void)(known->buffer, NAMED("release"));
@@ -167,6 +189,59 @@ static struct picture *picture_of(const void *pixels, unsigned width, unsigned h
     return known;
 }
 
+static void draw(struct showing const *now)
+{
+    object const shown = SAY(object)(now->layer, NAMED("nextDrawable"));
+    object const commands = shown ? SAY(object)(queue, NAMED("commandBuffer")) : NULL;
+    struct picture *const picture = now->picture;
+    if (!commands) {   /* (without a place to draw in, a hidden window's, the picture is left out) */
+        let_go(picture);
+        return;
+    }
+    object const pass = SAY(object)(class_of("MTLRenderPassDescriptor"), NAMED("renderPassDescriptor"));
+    object const target = SAY(object, unsigned long)(SAY(object)(pass, NAMED("colorAttachments")),
+                                                     NAMED("objectAtIndexedSubscript:"), 0);
+    SAY(void, object)(target, NAMED("setTexture:"), SAY(object)(shown, NAMED("texture")));
+    SAY(void, unsigned long)(target, NAMED("setLoadAction:"), 2);    /* MTLLoadActionClear */
+    SAY(void, unsigned long)(target, NAMED("setStoreAction:"), 1);   /* MTLStoreActionStore */
+    SAY(void, colour)(target, NAMED("setClearColor:"), (colour){0, 0, 0, 1});
+    object const encoder = SAY(object, object)(commands, NAMED("renderCommandEncoderWithDescriptor:"), pass);
+    if (now->width && now->height) {
+        SAY(void, viewport)(encoder, NAMED("setViewport:"), (viewport){now->x, now->y, now->width, now->height, 0, 1});
+        SAY(void, object)(encoder, NAMED("setRenderPipelineState:"), pipeline);
+        SAY(void, object, unsigned long)(encoder, NAMED("setFragmentTexture:atIndex:"), picture->texture, 0);
+        SAY(void, unsigned long, unsigned long, unsigned long)(encoder, NAMED("drawPrimitives:vertexStart:vertexCount:"), 4, 0,
+                                                               4);   /* MTLPrimitiveTypeTriangleStrip */
+    }
+    SAY(void)(encoder, NAMED("endEncoding"));
+    SAY(void, object)(commands, NAMED("presentDrawable:"), shown);
+    SAY(void, void (^)(object))(commands, NAMED("addCompletedHandler:"), ^(object done) {
+        (void)done;
+        let_go(picture);
+    });
+    SAY(void)(commands, NAMED("commit"));
+}
+
+static void *show_thread(void *unused)
+{
+    (void)unused;
+    pthread_setname_np("window pictures");
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    for (;;) {
+        struct showing now;
+        pthread_mutex_lock(&show_lock);
+        while (!waiting.picture)
+            pthread_cond_wait(&show_more, &show_lock);
+        now = waiting;
+        waiting.picture = NULL;
+        pthread_mutex_unlock(&show_lock);
+        object const pool = pool_begin();
+        draw(&now);
+        pool_end(pool);
+    }
+    return NULL;
+}
+
 /* A picture drawn at (x, y) of the window's inside, in the display's pixels, and black round it. LAYER: the window's Metal
    layer. PIXELS must stay as they are while port_mac_show_reads says so. 1, or 0 for the library's own way */
 int port_mac_show(void *layer, const void *pixels, unsigned width, unsigned height, unsigned pitch, int x, int y, unsigned to_width,
@@ -181,33 +256,25 @@ int port_mac_show(void *layer, const void *pixels, unsigned width, unsigned heig
         pool_end(pool);
         return 0;
     }
-    object const shown = SAY(object)(layer, NAMED("nextDrawable"));
-    object const commands = shown ? SAY(object)(queue, NAMED("commandBuffer")) : NULL;
-    if (commands) {   /* (without a place to draw in, a hidden window's, the picture is left out) */
-        object const pass = SAY(object)(class_of("MTLRenderPassDescriptor"), NAMED("renderPassDescriptor"));
-        object const target = SAY(object, unsigned long)(SAY(object)(pass, NAMED("colorAttachments")),
-                                                         NAMED("objectAtIndexedSubscript:"), 0);
-        SAY(void, object)(target, NAMED("setTexture:"), SAY(object)(shown, NAMED("texture")));
-        SAY(void, unsigned long)(target, NAMED("setLoadAction:"), 2);    /* MTLLoadActionClear */
-        SAY(void, unsigned long)(target, NAMED("setStoreAction:"), 1);   /* MTLStoreActionStore */
-        SAY(void, colour)(target, NAMED("setClearColor:"), (colour){0, 0, 0, 1});
-        object const draw = SAY(object, object)(commands, NAMED("renderCommandEncoderWithDescriptor:"), pass);
-        if (to_width && to_height) {
-            SAY(void, viewport)(draw, NAMED("setViewport:"), (viewport){x, y, to_width, to_height, 0, 1});
-            SAY(void, object)(draw, NAMED("setRenderPipelineState:"), pipeline);
-            SAY(void, object, unsigned long)(draw, NAMED("setFragmentTexture:atIndex:"), known->texture, 0);
-            SAY(void, unsigned long, unsigned long, unsigned long)(draw, NAMED("drawPrimitives:vertexStart:vertexCount:"), 4, 0,
-                                                                   4);   /* MTLPrimitiveTypeTriangleStrip */
-        }
-        SAY(void)(draw, NAMED("endEncoding"));
-        SAY(void, object)(commands, NAMED("presentDrawable:"), shown);
-        __atomic_add_fetch(&known->reads, 1, __ATOMIC_ACQ_REL);
-        SAY(void, void (^)(object))(commands, NAMED("addCompletedHandler:"), ^(object done) {
-            (void)done;
-            __atomic_sub_fetch(&known->reads, 1, __ATOMIC_ACQ_REL);
-        });
-        SAY(void)(commands, NAMED("commit"));
+    static int threads = -1;
+    struct showing now = {layer, known, x, y, to_width, to_height};
+    if (threads < 0) {
+        pthread_t thread;
+        threads = !pthread_create(&thread, NULL, show_thread, NULL);
+        if (threads)
+            pthread_detach(thread);
     }
+    __atomic_add_fetch(&known->reads, 1, __ATOMIC_ACQ_REL);
+    if (threads) {
+        pthread_mutex_lock(&show_lock);
+        struct picture *const older = waiting.picture;
+        waiting = now;
+        pthread_cond_signal(&show_more);
+        pthread_mutex_unlock(&show_lock);
+        if (older)
+            let_go(older);
+    } else
+        draw(&now);
     pool_end(pool);
     return 1;
 }

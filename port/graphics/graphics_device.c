@@ -23,6 +23,7 @@
 #include "graphics_passed.h"
 #include "../sound/waits.h"
 #include "../runtime/host_faults.h" /* port_host_fault_stack */
+#include "graphics_stencil_shadows.h"
 
 struct port_graphics_state port_graphics;
 
@@ -901,6 +902,8 @@ void WINAPI port_D3DDevice_Clear(DWORD count, void const *rectangles, DWORD flag
 	if (count || rectangles)
 		port_graphics_note("graphics: a clear with rectangles (no caller in the game passes any): the viewport is cleared");
 	port_push_run();
+	if (!(flags & 3) && port_stencil_shadow_clears())
+		return;
 	/* a level that has just come has its shapes made first */
 #ifdef PORT_ANDROID_APP
 	port_android_begin_picture();

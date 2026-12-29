@@ -2,6 +2,7 @@
    keeps them from game to game, field_of_view.txt in the port's data folder.
    HALO2_PORT_FIELD_OF_VIEW=70 to 110 offers the choice and is the value without the file. */
 
+#include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -58,4 +59,24 @@ void port_view_step(int way, int around)
 		if (fclose(file) == 0 && good)
 			port_file_replace(written, path);
 	}
+}
+
+/* tag_changes.cpp */
+int __cdecl port_muzzle_light_wanted(void)
+{
+	char const *value = getenv("HALO2_PORT_MUZZLE_LIGHT");
+	return value && !strcmp(value, "1");
+}
+
+/* How many times as far objects are seen */
+int __cdecl port_draw_distance_wanted(void)
+{
+	char const *value = getenv("HALO2_PORT_DRAW_DISTANCE");
+	int const times = value ? atoi(value) : 1;
+	return times < 1 ? 1 : times > 8 ? 8 : times;
+}
+
+void __cdecl port_tag_note(char const *what, char const *name)
+{
+	fprintf(stderr, "tags: %s %s\n", what, name);
 }

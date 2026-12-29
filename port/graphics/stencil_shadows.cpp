@@ -36,6 +36,16 @@
 #include "render_light_setup.h"
 #include "visibility_query_record.h"
 #include "projection_storage.h"
+#include "render_modes_storage.h"
+#include "structure_geometry.h"
+#include "structure_location.h"
+#include "structure_cluster_portals.h"
+#include "collision_bsp_queries.h"
+#include "collision_flags.h"
+#include "breakable_surface_groups.h"
+#include "geometry_materials.h"
+#include "shader_pass_records.h"
+#include "matrix_products.h"
 #include "stencil_shadows.h"
 
 /* the game's own numbers (render_filters_and_visibility.cpp, render_pass_states.cpp) */
@@ -50,13 +60,13 @@ extern byte g_render_shadows_enabled;
 
 void __fastcall shadow_map_blur(void)
 {
-	if (port_stencil_shadow_ready(&g_render_active_mode, (dword const *)&g_render_view_storage.flags))
+	int const ready = port_stencil_shadow_ready(&g_render_active_mode, (dword const *)&g_render_view_storage.flags);
+	if (ready)
 	{
-		/* (the map stays empty: the stencil has the shape) */
-		surface_select_with_viewport(_render_target_object_shadow, 0, true);
-		render_target_clear(k_clear_color, 0, 0.0f, 0);
+		/* (the map is not used: the stencil has the shape) */
 		surface_select_with_viewport((short)g_render_main_target_index, 0, true);
-		port_stencil_shadow_count();
+		if (ready > 0)
+			port_stencil_shadow_count();
 		return;
 	}
 	render_filter_blur(_render_target_object_shadow, k_shadow_blur_passes, k_shadow_blur_distortion, 0.5f,
@@ -126,6 +136,191 @@ static __forceinline void light_update_visibility_flags(s_visibility_object_list
 	}
 }
 
+/* Whether light goes through a surface of the level: glass, a field, a sheet of light. Its material has no pass that the
+   level's own baked light is drawn in */
+static bool level_material_is_clear(long material_index)
+{
+	if (material_index < 0)
+		return false;
+	long shader = g_loaded_level_section->collision_materials[material_index].shader_tag_index;
+	if (shader == NONE)
+		return false;
+	s_material_shader const *material = (s_material_shader const *)g_tag_instances[shader & k_tag_index_mask].bytes;
+	if (!material || !material->data || material->data->template_index == NONE)
+		return false;
+	s_material_shader_template const *shape =
+		(s_material_shader_template const *)g_tag_instances[material->data->template_index & k_tag_index_mask].bytes;
+	return shape && shape->tables && !(shape->tables->groups[0].stage_mask & (1 << _render_mode_lightmap));
+}
+
+/* The surfaces of one collision mesh, the level's or a piece's that is placed in it */
+static void level_mesh_give(s_bsp3d const *bsp, transform4x3f const *placed)
+{
+	for (long i = 0; i < bsp->surface_count; ++i)
+	{
+		s_collision_bsp_surface_view const *surface = &bsp->surfaces[i];
+		point3f points[16];
+		if ((surface->flags & (k_surface_bit_1_flag | k_surface_breakable_flag)) || level_material_is_clear(surface->material_index))
+			continue;
+		long count = collision_bsp_get_surface_vertices(bsp, i, points);
+		s_bsp3d_plane const *plane = &bsp->planes[surface->plane_index & 0x7fff];
+		vector3f normal = plane->normal;
+		if (surface->plane_index < 0)
+		{
+			normal.i = -normal.i;
+			normal.j = -normal.j;
+			normal.k = -normal.k;
+		}
+		if (placed)
+		{
+			point3f origin = { 0.0f, 0.0f, 0.0f }, tip = { normal.i, normal.j, normal.k };
+			for (long k = 0; k < count; ++k)
+				transform4x3f_apply_point(placed, &points[k], &points[k]);
+			transform4x3f_apply_point(placed, &origin, &origin);
+			transform4x3f_apply_point(placed, &tip, &tip);
+			real scale = 1.0f / placed->scale;
+			normal.i = (tip.x - origin.x) * scale;
+			normal.j = (tip.y - origin.y) * scale;
+			normal.k = (tip.z - origin.z) * scale;
+		}
+		port_stencil_shadow_level_surface(points, count, &normal.i, surface->flags & k_surface_two_sided_flag);
+	}
+}
+
+/* Whether a piece placed in the level is a post: upright, taller than a man, and thin at least up to the middle, where a
+   lamp's arm begins. foot is the middle of that lower half, at a third of the height, and reach how far it goes from there */
+#define k_post_least_height 0.9f
+#define k_post_most_height 9.0f
+#define k_post_widest_foot 0.3f
+struct s_post_box { point3f low, high; long count; };
+static void post_box_grow(s_post_box *box, point3f const *point)
+{
+	if (!box->count++)
+		box->low = box->high = *point;
+	box->low.x = point->x < box->low.x ? point->x : box->low.x;
+	box->low.y = point->y < box->low.y ? point->y : box->low.y;
+	box->low.z = point->z < box->low.z ? point->z : box->low.z;
+	box->high.x = point->x > box->high.x ? point->x : box->high.x;
+	box->high.y = point->y > box->high.y ? point->y : box->high.y;
+	box->high.z = point->z > box->high.z ? point->z : box->high.z;
+}
+static real post_box_width(s_post_box const *box)
+{
+	real const x = box->high.x - box->low.x, y = box->high.y - box->low.y;
+	return x > y ? x : y;
+}
+long stencil_post_measure(long instance_index, point3f *low, point3f *high, point3f *foot, real *reach)
+{
+	s_structure_geometry_instance const *piece = &g_loaded_level_section->instances[instance_index];
+	s_bsp3d const *bsp = &g_loaded_level_section->instance_definitions[piece->definition_index].bsp;
+	s_post_box whole = { { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, 0 }, lower = whole;
+	if (bsp->surface_count < 4 || bsp->surface_count > 200 || piece->radius < 0.4f * k_post_least_height || piece->radius > k_post_most_height)
+		return 0;
+	for (long pass = 0; pass < 2; ++pass)
+	{
+		real const half = (whole.low.z + whole.high.z) * 0.5f;
+		for (long i = 0; i < bsp->surface_count; ++i)
+		{
+			point3f points[16];
+			long const count = collision_bsp_get_surface_vertices(bsp, i, points);
+			for (long k = 0; k < count; ++k)
+			{
+				transform4x3f_apply_point(&piece->transform, &points[k], &points[k]);
+				if (!pass || points[k].z < half)
+					post_box_grow(pass ? &lower : &whole, &points[k]);
+			}
+		}
+		if (!pass)
+		{
+			real const height = whole.high.z - whole.low.z;
+			if (!whole.count || height < k_post_least_height || height > k_post_most_height || post_box_width(&whole) > 0.7f * height)
+				return 0;
+		}
+	}
+	*reach = 0.5f * post_box_width(&lower);
+	if (!lower.count || *reach > k_post_widest_foot)
+		return 0;
+	*low = whole.low;
+	*high = whole.high;
+	foot->x = (lower.low.x + lower.high.x) * 0.5f;
+	foot->y = (lower.low.y + lower.high.y) * 0.5f;
+	foot->z = whole.low.z + 0.35f * (whole.high.z - whole.low.z);
+	return 1;
+}
+
+void stencil_post_surfaces_give(long instance_index)
+{
+	s_structure_geometry_instance const *piece = &g_loaded_level_section->instances[instance_index];
+	s_bsp3d const *bsp = &g_loaded_level_section->instance_definitions[piece->definition_index].bsp;
+	for (long i = 0; i < bsp->surface_count; ++i)
+	{
+		point3f points[16];
+		long const count = collision_bsp_get_surface_vertices(bsp, i, points);
+		if (count < 3 || level_material_is_clear(bsp->surfaces[i].material_index))
+			continue;
+		for (long k = 0; k < count; ++k)
+			transform4x3f_apply_point(&piece->transform, &points[k], &points[k]);
+		/* (the corners go round it as seen from outside or from inside: the mesh's own plane tells) */
+		s_bsp3d_plane const *plane = &bsp->planes[bsp->surfaces[i].plane_index & 0x7fff];
+		real const turn = bsp->surfaces[i].plane_index < 0 ? -1.0f : 1.0f;
+		point3f origin = { 0.0f, 0.0f, 0.0f };
+		point3f tip = { plane->normal.i * turn, plane->normal.j * turn, plane->normal.k * turn };
+		transform4x3f_apply_point(&piece->transform, &origin, &origin);
+		transform4x3f_apply_point(&piece->transform, &tip, &tip);
+		vector3f normal;
+		vector3d_from_points3d(&origin, &tip, &normal);
+		port_stencil_shadow_post_surface(points, count, &normal.i);
+	}
+}
+
+static void level_give()
+{
+	s_structure_bsp_tag const *level = g_loaded_level_section;
+	if (!level || !g_structure_collision_bsp || g_scenario_loaded_structure == NONE ||
+		!port_stencil_shadow_level((long)level ^ (long)level->clusters ^ level->instance_count << 20 ^ g_scenario_loaded_structure))
+		return;
+	level_mesh_give((s_bsp3d const *)g_structure_collision_bsp, NULL);
+	for (long i = 0; i < level->instance_count; ++i)
+		level_mesh_give(&level->instance_definitions[level->instances[i].definition_index].bsp, &level->instances[i].transform);
+	port_stencil_shadow_level_end();
+}
+
+/* In a fight there may be twenty of these lights, a volume of the level for each. The first of a view that are near or
+   large in it cast: they come in the order of their size in the picture */
+#define k_round_light_small 0.05f        /* its radius by its distance */
+enum { k_round_lights_that_cast = 4 };
+static long g_round_lights_cast;
+/* The red lamps that turn on Cairo's walls (lamps_apply, tag_changes.cpp): a hall has a dozen, each a beam with a
+   picture of depth of its own. The two largest in the picture cast, and those only that the eye is near */
+#define k_turning_lamp_near 0.4f         /* its radius by its distance */
+enum { k_turning_lamp_lit_flags = 0x203202, k_turning_lamps_that_cast = 2 };
+static long g_turning_lamps_cast;
+void stencil_round_lights_begin()
+{
+	g_round_lights_cast = g_turning_lamps_cast = 0;
+}
+static bool stencil_light_is_large(s_light_datum const *light, real least)
+{
+	real const x = light->centre.x - g_render_view_storage.camera.position.x;
+	real const y = light->centre.y - g_render_view_storage.camera.position.y;
+	real const z = light->centre.z - g_render_view_storage.camera.position.z;
+	return light->radius * light->radius >= least * least * (x * x + y * y + z * z);
+}
+static bool stencil_round_light_may_cast(s_light_datum const *light)
+{
+	if (g_round_lights_cast >= k_round_lights_that_cast || !stencil_light_is_large(light, k_round_light_small))
+		return false;
+	++g_round_lights_cast;
+	return true;
+}
+static bool stencil_turning_lamp_may_cast(s_light_datum const *light)
+{
+	if (g_turning_lamps_cast >= k_turning_lamps_that_cast || !stencil_light_is_large(light, k_turning_lamp_near))
+		return false;
+	++g_turning_lamps_cast;
+	return true;
+}
+
 void light_mark_shadow_casters(long light_index, long light_tag_index, s_visibility_object_lists *lists,
 	long parent_index, long root_index, bool is_spherical, bool *casts_shadow)
 {
@@ -161,17 +356,35 @@ void light_mark_shadow_casters(long light_index, long light_tag_index, s_visibil
 		}
 	}
 
-	/* With the stencil shadows on, a light that the console gives no shadow casts one from objects, though not from the level
-	   nor from what the light hangs on */
-	if (is_spherical && g_render_shadows_enabled)
-		port_stencil_shadow_round(&light->frame.position.x, light->radius, parent_index, root_index);
+	/* With the stencil shadows on, a light that the console gives no shadow casts one from objects and from the level, though
+	   not from what the light hangs on */
+	if (is_spherical && g_render_shadows_enabled && port_stencil_shadow_all_lights() && stencil_round_light_may_cast(light))
+	{
+		/* (an effect's light, as a gun's flash is, knows what it hangs on by another name) */
+		long carrier = parent_index != NONE ? parent_index : light->parent_index;
+		long top = carrier != NONE ? object_get_root(carrier) : NONE;
+		level_give();
+		port_stencil_shadow_round(&light->frame.position.x, light->radius, carrier, top,
+			g_structure_bsp3d && bsp3d_find_leaf(g_structure_bsp3d, 0, &light->frame.position) != NONE);
+	}
+	if (!is_spherical && definition->flags == k_turning_lamp_lit_flags && !stencil_turning_lamp_may_cast(light))
+	{
+		*casts_shadow = false;
+		return;
+	}
 	if (!*casts_shadow && !is_spherical && g_render_shadows_enabled && light->shadow_opacity > 0.0f &&
 		lists->objects->count > 0 && port_stencil_shadow_all_lights())
 	{
 		light_update_visibility_flags(lists, NONE, NONE, false, true, false, true);
 		if (parent_index != NONE)
+		{
 			light_update_visibility_flags(lists, parent_index, root_index, true, false, false,
 				!((definition->flags & k_light_spares_carrier_flag) && (definition->flags & k_light_treats_carrier_apart_flag)));
+			/* nor from anything else that hangs on the same body, as the gun in its hands: this is the flashlight */
+			for (long i = 0; i < lists->objects->count; ++i)
+				if (object_get_root(lists->objects->item_indices[(short)i]) == root_index)
+					((word *)lists->objects->entry_flags)[(short)i] &= ~k_visible_item_casts_shadow_flag;
+		}
 		*casts_shadow = true;
 	}
 }

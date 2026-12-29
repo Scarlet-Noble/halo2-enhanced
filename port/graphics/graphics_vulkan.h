@@ -159,6 +159,8 @@ void port_vulkan_window_shown(void);
    after it) */
 int port_vulkan_pixel_draw(struct port_target const *target, struct port_triangle const *triangles, unsigned count,
 	DWORD x0, DWORD y0, DWORD x1, DWORD y1, DWORD mask, struct port_pixel_state const *pixel);
+/* 1 where the card cuts triangles by itself (port_target_uncut) */
+int port_vulkan_cuts(void);
 /* the same draw from its vertices and its triangles' places in
    them (port_assemble_named) */
 int port_vulkan_pixel_draw_places(struct port_target const *target, struct port_vertex_out const *vertices,

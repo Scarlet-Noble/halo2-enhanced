@@ -516,6 +516,8 @@ static struct port_vertex_out const *port_target_corners(struct port_target_vert
    written out are drawn, and each is compared with its places' one, byte for byte, and so are the counts
    of what was cut and culled on the way to them. -1: not read yet */
 #define PORT_PLACES_CHECK 2
+int port_target_uncut;
+int port_target_beside;
 static int port_places_mode = -1;
 /* draws made from places, their triangles, and how many of those draws the backend did not take when on; with the
    check, draws compared and how many of them differed */
@@ -685,8 +687,15 @@ static int port_target_draw_places(D3DPRIMITIVETYPE primitive, struct port_targe
 		port_places_tell(primitive, vertices, pixel, *pixel_on, at);
 		return 0;
 	}
-	if (!port_assemble_named(primitive, vertices->at, vertices->used, vertices->room, vertices->order, vertices->count, pixel,
-		*pixel_on, at, &named))
+	if (port_target_uncut && port_vulkan_on() && port_vulkan_cuts() && primitive == D3DPT_TRIANGLELIST && vertices->order)
+	{
+		named.corners = (unsigned (*)[3])vertices->order;
+		named.count = named.before_guard = vertices->count / 3;
+		named.past = 0;
+		named.nowhere = 0;
+	}
+	else if (!port_assemble_named(primitive, vertices->at, vertices->used, vertices->room, vertices->order, vertices->count,
+		pixel, *pixel_on, at, &named))
 		return 0;
 	port_visibility_draw(PORT_VISIBILITY_TRIANGLES, named.before_guard);
 	port_target_counts.triangles += named.before_guard;

@@ -30,6 +30,9 @@ struct port_vk_draw
 	   test and the alpha kill alone, so without either the shape is the plain
 	   one (no program, no texture read); neither blends (port_vk_reduce) */
 	int depth_only;
+	/* The same, but in the pass with the colours: the draws before and after it write them (port_target_beside). To end
+	   a pass and begin another puts the whole picture away and fetches it again */
+	int beside;
 	/* The color target is the depth buffer's own memory and the draw writes blue alone, the stencil byte: the
 	   image is then that of the stencil bytes (stencil_bytes.h) */
 	int stencils;
@@ -177,7 +180,7 @@ static int port_vk_draw_pipeline(struct port_vk_draw *draw)
 {
 	struct port_vulkan_pipeline_key key;
 	int shader;
-	port_vk_states_of(draw->pixel, draw->stencils ? 3 : draw->depth_only ? 2 : draw->depth != NULL, draw->write,
+	port_vk_states_of(draw->pixel, draw->stencils ? 3 : draw->depth_only && !draw->beside ? 2 : draw->depth != NULL, draw->write,
 		draw->depth && draw->depth->over_w, &key);
 	/* most draws have the pipeline of the draw before: both its keys are
 	   compared before either is hashed (its place in the table may have
@@ -206,7 +209,7 @@ static int port_vk_draw_targets(struct port_vk_draw *draw)
 {
 	struct port_pixel_state const *pixel = draw->pixel;
 	int stage, reason;
-	if (!draw->stencils && !draw->depth_only && !(draw->image = port_vk_image_of(draw->target, 1)))
+	if (!draw->stencils && (!draw->depth_only || draw->beside) && !(draw->image = port_vk_image_of(draw->target, 1)))
 		return PORT_VKP_OTHER;
 	if ((draw->stencils || pixel->depth || pixel->stencil) &&
 		(reason = draw->stencils ? port_vk_draw_stencils(draw) : port_vk_draw_depth(draw)) != 0)
@@ -441,6 +444,7 @@ static int port_vk_draw_done(struct port_vk_draw *draw, DWORD mask)
 	int reason = PORT_VKP_OTHER, done = 0;
 	draw->write = port_vk_color_writes(mask);
 	draw->depth_only = draw->write == 0 && (draw->pixel->depth || draw->pixel->stencil);
+	draw->beside = draw->depth_only && port_target_beside;
 	draw->serial = port_visibility_serial();
 	port_time_enter(PORT_TIME_RECORD);
 	pthread_mutex_lock(&port_vulkan_lock);

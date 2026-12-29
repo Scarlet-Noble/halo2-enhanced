@@ -97,6 +97,13 @@ unsigned port_assemble(D3DPRIMITIVETYPE primitive, struct port_vertex_out const 
 /* whether the cull mode applies to a primitive's kind: triangles and
    quads; lines and points are drawn whichever way they turn */
 int port_primitive_culled(D3DPRIMITIVETYPE primitive);
+/* Set around the draw of a shadow volume (graphics_stencil_shadows.c), a list of triangles that are culled already: in the
+   lighter way the graphics chip cuts them at the window and at the eye, and they go to it as they are. A corner behind the
+   eye has a w below 0 and the place that goes with it, so that x * w and y * w are right */
+extern int port_target_uncut;
+/* 1 while draws that write no colour belong between others that do, on the same target */
+extern int port_target_beside;
+
 /* the triangles of a draw, each as its corners' numbers among the draw's vertices */
 struct port_named_triangles
 {

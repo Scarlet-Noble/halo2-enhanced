@@ -179,13 +179,18 @@ def join_fields(pc, where):
     return weak, joins, unjoined
 
 
+def own_replacements(table):
+    """Return a pattern for each name that the object with this symbol TABLE is marked to replace, decorated or not."""
+    marks = [n[len("port_link_replaces_"):] for n, k in table if n.startswith("port_link_replaces_")]
+    return [re.compile(r"(_?%s(@\d+)?|\?%s@.*)$" % (mark, mark)) for mark in marks]
+
+
 def mark_port_replacements(tables, weak):
     """Weaken definitions that compete with the port's replacements, including decorated names."""
     # The object marked port_link_replaces_NAME supplies NAME.
     replaced = 0
     for marked, table in tables.items():
-        for mark in [n[len("port_link_replaces_"):] for n, k in table if n.startswith("port_link_replaces_")]:
-            own_name = re.compile(r"(_?%s(@\d+)?|\?%s@.*)$" % (mark, mark))
+        for own_name in own_replacements(table):
             for obj, names in tables.items():
                 hits = [n for n, k in names if k in DEFINITIONS and obj != marked and own_name.match(n)]
                 weak.setdefault(obj, []).extend(hits)
@@ -194,12 +199,14 @@ def mark_port_replacements(tables, weak):
 
 
 def mark_duplicates(pc, objects, tables, where, weak):
-    """Weaken duplicate definitions in the objects the PC link set aside."""
+    """Weaken duplicate definitions in the objects the PC link set aside, but for what the object itself replaces."""
     for path in (pc / "aside").glob("*.o"):
         stem = pc_object_stem(path)
         for obj in objects:
             if obj.stem == stem:
-                weak.setdefault(obj, []).extend(n for n, k in tables[obj] if k in STRONG_DEFINITIONS and len(where[n]) > 1)
+                kept = own_replacements(tables[obj])
+                weak.setdefault(obj, []).extend(n for n, k in tables[obj] if k in STRONG_DEFINITIONS and len(where[n]) > 1 and
+                                                not any(name.match(n) for name in kept))
 
 
 def prepare_link_objects(pc, out, arm, pool, objects):

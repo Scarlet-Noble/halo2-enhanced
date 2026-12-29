@@ -103,6 +103,7 @@ static VkResult port_vk_wait_idle(uint32_t given, VkCommandBuffer const *command
 		submit.commandBufferCount = given;
 		submit.pCommandBuffers = commands;
 		*what = "the host device did not take the commands";
+		port_stencil_shadow_fills_wait();
 		taken = vkQueueSubmit(port_vk_queue, given ? 1 : 0, given ? &submit : NULL, port_vk_idle_fence);
 	}
 	if (taken == VK_SUCCESS)

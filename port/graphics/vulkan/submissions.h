@@ -120,6 +120,7 @@ static int port_vk_give(int present)
 		return port_vk_broke(result, "a fence could not be reset");
 	submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 	submit.pCommandBuffers = buffers;
+	port_stencil_shadow_fills_wait();
 	result = vkQueueSubmit(port_vk_queue, 1, &submit, port_vk_fences[port_vk_current]);
 	if (result != VK_SUCCESS)
 		return port_vk_broke(result, "the host device did not take the commands");
