@@ -76,8 +76,10 @@ enum { PORT_ROW_PROJECTION = 0, PORT_ROW_WINDOW = 8, PORT_ROW_LIGHT = 31, PORT_R
 #define PORT_SHADOW_LENGTH 4.0f
 /* What a shadow leaves of the colors, of 255 */
 #define PORT_SHADOW_LEFT 50
+/* ...and on a character, whose face and armor are to be seen all the same */
+#define PORT_SHADOW_LEFT_OWN 130
 /* An object's shadow is as strong as stencil_shadow_objects.cpp says. Shadows of one step are darkened together */
-enum { PORT_SHADOW_STEPS = 16, PORT_SHADOW_IS_DARK = 0x80, PORT_SHADOW_COUNT_BITS = 0x7f };
+enum { PORT_SHADOW_STEPS = 16, PORT_SHADOW_IS_DARK = 0x80, PORT_SHADOW_IS_OWN = 0x40, PORT_SHADOW_COUNT_BITS = 0x3f };
 /* A light's shadow reaches a little past the end of its light. Its near end lies this far behind the lit surfaces, in the
    world's units (a third of an inch), or they would lie in their own shadow. Further behind, a helmet's shadow would begin
    in the middle of a face, and with steps. The second is for the level's thin sheets */
@@ -144,6 +146,8 @@ struct port_shadow_work
 	struct port_vertex_out *soft; /* its triangles that turn away from the light (port_shadow_soften) */
 	unsigned *soft_order;
 	unsigned soft_count, soft_room, soft_order_count, soft_order_room, lit_count;
+	unsigned *skin;               /* all triangles of a character, by the corners in `soft` (port_shadow_own_mark) */
+	unsigned skin_count, skin_room;
 	float unit;                   /* a unit of the world in key[2] */
 	int step;                     /* how strong the shadow of the object at hand is */
 	int unseen;                   /* the object at hand is not in the picture: the body of the player who looks out of it */
@@ -183,6 +187,8 @@ static struct
 	unsigned soft_count, soft_room, soft_order_count, soft_order_room;
 	struct port_vertex_out *own;  /* the triangles that no shadow darkens (port_shadow_own_mark) */
 	unsigned *own_order;
+	unsigned *skin;               /* the surfaces of characters, by the corners in `soft`, which are not marked yet */
+	unsigned skin_count, skin_room;
 	unsigned own_count, own_room, own_order_count, own_order_room;
 	struct { float low[2], high[2]; } own_part;
 } passing;
@@ -1464,6 +1470,11 @@ static int port_shadow_volume(void)
 }
 
 /* what a shadow of this step leaves of the colors */
+static float port_shadow_left_own(int step)
+{
+	return 1.0f - (1.0f - PORT_SHADOW_LEFT_OWN / 255.0f) * (float)step / PORT_SHADOW_STEPS;
+}
+
 static float port_shadow_left(int step)
 {
 	return 1.0f - (1.0f - PORT_SHADOW_LEFT / 255.0f) * (float)step / PORT_SHADOW_STEPS;
@@ -1520,11 +1531,20 @@ static void port_shadow_soften(void)
 		part = part < 0.0f ? 0.0f : part > 1.0f ? 1.0f : part * part * (3.0f - 2.0f * part);
 		port_shadow_vertex(corner->at, out);
 		out->w *= 1.0f - PORT_SOFT_NEARER;
-		part = 1.0f - part * (1.0f - port_shadow_left(shadow.step));
+		part = 1.0f - part * (1.0f - port_shadow_left_own(shadow.step));
 		out->color[0] = out->color[1] = out->color[2] = part;
 		out->color[3] = 1.0f;
 	}
 	shadow.soft_count += shadow.corner_count;
+	if (port_shadow_room((void **)&shadow.skin, &shadow.skin_room, shadow.skin_count + 3 * (shadow.triangle_count + shadow.dark_count),
+			sizeof(*shadow.skin)))
+		for (i = 0; i < shadow.triangle_count + shadow.dark_count; i++)
+		{
+			uint32_t const *const t = i < shadow.triangle_count ? &shadow.triangles[3 * i] :
+				&shadow.dark_triangles[3 * (i - shadow.triangle_count)];
+			for (k = 0; k < 3 && !(i >= shadow.triangle_count && eye_known && port_shadow_back_seen(t, eye)); k++)
+				shadow.skin[shadow.skin_count++] = first + t[k];
+		}
 	for (i = 0; i < shadow.triangle_count + shadow.dark_count; i++)
 	{
 		uint32_t const *const t = i < shadow.triangle_count ? &shadow.triangles[3 * i] :
@@ -1817,10 +1837,18 @@ static void port_shadow_step_end(void)
 	D3D__RenderState[D3DRS_STENCILPASS] = D3DSTENCILOP_REPLACE;
 	D3D__RenderState[D3DRS_COLORWRITEENABLE] = 0;
 	port_shadow_window_draw(passing.step_part.low, passing.step_part.high);
-	D3D__RenderState[D3DRS_STENCILFUNC] = D3DCMP_NOTEQUAL;
-	D3D__RenderState[D3DRS_STENCILMASK] = PORT_SHADOW_COUNT_BITS;
 	D3D__RenderState[D3DRS_COLORWRITEENABLE] = 0x010101;
 	D3D__RenderState[D3DRS_DESTBLEND] = D3DBLEND_CONSTANTCOLOR;
+	/* characters: where the mark of one and a count are (less: IS_OWN < IS_OWN and a count), they are darkened less */
+	D3D__RenderState[D3DRS_STENCILFUNC] = PORT_COMPARE_LESS;
+	D3D__RenderState[D3DRS_STENCILREF] = PORT_SHADOW_IS_DARK | PORT_SHADOW_IS_OWN;
+	D3D__RenderState[D3DRS_STENCILMASK] = PORT_SHADOW_IS_OWN | PORT_SHADOW_COUNT_BITS;
+	D3D__RenderState[D3DRS_BLENDCOLOR] = (DWORD)(255.0f * port_shadow_left_own(passing.waiting_step) + 0.5f) * 0x010101u;
+	port_shadow_window_draw(passing.step_part.low, passing.step_part.high);
+	/* all else */
+	D3D__RenderState[D3DRS_STENCILFUNC] = D3DCMP_NOTEQUAL;
+	D3D__RenderState[D3DRS_STENCILREF] = PORT_SHADOW_IS_DARK;
+	D3D__RenderState[D3DRS_STENCILMASK] = PORT_SHADOW_COUNT_BITS;
 	D3D__RenderState[D3DRS_BLENDCOLOR] = (DWORD)(255.0f * port_shadow_left(passing.waiting_step) + 0.5f) * 0x010101u;
 	port_shadow_window_draw(passing.step_part.low, passing.step_part.high);
 	port_shadow_dark_states(0);
@@ -1830,21 +1858,29 @@ static void port_shadow_step_end(void)
 /* The sides that keep their own shade are marked as dark before the first volume is darkened, so nothing is taken from them */
 static void port_shadow_own_mark(void)
 {
-	if (!passing.own_order_count)
-		return;
-	port_shadow_part_empty(passing.own_part.low, passing.own_part.high);
-	port_shadow_part_of(passing.own, passing.own_count, passing.own_part.low, passing.own_part.high);
-	port_shadow_dark_states(1);
-	D3D__RenderState[D3DRS_STENCILFUNC] = D3DCMP_ALWAYS;
-	D3D__RenderState[D3DRS_STENCILPASS] = D3DSTENCILOP_REPLACE;
-	D3D__RenderState[D3DRS_STENCILWRITEMASK] = PORT_SHADOW_IS_DARK;
-	D3D__RenderState[D3DRS_ALPHABLENDENABLE] = FALSE;
-	D3D__RenderState[D3DRS_COLORWRITEENABLE] = 0;
-	D3D__RenderState[D3DRS_ZENABLE] = D3DZB_USEW;
-	port_target_draw(D3DPT_TRIANGLELIST, passing.own, passing.own_count, passing.own_room, passing.own_order,
-		passing.own_order_count);
-	port_shadow_dark_states(0);
-	passing.own_count = passing.own_order_count = 0;
+	int skin;
+	/* first the sides that keep their own shade, as dark already; then the characters, to be darkened less */
+	for (skin = 0; skin < 2; skin++)
+	{
+		unsigned const count = skin ? passing.skin_count : passing.own_order_count;
+		if (!count)
+			continue;
+		port_shadow_part_of(skin ? passing.soft : passing.own, skin ? passing.soft_count : passing.own_count,
+			passing.own_part.low, passing.own_part.high);
+		port_shadow_dark_states(1);
+		D3D__RenderState[D3DRS_STENCILFUNC] = D3DCMP_ALWAYS;
+		D3D__RenderState[D3DRS_STENCILPASS] = D3DSTENCILOP_REPLACE;
+		D3D__RenderState[D3DRS_STENCILREF] = D3D__RenderState[D3DRS_STENCILWRITEMASK] = skin ? PORT_SHADOW_IS_OWN : PORT_SHADOW_IS_DARK;
+		D3D__RenderState[D3DRS_ALPHABLENDENABLE] = FALSE;
+		D3D__RenderState[D3DRS_COLORWRITEENABLE] = 0;
+		D3D__RenderState[D3DRS_ZENABLE] = D3DZB_USEW;
+		if (skin)
+			port_target_draw(D3DPT_TRIANGLELIST, passing.soft, passing.soft_count, passing.soft_room, passing.skin, count);
+		else
+			port_target_draw(D3DPT_TRIANGLELIST, passing.own, passing.own_count, passing.own_room, passing.own_order, count);
+		port_shadow_dark_states(0);
+	}
+	passing.own_count = passing.own_order_count = passing.skin_count = 0;
 }
 
 /* triangles joined to a longer list of them */
@@ -1874,6 +1910,7 @@ static void port_shadow_darken(void)
 	{
 		D3D__RenderState[D3DRS_STENCILFUNC] = D3DCMP_EQUAL;
 		D3D__RenderState[D3DRS_STENCILREF] = 0;
+		D3D__RenderState[D3DRS_STENCILMASK] = PORT_SHADOW_IS_DARK | PORT_SHADOW_COUNT_BITS;
 		D3D__RenderState[D3DRS_STENCILPASS] = D3DSTENCILOP_KEEP;
 		D3D__RenderState[D3DRS_COLORWRITEENABLE] = 0x010101;
 		D3D__RenderState[D3DRS_ZENABLE] = D3DZB_USEW;
@@ -2075,7 +2112,7 @@ static void port_shadow_work_give(void)
 	struct port_shadow_work *const work = port_shadow_at;
 	struct port_shadow_work *next;
 	work->done = work->made = 0;
-	work->soft_count = work->soft_order_count = 0;
+	work->soft_count = work->soft_order_count = work->skin_count = 0;
 	fegetenv(&work->rounding);
 	if (port_shadow_fills.through != port_shadow_fills.given)
 		port_stencil_shadow_fills_wait();
@@ -2153,6 +2190,16 @@ static void port_shadow_works_draw(void)
 		if (shadow.made && shadow.keeps_dark_side && shadow.soft_order_count)
 			port_shadow_join(&passing.own, &passing.own_count, &passing.own_room, &passing.own_order, &passing.own_order_count,
 				&passing.own_order_room);
+		if (shadow.made && !shadow.keeps_dark_side && shadow.skin_count &&
+			port_shadow_room((void **)&passing.skin, &passing.skin_room, passing.skin_count + shadow.skin_count, sizeof(*passing.skin)))
+		{
+			unsigned const first = passing.soft_count;
+			port_shadow_join(&passing.soft, &passing.soft_count, &passing.soft_room, &passing.soft_order, &passing.soft_order_count,
+				&passing.soft_order_room);
+			if (passing.soft_count != first)
+				for (i = 0; i < shadow.skin_count; i++)
+					passing.skin[passing.skin_count++] = shadow.skin[i] + first;
+		}
 	}
 	port_shadow_own_mark();
 	for (n = port_shadow_works.given - port_shadow_works_waiting; port_shadow_works_waiting; n++, port_shadow_works_waiting--)
@@ -2181,9 +2228,6 @@ static void port_shadow_works_draw(void)
 			}
 			passing.waiting = 1;
 			passing.wait_target = port_graphics.render_target;
-			if (shadow.soft_order_count && !shadow.keeps_dark_side)
-				port_shadow_join(&passing.soft, &passing.soft_count, &passing.soft_room, &passing.soft_order,
-					&passing.soft_order_count, &passing.soft_order_room);
 		}
 		port_shadow_works.spare[port_shadow_works.spare_count++] = work;
 	}
