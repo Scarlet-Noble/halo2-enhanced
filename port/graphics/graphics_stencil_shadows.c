@@ -155,6 +155,7 @@ struct port_shadow_work
 	int keeps_dark_side;          /* the sides of the object at hand that face away are dark enough (stencil_shadows.h) */
 	unsigned own_vertices;        /* the vertices of the volume at hand without those that cuts have made */
 	int outside;                  /* the eye is outside the volume at hand (port_shadow_eye_outside) */
+	int close_up;                 /* the eye is in the character at hand (port_shadow_eye_within) */
 	int whole;                    /* the light at hand has a map of its own (port_shadow_light) */
 	/* How far the level lets the shadow of the object at hand go (stencil_shadows.h) */
 	struct { int known; float middle[3], forward[3], right[3], up[3], reach, depths[PORT_GROUND_SIDE * PORT_GROUND_SIDE]; } ground;
@@ -1415,6 +1416,33 @@ static int port_shadow_eye_outside(void)
 	return a * s * s + b * s + d > 0.0f && a + b + d > 0.0f && a * far * far + b * far + d > 0.0f;
 }
 
+/* In a cutscene's close-up the eye can be in a character's own round. Lit from behind, the shadow then lies over the lens
+   and all that is near it, a black box. The console's shadows go on the ground alone */
+#define PORT_CLOSE_UP_LARGEST 0.6f     /* a character, not what one rides in */
+static int port_shadow_eye_within(void)
+{
+	float low[3] = { INFINITY, INFINITY, INFINITY }, high[3] = { -INFINITY, -INFINITY, -INFINITY };
+	float eye[3], to[3], half[3], radius_squared;
+	unsigned i, k;
+	/* (the player's own body is not in the picture, and its shadow stays) */
+	if (shadow.unseen || shadow.keeps_dark_side || shadow.level_corners != UINT32_MAX || !port_shadow_eye(eye))
+		return 0;
+	for (i = 0; i < shadow.corner_count; i++)
+		if (shadow.corners[i].number)
+			for (k = 0; k < 3; k++)
+			{
+				low[k] = fminf(low[k], shadow.corners[i].at[k]);
+				high[k] = fmaxf(high[k], shadow.corners[i].at[k]);
+			}
+	for (k = 0; k < 3; k++)
+	{
+		half[k] = 0.5f * (high[k] - low[k]);
+		to[k] = eye[k] - 0.5f * (high[k] + low[k]);
+	}
+	radius_squared = port_shadow_dot(half, half);
+	return radius_squared <= PORT_CLOSE_UP_LARGEST * PORT_CLOSE_UP_LARGEST && port_shadow_dot(to, to) < radius_squared;
+}
+
 /* The volume of the triangles kept. Their corner number n is vertex 2 n - 2, and the same at the far end 2 n - 1 */
 static int port_shadow_volume(void)
 {
@@ -1466,6 +1494,7 @@ static int port_shadow_volume(void)
 			memcpy(order, side, sizeof(side));
 	}
 	shadow.outside = port_shadow_eye_outside();
+	shadow.close_up = port_shadow_eye_within();
 	return 1;
 }
 
@@ -1855,6 +1884,20 @@ static void port_shadow_step_end(void)
 	port_shadow_part_empty(passing.step_part.low, passing.step_part.high);
 }
 
+#define PORT_SOFT_FURTHER 0.008f
+/* The triangles drawn again a little farther off. Where they still are in front of the picture, they float before it (glass,
+   a hologram, the holes of a cut-out texture), and nothing is painted there */
+static void port_shadow_floating(struct port_vertex_out *at, unsigned used, unsigned room, unsigned const *order, unsigned count)
+{
+	float const further = (1.0f + PORT_SOFT_FURTHER) / (1.0f - PORT_SOFT_NEARER);
+	unsigned i;
+	for (i = 0; i < used; i++)
+		at[i].w *= further;
+	port_target_draw(D3DPT_TRIANGLELIST, at, used, room, order, count);
+	for (i = 0; i < used; i++)
+		at[i].w /= further;
+}
+
 /* The sides that keep their own shade are marked as dark before the first volume is darkened, so nothing is taken from them */
 static void port_shadow_own_mark(void)
 {
@@ -1908,6 +1951,15 @@ static void port_shadow_darken(void)
 	port_shadow_dark_states(1);
 	if (passing.soft_order_count)
 	{
+		/* (what floats is marked as dark already, which the paint below leaves) */
+		D3D__RenderState[D3DRS_STENCILFUNC] = D3DCMP_ALWAYS;
+		D3D__RenderState[D3DRS_STENCILPASS] = D3DSTENCILOP_REPLACE;
+		D3D__RenderState[D3DRS_STENCILWRITEMASK] = PORT_SHADOW_IS_DARK;
+		D3D__RenderState[D3DRS_COLORWRITEENABLE] = 0;
+		D3D__RenderState[D3DRS_ZENABLE] = D3DZB_USEW;
+		port_shadow_part_of(passing.soft, passing.soft_count, passing.all_part.low, passing.all_part.high);
+		port_shadow_floating(passing.soft, passing.soft_count, passing.soft_room, passing.soft_order, passing.soft_order_count);
+		D3D__RenderState[D3DRS_STENCILWRITEMASK] = 255;
 		D3D__RenderState[D3DRS_STENCILFUNC] = D3DCMP_EQUAL;
 		D3D__RenderState[D3DRS_STENCILREF] = 0;
 		D3D__RenderState[D3DRS_STENCILMASK] = PORT_SHADOW_IS_DARK | PORT_SHADOW_COUNT_BITS;
@@ -2217,7 +2269,8 @@ static void port_shadow_works_draw(void)
 			}
 			passing.waiting_step = shadow.step;
 			port_shadow_fills.open = 1;
-			port_shadow_volume_draw(PORT_SHADOW_COUNT_BITS);
+			if (!shadow.close_up)
+				port_shadow_volume_draw(PORT_SHADOW_COUNT_BITS);
 			port_shadow_fills.open = 0;
 			for (i = 0; i < 2; i++)
 			{
