@@ -831,10 +831,21 @@ void port_target_draw(D3DPRIMITIVETYPE primitive, struct port_vertex_out *vertic
 	shadow = port_stencil_shadow_draw(primitive, vertices, order, count);
 	if (shadow == PORT_STENCIL_SHADOW_LIT)
 		port_stencil_shadow_test(1);
+	if (shadow == PORT_STENCIL_SHADOW_SUNLESS)
+		port_stencil_shadow_sunless(1);
 	if (shadow != PORT_STENCIL_SHADOW_TAKEN)
 		port_target_draw_timed(primitive, &named);
 	if (shadow == PORT_STENCIL_SHADOW_LIT)
+	{
 		port_stencil_shadow_test(0);
+		if (port_stencil_shadow_second(1))
+		{
+			port_target_draw_timed(primitive, &named);
+			port_stencil_shadow_second(0);
+		}
+	}
+	if (shadow == PORT_STENCIL_SHADOW_SUNLESS)
+		port_stencil_shadow_sunless(0);
 	port_stop_end();
 	port_time_leave();
 }

@@ -172,13 +172,134 @@ static bool level_surface_under_sky(point3f const *points, long count, vector3f 
 }
 
 /* The surfaces of one collision mesh, the level's or a piece's that is placed in it */
+/* The level's lamps: tubes and panels whose material gave light when the level's light was painted. A strip of small surfaces
+   is one lamp for every few feet */
+bool level_shader_is_lamp(long tag_index);
+long level_lamp_tag();
+s_level_lamp g_level_lamps[k_level_lamps];
+long g_level_lamp_count, g_level_lamps_fixed;
+#define k_lamp_together 1.7f
+static bool level_lamp_colour(long material_index, long *shader, real colour[3])
+{
+	if (material_index < 0)
+		return false;
+	*shader = g_loaded_level_section->collision_materials[material_index].shader_tag_index;
+	if (*shader == NONE)
+		return false;
+	if (level_panel_light(*shader, colour) > 0.0f)
+		return true;
+	if (!level_shader_is_lamp(*shader))
+		return false;
+	/* (what the painted light was made with: a picture of what glows and the colour of the light) */
+	enum { k_light_properties = 0xc, k_glow_bitmap = 0xc, k_glow_colour = 0x10 };
+	byte const *tag = (byte const *)g_tag_instances[*shader & k_tag_index_mask].bytes;
+	if (!tag || *(long const *)(tag + k_light_properties) != 1)
+		return false;
+	byte const *made = *(byte *const *)(tag + k_light_properties + 4);
+	if (!made || *(long const *)(made + k_glow_bitmap) == NONE)
+		return false;
+	memcpy(colour, made + k_glow_colour, 3 * sizeof(real));
+	return colour[0] + colour[1] + colour[2] > 0.3f;
+}
+static void level_lamp_give(long shader, real const colour[3], point3f const *points, long count, vector3f const *normal)
+{
+	point3f middle = { 0.0f, 0.0f, 0.0f };
+	real area = 0.0f;
+	for (long k = 0; k < count; ++k)
+	{
+		middle.x += points[k].x / count;
+		middle.y += points[k].y / count;
+		middle.z += points[k].z / count;
+	}
+	for (long k = 1; k + 1 < count; ++k)
+	{
+		vector3f a, b;
+		vector3d_from_points3d(&points[0], &points[k], &a);
+		vector3d_from_points3d(&points[0], &points[k + 1], &b);
+		vector3f const c = { a.j * b.k - a.k * b.j, a.k * b.i - a.i * b.k, a.i * b.j - a.j * b.i };
+		area += 0.5f * (real)sqrt(c.i * c.i + c.j * c.j + c.k * c.k);
+	}
+	if (!(area > 0.0002f))
+		return;
+	s_level_lamp *lamp = NULL;
+	for (long i = 0; i < g_level_lamp_count && !lamp; ++i)
+	{
+		s_level_lamp *other = &g_level_lamps[i];
+		real const x = other->place.x - middle.x, y = other->place.y - middle.y, z = other->place.z - middle.z;
+		if (other->shader == shader && x * x + y * y + z * z < k_lamp_together * k_lamp_together &&
+			other->normal.i * normal->i + other->normal.j * normal->j + other->normal.k * normal->k > 0.5f)
+			lamp = other;
+	}
+	if (!lamp)
+	{
+		if (g_level_lamp_count == k_level_lamps)
+			return;
+		lamp = &g_level_lamps[g_level_lamp_count++];
+		memset(lamp, 0, sizeof(*lamp));
+		lamp->shader = shader;
+		lamp->normal = *normal;
+		memcpy(lamp->colour, colour, sizeof(lamp->colour));
+		real own[3];
+		lamp->most = level_panel_light(shader, own);
+		lamp->most = lamp->most < 0.0f ? 0.0f : lamp->most;
+	}
+	real const part = area / (lamp->area + area);
+	lamp->place.x += (middle.x - lamp->place.x) * part;
+	lamp->place.y += (middle.y - lamp->place.y) * part;
+	lamp->place.z += (middle.z - lamp->place.z) * part;
+	lamp->area += area;
+}
+/* Each into the open before it, or its own housing would hide it. One that is nowhere in the open is none */
+static void level_lamps_end()
+{
+	static real const before[] = { 0.18f, 0.35f, 0.08f, 0.6f };
+	long kept = 0;
+	for (long i = 0; i < g_level_lamp_count; ++i)
+	{
+		s_level_lamp lamp = g_level_lamps[i];
+		s_location location;
+		long k = 0;
+		for (; k < 4; ++k)
+		{
+			point3f const place = { lamp.place.x + lamp.normal.i * before[k], lamp.place.y + lamp.normal.j * before[k],
+				lamp.place.z + lamp.normal.k * before[k] };
+			location_find_for_position(&location, &place);
+			if (location.cluster_index == NONE)
+				continue;
+			lamp.place = place;
+			break;
+		}
+		if (k == 4)
+			continue;
+		lamp.cluster = location.cluster_index;
+		long same = 0;
+		for (; same < kept; ++same)
+		{
+			point3f const *other = &g_level_lamps[same].place;
+			real const x = other->x - lamp.place.x, y = other->y - lamp.place.y, z = other->z - lamp.place.z;
+			if (x * x + y * y + z * z < 1.2f * 1.2f && (g_level_lamps[same].shader == lamp.shader || !(g_level_lamps[same].most + lamp.most > 0.0f)))
+				break;
+		}
+		if (same < kept)
+			g_level_lamps[same].area += lamp.area;
+		else
+			g_level_lamps[kept++] = lamp;
+	}
+	g_level_lamp_count = g_level_lamps_fixed = kept;
+}
+
 static void level_mesh_give(s_bsp3d const *bsp, transform4x3f const *placed)
 {
 	for (long i = 0; i < bsp->surface_count; ++i)
 	{
 		s_collision_bsp_surface_view const *surface = &bsp->surfaces[i];
 		point3f points[16];
-		if ((surface->flags & (k_surface_bit_1_flag | k_surface_breakable_flag)) || level_material_is_clear(surface->material_index))
+		long lamp_shader;
+		real lamp_colour[3];
+		bool const lamp = level_lamp_colour(surface->material_index, &lamp_shader, lamp_colour);
+		bool const casts = !(surface->flags & (k_surface_bit_1_flag | k_surface_breakable_flag)) &&
+			!level_material_is_clear(surface->material_index);
+		if (!casts && !lamp)
 			continue;
 		long count = collision_bsp_get_surface_vertices(bsp, i, points);
 		s_bsp3d_plane const *plane = &bsp->planes[surface->plane_index & 0x7fff];
@@ -201,6 +322,10 @@ static void level_mesh_give(s_bsp3d const *bsp, transform4x3f const *placed)
 			normal.j = (tip.y - origin.y) * scale;
 			normal.k = (tip.z - origin.z) * scale;
 		}
+		if (lamp && count >= 3)
+			level_lamp_give(lamp_shader, lamp_colour, points, count, &normal);
+		if (!casts)
+			continue;
 		bool const both = (surface->flags & k_surface_two_sided_flag) != 0;
 		/* (the sky's own surfaces cast nothing from the sun) */
 		bool const sun = count >= 3 && surface->material_index != NONE &&
@@ -307,10 +432,22 @@ static void level_give()
 	if (!level || !g_structure_collision_bsp || g_scenario_loaded_structure == NONE ||
 		!port_stencil_shadow_level((long)level ^ (long)level->clusters ^ level->instance_count << 20 ^ g_scenario_loaded_structure))
 		return;
+	g_level_lamp_count = 0;
 	level_mesh_give((s_bsp3d const *)g_structure_collision_bsp, NULL);
 	for (long i = 0; i < level->instance_count; ++i)
 		level_mesh_give(&level->instance_definitions[level->instances[i].definition_index].bsp, &level->instances[i].transform);
 	port_stencil_shadow_level_end();
+	level_lamps_end();
+}
+
+/* How much of a lamp's light its shadow takes from the painted light too, of 15: all of it near the eye, nothing far off,
+   where it is not seen and would be as many draws again */
+static int level_lamp_near(point3f const *at)
+{
+	point3f const *const eye = &g_render_view_storage.camera.position;
+	real const x = at->x - eye->x, y = at->y - eye->y, z = at->z - eye->z;
+	real const part = (9.0f - (real)sqrt(x * x + y * y + z * z)) / 4.0f;
+	return part >= 1.0f ? 15 : part > 0.0f ? (int)(15.0f * part) : 0;
 }
 
 /* In a fight there may be twenty of these lights, a volume of the level for each. The first of a view that are near or
@@ -392,7 +529,8 @@ void light_mark_shadow_casters(long light_index, long light_tag_index, s_visibil
 		*casts_shadow = false;
 		return;
 	}
-	if (is_spherical && g_render_shadows_enabled && port_stencil_shadow_all_lights() && stencil_round_light_may_cast(light))
+	if (is_spherical && g_render_shadows_enabled && port_stencil_shadow_all_lights() &&
+		(light_tag_index == level_lamp_tag() || stencil_round_light_may_cast(light)))
 	{
 		/* (an effect's light, as a gun's flash is, knows what it hangs on by another name) */
 		long carrier = parent_index != NONE ? parent_index : light->parent_index;
@@ -402,7 +540,10 @@ void light_mark_shadow_casters(long light_index, long light_tag_index, s_visibil
 			carrier = top;
 		level_give();
 		port_stencil_shadow_round(&light->frame.position.x, light->radius, carrier, top,
-			g_structure_bsp3d && bsp3d_find_leaf(g_structure_bsp3d, 0, &light->frame.position) != NONE);
+			(g_structure_bsp3d && bsp3d_find_leaf(g_structure_bsp3d, 0, &light->frame.position) != NONE ? 1 : 0) |
+				(light_tag_index == level_lamp_tag() && light->primary_color.green > 0.7f * light->primary_color.red &&
+					light->primary_color.green < 1.4f * light->primary_color.red && light->primary_color.blue < 1.4f * light->primary_color.green ? 2 : 0) |
+				(light_tag_index == level_lamp_tag() ? 4 | level_lamp_near(&light->frame.position) << 4 : 0));
 	}
 	if (!is_spherical && definition->flags == k_turning_lamp_lit_flags && !stencil_turning_lamp_may_cast(light))
 	{
@@ -410,7 +551,7 @@ void light_mark_shadow_casters(long light_index, long light_tag_index, s_visibil
 		return;
 	}
 	if (!*casts_shadow && !is_spherical && g_render_shadows_enabled && light->shadow_opacity > 0.0f &&
-		lists->objects->count > 0 && port_stencil_shadow_all_lights())
+		(lists->objects->count > 0 || definition->flags == k_turning_lamp_lit_flags) && port_stencil_shadow_all_lights())
 	{
 		light_update_visibility_flags(lists, NONE, NONE, false, true, false, true);
 		if (parent_index != NONE)

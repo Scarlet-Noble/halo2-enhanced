@@ -97,6 +97,7 @@ enum
 	k_function_turned_on = 0x09000568,
 	k_function_power = 0x05000081
 };
+#define k_level_lamp_name "\\the level's own lamp"
 s_bolt_light const g_bolt_lights[] =
 {
 	{ "\\plasma_rifle_bolt", 0.9f, { 0.25f, 0.62f, 1.0f } },
@@ -114,20 +115,24 @@ s_bolt_light const g_bolt_lights[] =
 	{ "\\cov_watchtower_pod", 4.0f, { 0.31f, 0.75f, 0.96f }, 'mach', "lift_up", 0, k_glow_flags, 1.1f }, /* it floats on a glowing lift */
 	/* What glows and lit nothing. (New ones at the end alone: a checkpoint names a light by its place here) */
 	{ "\\cov_watchtower_base", 4.5f, { 0.31f, 0.75f, 0.96f }, 'mach', "antigrav_beam", k_function_power, k_glow_flags | k_glow_casts_none, 1.6f },
-	{ "\\light_red_rotate", 5.0f, { 1.0f, 0.05f, 0.04f }, 'scen', "light1", 0, k_turning_beam_flags, 2.4f, 0.9f }, /* the lamps that turn on Cairo */
-	{ "\\light_red_rotate", 5.0f, { 1.0f, 0.05f, 0.04f }, 'scen', "light2", 0, k_turning_beam_flags, 2.4f, 0.9f },
-	{ "\\light_red_rotate_klaxon", 5.0f, { 1.0f, 0.05f, 0.04f }, 'scen', "light1", 0, k_turning_beam_flags, 2.4f, 0.9f },
-	{ "\\light_red_rotate_klaxon", 5.0f, { 1.0f, 0.05f, 0.04f }, 'scen', "light2", 0, k_turning_beam_flags, 2.4f, 0.9f },
-	{ "\\energy_blade", 1.8f, { 0.45f, 0.88f, 1.0f }, 'weap', "flare", k_function_turned_on, k_glow_flags | 0x40, 1.1f }, /* others see it */
-	{ "\\energy_blade", 1.8f, { 0.45f, 0.88f, 1.0f }, 'weap', "flare", k_function_turned_on, k_glow_flags | 0x20, 1.1f }, /* who holds it */
+	{ "\\light_red_rotate", 6.0f, { 1.0f, 0.06f, 0.04f }, 'scen', "light1", 0, k_turning_beam_flags, 1.3f, 1.7f }, /* the lamps that turn on Cairo */
+	{ "\\light_red_rotate", 6.0f, { 1.0f, 0.06f, 0.04f }, 'scen', "light2", 0, k_turning_beam_flags, 1.3f, 1.7f },
+	{ "\\light_red_rotate_klaxon", 6.0f, { 1.0f, 0.06f, 0.04f }, 'scen', "light1", 0, k_turning_beam_flags, 1.3f, 1.7f },
+	{ "\\light_red_rotate_klaxon", 6.0f, { 1.0f, 0.06f, 0.04f }, 'scen', "light2", 0, k_turning_beam_flags, 1.3f, 1.7f },
+	{ "\\energy_blade", 1.8f, { 0.80f, 0.94f, 1.0f }, 'weap', "flare", k_function_turned_on, k_glow_flags | 0x40, 1.1f }, /* others see it */
+	{ "\\energy_blade", 1.8f, { 0.80f, 0.94f, 1.0f }, 'weap', "flare", k_function_turned_on, k_glow_flags | 0x20, 1.1f }, /* who holds it */
 	/* (a rifle's hit is 0.05 of this value, and the armor glows brightly from there on) */
 	{ "\\elite", 1.5f, { 0.45f, 0.70f, 1.0f }, 'bipd', "body", k_function_shield_damage, k_glow_flags | k_glow_casts_none, 3.5f },
 	{ "\\dervish", 1.5f, { 0.45f, 0.70f, 1.0f }, 'bipd', "body", k_function_shield_damage, k_glow_flags | k_glow_casts_none, 3.5f },
-	{ "\\grunt", 0.75f, { 0.30f, 0.62f, 0.78f }, 'bipd', "body", k_function_alive, k_glow_flags | k_glow_casts_none, 0.6f },
+	/* (behind the pack, where its little lights are: lights_advance_tick) */
+	{ "\\grunt", 0.55f, { 0.30f, 0.62f, 0.78f }, 'bipd', "body", k_function_alive, k_glow_flags | k_glow_casts_none, 0.8f },
 	{ "\\jackal", 1.0f, { 0.35f, 1.0f, 0.85f }, 'bipd', "shield_light", k_function_shield, k_glow_flags | k_glow_casts_none, 0.9f },
 	/* the burst of a shield: a part of its effect */
-	{ "\\elite_shield_depletion", 3.0f, { 0.47f, 0.73f, 1.0f }, 'effe', NULL, 0, k_glow_flags, 0.8f, 0.0f, 0.3f },
+	{ "\\elite_shield_depletion", 3.4f, { 0.86f, 0.94f, 1.0f }, 'effe', NULL, 0, k_glow_flags, 1.3f, 0.0f, 0.35f },
 	{ "\\characters\\jackal\\shield_depletion", 1.8f, { 0.60f, 1.0f, 0.75f }, 'effe', NULL, 0, k_glow_flags | k_glow_casts_none, 1.4f, 0.0f, 0.25f },
+	{ "\\heretic_shield_depletion", 3.4f, { 0.84f, 0.70f, 1.0f }, 'effe', NULL, 0, k_glow_flags, 1.3f, 0.0f, 0.35f },
+	/* the lamps of the level itself (level_lamps_gather, stencil_shadow_objects.cpp): it hangs on nothing */
+	{ k_level_lamp_name, 1.0f, { 1.0f, 1.0f, 1.0f }, 'ligh', NULL, 0, k_glow_flags, 1.0f },
 };
 enum { k_bolt_lights = sizeof(g_bolt_lights) / sizeof(g_bolt_lights[0]), k_light_tag_size = 228, k_most_tags = 0x4000,
 	k_most_bolt_attachments = 8, k_attachments = 0x94, k_attachment_size = 0x18,
@@ -172,6 +177,89 @@ void marker_names_read(long markers[k_bolt_lights])
 	CloseHandle(file);
 }
 
+/* Which materials of the level are lamps. A material that gives light says so (level_lamp_colour, stencil_shadows.cpp), but
+   doors, panels and glass do that too: the name tells them apart */
+dword g_lamp_shaders[k_most_tags / 32];
+/* What glows in a small part of its picture, whose colour the picture or the material has: the light is told here. A door
+   that opens is an object, and has the colour of its state */
+struct s_panel_light
+{
+	char const *name;
+	real colour[3], most;         /* the largest that its glowing part is taken for */
+};
+s_panel_light const g_panel_lights[] =
+{
+	{ "door_mech_small", { 1.0f, 0.10f, 0.06f }, 0.12f },
+	{ "doors_large_poop", { 1.0f, 0.10f, 0.06f }, 0.12f },
+	{ "panel_tech_rack", { 0.30f, 0.45f, 1.0f }, 0.16f },
+	{ "gunrack_interior", { 0.80f, 0.84f, 1.0f }, 0.08f },
+	{ "panel_wide_curcuitglow", { 0.20f, 0.85f, 0.95f }, 0.25f },
+	{ "nm_lightbox", { 0.90f, 0.92f, 1.0f }, 0.4f },
+	{ "panel_railing", { 0.80f, 0.89f, 0.98f }, 0.05f },
+	{ "panel_railing_rust", { 0.80f, 0.89f, 0.98f }, 0.05f },
+	{ "panel_pipe_illum", { 0.65f, 0.83f, 0.90f }, 0.1f },
+	{ "striplight_a", { 0.80f, 0.75f, 1.0f }, 0.4f },
+	{ "ss_door_int_mech_small", { 0.0f, 0.0f, 0.0f }, 0.0f },
+	{ "ss_door_int_mech_large", { 0.0f, 0.0f, 0.0f }, 0.0f },
+	{ "ss_door_int_hab_large", { 0.0f, 0.0f, 0.0f }, 0.0f },
+	{ "ss_gun_rack_slim", { 1.0f, 0.08f, 0.05f }, 0.0f },
+};
+enum { k_panel_lights = sizeof(g_panel_lights) / sizeof(g_panel_lights[0]) };
+byte g_panel_of_tag[k_most_tags];    /* its place there and one, or 0 */
+byte panel_of_name(char const *name)
+{
+	char const *last = strrchr(name, '\\');
+	last = last ? last + 1 : name;
+	for (long k = 0; k < k_panel_lights; k++)
+		if (!strcmp(last, g_panel_lights[k].name))
+			return (byte)(k + 1);
+	return 0;
+}
+bool tag_name_is_lamp(char const *name)
+{
+	static char const *const yes[] = { "light", "fluor", "flour", "halogen" };
+	static char const *const no[] = { "volume", "pool", "invis", "unlit", "blackout", "dashlight", "headlight", "flash", "sunlight" };
+	char const *last = strrchr(name, '\\');
+	last = last ? last + 1 : name;
+	for (long k = 0; k < (long)(sizeof(no) / sizeof(no[0])); k++)
+		if (strstr(last, no[k]))
+			return false;
+	for (long k = 0; k < (long)(sizeof(yes) / sizeof(yes[0])); k++)
+		if (strstr(last, yes[k]))
+			return true;
+	return false;
+}
+}
+
+/* (stencil_shadows.cpp and stencil_shadow_objects.cpp ask) */
+bool level_shader_is_lamp(long tag_index)
+{
+	long const i = tag_index & 0xffff;
+	return i < k_most_tags && (g_lamp_shaders[i >> 5] >> (i & 31)) & 1;
+}
+/* Such a panel's light, NULL for none. COLOUR gets three parts; the result is the largest that it is taken for, 0 for a
+   door, below 0 for what is no panel */
+real level_panel_light(long tag_index, real colour[3])
+{
+	long const i = tag_index & 0xffff;
+	if (i >= k_most_tags || !g_panel_of_tag[i])
+		return -1.0f;
+	memcpy(colour, g_panel_lights[g_panel_of_tag[i] - 1].colour, 3 * sizeof(real));
+	return g_panel_lights[g_panel_of_tag[i] - 1].most;
+}
+/* The tag of such a lamp's light, NONE without one */
+long level_lamp_tag()
+{
+	if (!port_muzzle_light_wanted() || g_tag_instances != g_longer_tags || !cache_file_globals.tags)
+		return NONE;
+	for (long n = 0; n < k_bolt_lights; n++)
+		if (!strcmp(g_bolt_lights[n].name, k_level_lamp_name))
+			return g_longer_tags[cache_file_globals.tags->instance_count + n].datum_index;
+	return NONE;
+}
+
+namespace
+{
 enum { k_most_effect_parts = 8 };
 s_effect_part g_burst_parts[k_bolt_lights][k_most_effect_parts];
 void bolt_lights_apply()
@@ -190,9 +278,20 @@ void bolt_lights_apply()
 		if (light && at<short>(light, 4) == 0 && at<long>(light, 0x7c) == NONE)
 			like = light;
 	}
+	/* (and for the beams one of the game's own, as the flashlight: the light goes through its round picture) */
+	byte *beam = NULL;
+	for (long i = 0; i < count && !beam; i++)
+	{
+		byte *light = tag_bytes(i, 'ligh');
+		if (light && at<short>(light, 4) == 2 && at<long>(light, 0x7c) != NONE &&
+			(at<dword>(light, 0) & 0x201000) == 0x201000)
+			beam = light;
+	}
 	if (!like)
 		return;
 	memcpy(g_longer_tags, g_tag_instances, count * sizeof(s_tag_instance));
+	memset(g_lamp_shaders, 0, sizeof(g_lamp_shaders));
+	memset(g_panel_of_tag, 0, sizeof(g_panel_of_tag));
 	for (long n = 0; n < k_bolt_lights; n++)
 	{
 		byte *light = g_bolt_light_tags[n];
@@ -224,11 +323,13 @@ void bolt_lights_apply()
 		}
 		if (wanted.angle > 0.0f)
 		{
-			at<short>(light, 4) = 3;
+			at<short>(light, 4) = 2;
+			if (beam)
+				memcpy(light + 0x78, beam + 0x78, 0x90 - 0x78);
 			at<real>(light, 0x20) = 0.1f;
 			at<real>(light, 0x24) = 1.0f;
 			at<real>(light, 0x28) = wanted.angle;
-			at<real>(light, 0x2c) = 0.02f;
+			at<real>(light, 0x2c) = 0.4f * wanted.reach;       /* (whole up to here, then less and less) */
 			at<real>(light, 0x30) = wanted.reach;
 		}
 		for (long k = 0; k < 3; k++)
@@ -254,6 +355,10 @@ void bolt_lights_apply()
 	for (long i = 0; i < count && name < names + size; i++, name += strlen(name) + 1)
 	{
 		long const length = strlen(name);
+		if (i < k_most_tags && tag_name_is_lamp(name))
+			g_lamp_shaders[i >> 5] |= 1u << (i & 31);
+		if (i < k_most_tags)
+			g_panel_of_tag[i] = panel_of_name(name);
 		for (long n = 0; n < k_bolt_lights; n++)
 		{
 			s_bolt_light const &wanted = g_bolt_lights[n];

@@ -19,7 +19,7 @@ extern "C" void __cdecl port_stencil_shadow_objects(void);
 extern "C" void __cdecl port_stencil_shadow_object(long object, float strength, int seen, int kind);
 /* its kind: the leaves of scenery cast nothing. What is no character has hard edges: its sides away from the light are dark
    by the game's own shading, and its own shadow does not darken them once more */
-enum { k_stencil_object_is_scenery = 1, k_stencil_object_keeps_dark_side = 2, k_stencil_object_in_cutscene = 4, k_stencil_object_is_vehicle = 8, k_stencil_object_flies = 16 };
+enum { k_stencil_object_is_scenery = 1, k_stencil_object_keeps_dark_side = 2, k_stencil_object_in_cutscene = 4, k_stencil_object_is_vehicle = 8, k_stencil_object_flies = 16, k_stencil_object_in_hands = 32 };
 /* Where the light at hand is, once its constants are set. Then how far the shadow of its object goes before the level stops
    it: the middle of the object, the two ways across the light, how far the K_SHADOW_GROUND_SIDE squared places reach to
    each side, and at each how far past the middle the level is, along the light */
@@ -49,5 +49,21 @@ extern "C" int __cdecl port_stencil_shadow_post_cast(int post, float const *ligh
 extern "C" void __cdecl port_stencil_shadow_marked(int on);
 /* 1 where every light but a sphere is to cast shadows */
 extern "C" int __cdecl port_stencil_shadow_all_lights(void);
+
+/* the level's own lamps (stencil_shadows.cpp), which burn by level_lamps_gather */
+enum { k_level_lamps = 1536, k_level_lamp_views = 4 };
+struct s_level_lamp
+{
+	point3f place;
+	vector3f normal;
+	real colour[3], area, most;      /* most: no larger than this, 0 for any size */
+	long shader, cluster;
+	real burns[k_level_lamp_views];  /* how much of it, 0 to 1 */
+	byte open[k_level_lamp_views];   /* which places in its light the eye had a line to, when each was last looked at */
+};
+extern s_level_lamp g_level_lamps[k_level_lamps];
+extern long g_level_lamp_count, g_level_lamps_fixed;   /* after the fixed ones come the doors', which go by objects */
+real level_panel_light(long tag_index, real colour[3]);
+long level_lamp_tag();
 
 #endif
