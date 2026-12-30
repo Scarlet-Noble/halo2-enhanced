@@ -27,11 +27,15 @@ enum { k_shadow_ground_side = 4, k_shadow_ground_places = k_shadow_ground_side *
 extern "C" int __cdecl port_stencil_shadow_light_place(float *at);
 /* The part that casts next is cut out of its triangles by its texture: needles, leaves, a grate */
 extern "C" void __cdecl port_stencil_shadow_part(long cut_out, unsigned int object);
+/* The piece of the level that is drawn next, by any name that stays the same; 0 for what is no part of it or moves */
+extern "C" void __cdecl port_stencil_shadow_piece(unsigned int piece);
 extern "C" void __cdecl port_stencil_shadow_ground(float const *middle, float const *forward, float const *right,
 	float const *up, float reach, float const *depths);
 /* The next light shines all round. The object it hangs on casts no shadow from it, nor does the topmost one that carries it
    if it is the body that the player looks out of (NONE: there is none). in_the_open is 0 for a light inside a wall */
 extern "C" void __cdecl port_stencil_shadow_round(float const *at, float radius, long carrier, long carriers_top, int in_the_open);
+/* ...and an object that this light leaves out */
+extern "C" void __cdecl port_stencil_shadow_round_without(long object);
 /* 1 where the surfaces of this part of the level are not there yet. Then each of them follows, with its corners in order
    round it and the way into the open, and the end */
 extern "C" int __cdecl port_stencil_shadow_level(long key);
@@ -65,5 +69,7 @@ extern s_level_lamp g_level_lamps[k_level_lamps];
 extern long g_level_lamp_count, g_level_lamps_fixed;   /* after the fixed ones come the doors', which go by objects */
 real level_panel_light(long tag_index, real colour[3]);
 long level_lamp_tag();
+bool level_lamp_lights(long light_index, long object_index);    /* the lamp is one of the few that give the object most */
+extern long g_stencil_casters[48], g_stencil_caster_count;     /* the objects that cast in this view */
 
 #endif

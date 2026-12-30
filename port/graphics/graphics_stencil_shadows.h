@@ -20,6 +20,8 @@ void port_stencil_shadow_test(int on);
 /* The states and the pixel program of such a surface set (1), and the game's put back (0) */
 void port_stencil_shadow_sunless(int on);
 int port_stencil_shadow_second(int on);
+/* what of a piece of the level is drawn for the lamp at hand, 0 for nothing */
+int port_stencil_shadow_some(D3DPRIMITIVETYPE *primitive, unsigned *count, uint16_t const **indices);
 /* A light's last draw is made */
 void port_stencil_shadow_light_end(void);
 

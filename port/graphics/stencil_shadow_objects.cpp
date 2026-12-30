@@ -1121,6 +1121,7 @@ void __fastcall object_get_distance_fades(long object_index, real distance, byte
 extern "C" char const port_link_replaces_object_get_distance_fades = 1;
 
 enum { k_stencil_casters = 48 };
+long g_stencil_casters[k_stencil_casters], g_stencil_caster_count;
 #define k_shadow_beside_eye 40.0f         /* an object outside the picture casts into it from as far as this and its own size */
 enum { k_stencil_beside = 192 };
 #define k_shadow_least_room 4.0f
@@ -1347,6 +1348,7 @@ void __stdcall object_shadows_render(long layer_mode)
 	if ((!lightmap_matches_structure() && !port_stencil_shadow_all_lights()) || !object_shadows_are_enabled())
 		return;
 	s_fade_list_input records[k_stencil_casters];
+	g_stencil_caster_count = 0;
 	g_object_shadows_rendering = true;
 	render_target_set_size(_render_target_shadow_map, k_reduced_shadow_map_size, k_reduced_shadow_map_size);
 	g_object_shadow_round_setup_due = true;
@@ -1354,7 +1356,11 @@ void __stdcall object_shadows_render(long layer_mode)
 	long count = port_stencil_shadow_all_lights() ? stencil_shadow_gather(objects, records, layer_mode) :
 		shadow_gather_casters(objects, records, layer_mode);
 	for (long i = 0; i < count; ++i)
+	{
+		if (g_stencil_caster_count < k_stencil_casters)
+			g_stencil_casters[g_stencil_caster_count++] = records[i].object_index;
 		object_shadow_render(records[i].object_index, records[i].strength);
+	}
 	if (port_stencil_shadow_all_lights())
 	{
 		posts_shadow_render();
@@ -1584,6 +1590,19 @@ void __fastcall visible_part_apply_shader(byte const *source, long stage, byte s
 		port_stencil_shadow_part(port_stencil_shadow_all_lights() && stencil_shadow_material_cut_out_kept(shader_tag),
 			(dword)VISIBLE_ENTRY_OBJECT(entry));
 	}
+	if (stage == _render_mode_light_color)
+	{
+		dword piece = 0;
+		if (!VISIBLE_ENTRY_OBJECT(entry))
+		{
+			dword const *placed = (dword const *)VISIBLE_ENTRY_TRANSFORM(entry);
+			piece = 0x811c9dc5 ^ (dword)source;
+			for (long i = 0; placed && i < (long)(sizeof(transform4x3f) / sizeof(dword)); ++i)
+				piece = (piece ^ placed[i]) * 0x01000193 ^ piece >> 13;
+			piece |= 1;
+		}
+		port_stencil_shadow_piece(piece);
+	}
 	shader_inputs_set_context(VISIBLE_ENTRY_OBJECT(entry));
 	shader_pass_set(shader_tag, group, stage, pass, variant, scale);
 	if (g_sunless_drawing)
@@ -1736,13 +1755,17 @@ enum { k_lights_kept = 16, k_lights_seen = 128 };
    shadow. So the nearest ones that can be seen burn as real lights beside that, not brightly. A lamp comes and goes over half
    a second, and with the distance before it is given up. Its light has a place in the game's list only while it is drawn:
    a checkpoint knows nothing of it */
-enum { k_lamps_burning = 18, k_lamps_at_least = 6 };
+enum { k_lamps_burning = 28, k_lamps_at_least = 10 };
 #define k_lamp_far 40.0f
 #define k_lamp_fades 16.0f
 #define k_lamp_seconds 1.2f
+#define k_lamp_white 0.55f             /* of a white lamp's light: the rooms are to stay dark */
+#define k_lamp_crowd 0.45f
 enum { k_lamp_look_turn = 6, k_lamp_places = 4 };
 #define k_lamp_picture_wide 1.2f      /* from the middle of the picture to its corner */
-static long g_lamp_slots[2 * k_lamps_burning];
+static long g_lamp_slots[2 * k_lamps_burning], g_lamp_of_slot[2 * k_lamps_burning];
+static real g_lamp_powers[2 * k_lamps_burning];
+static long g_lamp_looks;
 static long g_lamp_slot_count;
 static void level_lamp_slots_free()
 {
@@ -1765,6 +1788,65 @@ static real level_lamp_reach(s_level_lamp const *lamp)
 {
 	return lamp->most > 0.0f ? 1.5f + 5.0f * level_lamp_size(lamp) : 2.6f + 3.8f * level_lamp_size(lamp);
 }
+/* The elevators have tubes under their roofs, which move with them, and a cabin has red strips at its back door. What
+   tells their lamps from others is in the place of the normal, longer than any */
+#define k_lamp_elevator 2.0f
+#define k_lamp_elevator_back 3.0f
+#define k_elevator_back 0.6f
+enum { k_elevator_cabin_parts = 3 };  /* a cabin and the two halves of its door; an open platform is one part */
+static bool level_lamp_is_elevator(s_level_lamp const *lamp)
+{
+	return lamp >= &g_level_lamps[g_level_lamps_fixed] && lamp->normal.k > 1.5f;
+}
+/* What a light hangs on if it is a lamp that moves, else NONE. It has no walls of the level worked out for it, and its
+   cabin casts no shadow of it */
+long level_lamp_carrier(long light_index)
+{
+	for (long i = 0; i < g_lamp_slot_count; ++i)
+		if (g_lamp_slots[i] == light_index)
+			return level_lamp_is_elevator(&g_level_lamps[g_lamp_of_slot[i]]) ? g_level_lamps[g_lamp_of_slot[i]].shader : NONE;
+	return NONE;
+}
+static void level_lamp_of_elevator(s_level_lamp *lamp)
+{
+	/* (the object stays where it is, and the first of its parts goes up and down) */
+	s_object_common_datum const *elevator = OBJECT_DATUM_AT(lamp->shader);
+	transform4x3f const *cabin = (transform4x3f const *)((byte const *)elevator + elevator->node_matrices_offset);
+	bool const back = lamp->normal.k == k_lamp_elevator_back;
+	real const behind = back ? k_elevator_back : 0.0f;
+	lamp->place.x = cabin->position.x - behind * elevator->forward.i;
+	lamp->place.y = cabin->position.y - behind * elevator->forward.j;
+	lamp->place.z = cabin->position.z + (back ? 0.65f : 0.95f);
+}
+/* How much of its light a lamp keeps where many are close together: a hall with a panel on every wall was white */
+static real level_lamp_share(long at)
+{
+	static real shares[k_level_lamps];
+	static long count;
+	static point3f first;
+	if (at >= g_level_lamps_fixed)
+		return 1.0f;
+	if (count != g_level_lamps_fixed || memcmp(&first, &g_level_lamps[0].place, sizeof(first)))
+	{
+		count = g_level_lamps_fixed;
+		first = g_level_lamps[0].place;
+		for (long i = 0; i < count; ++i)
+		{
+			real others = 0.0f;
+			for (long k = 0; k < count; ++k)
+			{
+				real const x = g_level_lamps[k].place.x - g_level_lamps[i].place.x, y = g_level_lamps[k].place.y - g_level_lamps[i].place.y,
+					z = g_level_lamps[k].place.z - g_level_lamps[i].place.z;
+				real const reach = level_lamp_reach(&g_level_lamps[k]), away = x * x + y * y + z * z;
+				if (k != i && away < reach * reach)
+					others += (1.0f - (real)sqrt(away) / reach) * (0.5f + 0.5f * level_lamp_size(&g_level_lamps[k]));
+			}
+			shares[i] = 1.0f / (1.0f + k_lamp_crowd * others);
+		}
+	}
+	/* (the red strips of doors stay as they are) */
+	return g_level_lamps[at].colour[1] < 0.5f * g_level_lamps[at].colour[0] ? 1.0f : shares[at];
+}
 /* The doors with strips of light: green where it opens, red where it is locked. The light is on the side of the eye. Racks
    for guns have red bars */
 #define k_door_locked 0x06000560      /* the game's name of the value, the same in every map */
@@ -1774,7 +1856,15 @@ static void level_lamps_of_doors(point3f const *eye)
 	static s_level_lamp before[k_most_doors];
 	static long wait;
 	if (g_level_lamp_count > g_level_lamps_fixed && --wait > 0)
+	{
+		for (long i = g_level_lamps_fixed; i < g_level_lamp_count; ++i)
+		{
+			s_object_header_datum const *const header = &((s_object_header_datum const *)g_object_headers->data)[g_level_lamps[i].shader & 0xffff];
+			if (level_lamp_is_elevator(&g_level_lamps[i]) && *(short const *)header == (short)(g_level_lamps[i].shader >> 16))
+				level_lamp_of_elevator(&g_level_lamps[i]);
+		}
 		return;
+	}
 	wait = 12;
 	long const had = g_level_lamp_count - g_level_lamps_fixed;
 	memcpy(before, &g_level_lamps[g_level_lamps_fixed], had * sizeof(*before));
@@ -1787,6 +1877,9 @@ static void level_lamps_of_doors(point3f const *eye)
 		real own[3];
 		if (level_panel_light(door->definition_index, own) != 0.0f)
 			continue;
+		real const far_x = door->bounds_center.x - eye->x, far_y = door->bounds_center.y - eye->y, far_z = door->bounds_center.z - eye->z;
+		if (far_x * far_x + far_y * far_y + far_z * far_z > k_lamp_far * k_lamp_far)
+			continue;
 		bool beside = false;
 		for (long i = 0; i < count && !beside; ++i)
 		{
@@ -1796,6 +1889,28 @@ static void level_lamps_of_doors(point3f const *eye)
 		}
 		if (beside)
 			continue;
+		if (own[1] > 0.5f && own[1] > 0.5f * own[0])
+		{
+			long const lamps = door->node_matrices_size < k_elevator_cabin_parts * (long)sizeof(transform4x3f) ? 1 : 2;
+			for (long k = 0; k < lamps && count < k_most_doors && g_level_lamps_fixed + count < k_level_lamps; ++k)
+			{
+				static real const back[3] = { 1.0f, 0.10f, 0.06f };
+				s_level_lamp *lamp = &g_level_lamps[g_level_lamps_fixed + count++];
+				memset(lamp, 0, sizeof(*lamp));
+				lamp->normal.k = k ? k_lamp_elevator_back : k_lamp_elevator;
+				for (long i = 0; i < had; ++i)
+					if (before[i].shader == cursor.object_index && before[i].normal.k == lamp->normal.k)
+						*lamp = before[i];
+				lamp->shader = cursor.object_index;
+				memcpy(lamp->colour, k ? back : own, sizeof(lamp->colour));
+				lamp->area = lamp->most = k ? 0.14f : 0.3f;
+				lamp->cluster = door->location.cluster_index;
+				for (long i = 0; i < 3 && !k; ++i)
+					lamp->colour[i] *= 0.6f;
+				level_lamp_of_elevator(lamp);
+			}
+			continue;
+		}
 		s_level_lamp *lamp = &g_level_lamps[g_level_lamps_fixed + count++];
 		memset(lamp, 0, sizeof(*lamp));
 		for (long i = 0; i < had; ++i)
@@ -1820,24 +1935,24 @@ static void level_lamps_of_doors(point3f const *eye)
 	}
 	g_level_lamp_count = g_level_lamps_fixed + count;
 }
-/* How many lamps may burn. Each costs about a millisecond, and in some rooms there are dozens. Below 55 frames a second the
-   least of them go out, one a second. They come back when there is time again, but not at once after that */
+/* How many of the white lamps may burn. Below 45 frames a second the least of them go out, one a second. The strips of
+   doors and panels always burn */
 static long level_lamps_allowed(long now)
 {
 	static long last, changed, allowed = k_lamps_burning, wait;
 	static real average = 16.0f;
 	long const took = now - last;
 	last = now;
-	if (took <= 0 || took > 50)
+	if (took <= 0 || took > 60)
 		return allowed;
 	average += (took - average) * 0.05f;
-	if (average > 18.2f && allowed > (average > 20.0f ? k_lamps_at_least / 2 : k_lamps_at_least) && now - changed > (average > 25.0f ? 120 : average > 21.0f ? 350 : 1000))
+	if (average > 22.0f && allowed > k_lamps_at_least && now - changed > 1000)
 	{
 		--allowed;
 		changed = now;
 		wait = 4000;
 	}
-	else if (average < 17.2f && allowed < k_lamps_burning && now - changed > wait)
+	else if (average < 20.0f && allowed < k_lamps_burning && now - changed > wait)
 	{
 		++allowed;
 		changed = now;
@@ -1867,8 +1982,104 @@ static real level_lamp_by_door(s_level_lamp const *lamp)
 	real const part = (nearest - k_lamp_by_door) / (0.5f * k_lamp_by_door);
 	return part <= 0.0f ? k_lamp_by_door_part : part >= 1.0f ? 1.0f : k_lamp_by_door_part + (1.0f - k_lamp_by_door_part) * part;
 }
+/* A room has a dozen lamps, but most of the light on somebody in it is that of the nearest few. Each lamp more would draw
+   them and their shadow once more. So each object has its own few, those that give it most and are not behind a wall */
+enum { k_lamps_of_object = 2, k_lamps_of_somebody = 3, k_lamps_of_large_object = 4, k_objects_with_lamps = 256, k_lamp_ways = 16, k_lamp_ways_at_once = 64 };
+struct s_lamps_of_object
+{
+	long object, looks, count, lamps[k_lamps_of_large_object];
+	point3f at;                                 /* where the ways to its lamps were looked at */
+	long looked, way_count, way_lamps[k_lamp_ways];
+	bool open[k_lamp_ways];
+};
+static s_lamps_of_object g_lamps_of_objects[k_objects_with_lamps];
+static long g_lamp_ways_looked;
+static bool lamp_way_is_open(s_lamps_of_object *own, s_object_common_datum const *object, long lamp)
+{
+	for (long i = 0; i < own->way_count; ++i)
+		if (own->way_lamps[i] == lamp)
+			return own->open[i];
+	if (own->way_count == k_lamp_ways || ++g_lamp_ways_looked > k_lamp_ways_at_once)
+		return true;
+	point3f const *from = &g_level_lamps[lamp].place;
+	vector3f const to = { 0.95f * (object->bounds_center.x - from->x), 0.95f * (object->bounds_center.y - from->y),
+		0.95f * (object->bounds_center.z - from->z) };
+	s_collision_test_result hit;
+	own->way_lamps[own->way_count] = lamp;
+	return own->open[own->way_count++] = !level_trace(from, &to, &hit);
+}
+bool level_lamp_lights(long light_index, long object_index)
+{
+	long slot = 0;
+	while (slot < g_lamp_slot_count && g_lamp_slots[slot] != light_index)
+		++slot;
+	long const top = object_index == NONE ? NONE : object_get_root(object_index);
+	if (slot == g_lamp_slot_count || top == NONE)
+		return true;
+	/* (its own do in any case) */
+	if (level_lamp_is_elevator(&g_level_lamps[g_lamp_of_slot[slot]]) && g_level_lamps[g_lamp_of_slot[slot]].shader == top)
+		return true;
+	s_object_common_datum const *object = OBJECT_DATUM_AT(top);
+	s_lamps_of_object *own = &g_lamps_of_objects[top & (k_objects_with_lamps - 1)];
+	if (own->object != top)
+	{
+		memset(own, 0, sizeof(*own));
+		own->object = top;
+	}
+	if (own->looks != g_lamp_looks)
+	{
+		real scores[k_lamps_of_large_object];
+		long lamps[k_lamps_of_large_object], count = 0;
+		long const most = object->bounds_radius > 2.5f ? k_lamps_of_large_object :
+			object->object_type == _object_kind_biped ? k_lamps_of_somebody : k_lamps_of_object;
+		real const x = own->at.x - object->bounds_center.x, y = own->at.y - object->bounds_center.y, z = own->at.z - object->bounds_center.z;
+		own->looks = g_lamp_looks;
+		if (x * x + y * y + z * z > 0.25f * 0.25f || g_lamp_looks - own->looked > 40 + (top & 15))
+		{
+			own->at = object->bounds_center;
+			own->looked = g_lamp_looks;
+			own->way_count = 0;
+		}
+		for (long i = 0; i < g_lamp_slot_count; ++i)
+		{
+			long const lamp = g_lamp_of_slot[i];
+			point3f const *place = &g_level_lamps[lamp].place;
+			real const a = place->x - object->bounds_center.x, b = place->y - object->bounds_center.y, c = place->z - object->bounds_center.z;
+			real const away = (real)sqrt(a * a + b * b + c * c) - 0.5f * object->bounds_radius, reach = level_lamp_reach(&g_level_lamps[lamp]);
+			if (away - 0.5f * object->bounds_radius >= reach)
+				continue;
+			real score = g_lamp_powers[i] * (1.05f - (away < 0.0f ? 0.0f : away > reach ? reach : away) / reach);
+			if (count == most && score * 1.25f <= scores[count - 1])
+				continue;
+			if (!lamp_way_is_open(own, object, lamp))
+				score *= 0.25f;
+			/* (one of the last picture's stays rather than change with another as bright) */
+			for (long k = 0; k < own->count; ++k)
+				if (own->lamps[k] == lamp)
+					score *= 1.25f;
+			long at = count < most ? count++ : most;
+			if (at == most && !(score > scores[--at]))
+				continue;
+			for (; at > 0 && scores[at - 1] < score; --at)
+			{
+				scores[at] = scores[at - 1];
+				lamps[at] = lamps[at - 1];
+			}
+			scores[at] = score;
+			lamps[at] = lamp;
+		}
+		own->count = count;
+		memcpy(own->lamps, lamps, count * sizeof(*lamps));
+	}
+	for (long k = 0; k < own->count; ++k)
+		if (own->lamps[k] == g_lamp_of_slot[slot])
+			return true;
+	return false;
+}
 static long level_lamps_gather(s_fade_list_input *output, long count, long view)
 {
+	++g_lamp_looks;
+	g_lamp_ways_looked = 0;
 	static long times[k_level_lamp_views], looks;
 	++looks;
 	level_lamp_slots_free();
@@ -1888,6 +2099,7 @@ static long level_lamps_gather(s_fade_list_input *output, long count, long view)
 	if (view == 0)
 		most = level_lamps_allowed(now);
 	/* the nearest by their size; one that burns already comes before one that does not */
+	byte here[(k_level_lamps + 7) / 8] = { 0 };       /* in the picture and not hidden */
 	long nearest[k_lamps_burning];
 	real score[k_lamps_burning];
 	long chosen = 0;
@@ -1897,7 +2109,10 @@ static long level_lamps_gather(s_fade_list_input *output, long count, long view)
 		real const x = lamp->place.x - eye->x, y = lamp->place.y - eye->y, z = lamp->place.z - eye->z;
 		real const away = (real)sqrt(x * x + y * y + z * z), reach = level_lamp_reach(lamp);
 		if (away > k_lamp_far)
+		{
+			g_level_lamps[i].burns[view] = -1.0f;
 			continue;
+		}
 		vector3f const *way = &g_render_view_storage.camera.forward;
 		/* (one whose light is all beside the picture would take the place of one in it) */
 		real const along = x * way->i + y * way->j + z * way->k, beside = away * away - along * along;
@@ -1907,12 +2122,16 @@ static long level_lamps_gather(s_fade_list_input *output, long count, long view)
 		for (long k = 0; k < clusters->count && !seen; ++k)
 			seen = clusters->item_indices[(short)k] == lamp->cluster;
 		if (!seen)
+		{
+			g_level_lamps[i].burns[view] = -1.0f;
 			continue;
+		}
 		/* The light on a wall is seen before the lamp around the corner is. So the eye looks for the lamp, for a place to
 		   either side of it and for one below, one at a time in turn */
-		if ((i + looks) % k_lamp_look_turn == 0)
+		long const turn = lamp->open[view] ? k_lamp_look_turn : 1;
+		if ((i + looks) % turn == 0)
 		{
-			long const place = (i + looks) / k_lamp_look_turn % k_lamp_places;
+			long const place = (i + looks) / turn % k_lamp_places;
 			real const flat = (real)sqrt(x * x + y * y) + 0.001f, aside = place == 1 ? 0.6f * reach : place == 2 ? -0.6f * reach : 0.0f;
 			vector3f to = { -y / flat * aside, x / flat * aside, place == 3 ? -0.6f * reach : 0.0f };
 			s_collision_test_result hit;
@@ -1927,10 +2146,14 @@ static long level_lamps_gather(s_fade_list_input *output, long count, long view)
 			*open = level_trace(eye, &to, &hit) ? *open & ~(1 << place) : *open | 1 << place;
 		}
 		if (!lamp->open[view] && away > reach)
+		{
+			g_level_lamps[i].burns[view] = -1.0f;
 			continue;
-		real const worth = (!lamp->open[view] ? 0.3f : 1.0f) * (lamp->most > 0.0f ? 2.6f * reach : reach) / (away + 1.0f) * (lamp->burns[view] > 0.0f ? 1.3f : 1.0f);
-		long at = chosen < most ? chosen++ : most;
-		if (at == most && !(worth > score[--at]))
+		}
+		here[i >> 3] |= (byte)(1 << (i & 7));
+		real const worth = (lamp->most > 0.0f ? 100.0f : 0.0f) + (!lamp->open[view] ? 0.3f : 1.0f) * (lamp->most > 0.0f ? 2.6f * reach : reach) / (away + 1.0f) * (lamp->burns[view] > 0.0f ? 1.3f : 1.0f);
+		long at = chosen < k_lamps_burning ? chosen++ : k_lamps_burning;
+		if (at == k_lamps_burning && !(worth > score[--at]))
 			continue;
 		for (; at > 0 && score[at - 1] < worth; --at)
 		{
@@ -1940,16 +2163,28 @@ static long level_lamps_gather(s_fade_list_input *output, long count, long view)
 		score[at] = worth;
 		nearest[at] = i;
 	}
+	for (long i = 0, white = 0; i < chosen; ++i)
+		if (!(g_level_lamps[nearest[i]].most > 0.0f) && ++white > most)
+		{
+			chosen = i;
+			break;
+		}
+	/* One that comes into the picture burns already. Only where another takes a lamp's turn does it come and go slowly */
 	for (long i = 0; i < g_level_lamp_count; ++i)
 	{
+		if (!(here[i >> 3] & 1 << (i & 7)))
+			continue;
 		s_level_lamp *lamp = &g_level_lamps[i];
 		bool wanted = false;
 		for (long k = 0; k < chosen && !wanted; ++k)
 			wanted = nearest[k] == i;
 		real burns = lamp->burns[view];
 		if (!wanted && !(burns > 0.0f))
+		{
+			lamp->burns[view] = 0.0f;
 			continue;
-		burns += wanted ? step : -step;
+		}
+		burns = burns < 0.0f ? 1.0f : burns + (wanted ? step : -step);
 		lamp->burns[view] = burns = burns < 0.0f ? 0.0f : burns > 1.0f ? 1.0f : burns;
 		real const x = lamp->place.x - eye->x, y = lamp->place.y - eye->y, z = lamp->place.z - eye->z;
 		real const left = (k_lamp_far - (real)sqrt(x * x + y * y + z * z)) / k_lamp_fades;
@@ -1959,9 +2194,11 @@ static long level_lamps_gather(s_fade_list_input *output, long count, long view)
 		long const index = record_pool_allocate(g_lights);
 		if (index == NONE)
 			break;
+		g_lamp_of_slot[g_lamp_slot_count] = i;
 		g_lamp_slots[g_lamp_slot_count++] = index;
 		s_light_datum *light = &((s_light_datum *)g_lights->data)[index & k_record_pool_index_mask];
-		real const reach = level_lamp_reach(lamp), power = level_lamp_by_door(lamp) * (lamp->most > 0.0f ? 0.55f + 0.6f * level_lamp_size(lamp) : 0.75f + 0.6f * level_lamp_size(lamp));
+		real const reach = level_lamp_reach(lamp), power = level_lamp_by_door(lamp) * level_lamp_share(i) *
+			(lamp->most > 0.0f ? 0.55f + 0.6f * level_lamp_size(lamp) : k_lamp_white * (0.75f + 0.6f * level_lamp_size(lamp)));
 		light->flags = k_light_datum_enabled_flag | k_light_datum_lit_flag;
 		light->tag_index = tag;
 		light->scenario_index = light->first_cluster_reference = light->start_time = NONE;
@@ -1975,6 +2212,7 @@ static long level_lamps_gather(s_fade_list_input *output, long count, long view)
 		light->frame.endpoint.x += 1.0f;
 		light->frame.radius_scale = reach;
 		light->scale = light->fraction = 1.0f;
+		g_lamp_powers[g_lamp_slot_count - 1] = power * strength * (lamp->colour[0] > lamp->colour[1] ? lamp->colour[0] : lamp->colour[1]);
 		light->primary_color.red = lamp->colour[0] * power;
 		light->primary_color.green = lamp->colour[1] * power;
 		light->primary_color.blue = lamp->colour[2] * power;

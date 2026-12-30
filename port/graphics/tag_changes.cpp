@@ -119,13 +119,13 @@ s_bolt_light const g_bolt_lights[] =
 	{ "\\light_red_rotate", 6.0f, { 1.0f, 0.06f, 0.04f }, 'scen', "light2", 0, k_turning_beam_flags, 1.3f, 1.7f },
 	{ "\\light_red_rotate_klaxon", 6.0f, { 1.0f, 0.06f, 0.04f }, 'scen', "light1", 0, k_turning_beam_flags, 1.3f, 1.7f },
 	{ "\\light_red_rotate_klaxon", 6.0f, { 1.0f, 0.06f, 0.04f }, 'scen', "light2", 0, k_turning_beam_flags, 1.3f, 1.7f },
-	{ "\\energy_blade", 1.8f, { 0.80f, 0.94f, 1.0f }, 'weap', "flare", k_function_turned_on, k_glow_flags | 0x40, 1.1f }, /* others see it */
-	{ "\\energy_blade", 1.8f, { 0.80f, 0.94f, 1.0f }, 'weap', "flare", k_function_turned_on, k_glow_flags | 0x20, 1.1f }, /* who holds it */
+	{ "\\energy_blade", 1.8f, { 0.80f, 0.94f, 1.0f }, 'weap', "flare", k_function_turned_on, k_glow_flags | 0x40, 0.75f }, /* others see it */
+	{ "\\energy_blade", 1.8f, { 0.80f, 0.94f, 1.0f }, 'weap', "flare", k_function_turned_on, k_glow_flags | 0x20, 0.7f }, /* who holds it */
 	/* (a rifle's hit is 0.05 of this value, and the armor glows brightly from there on) */
 	{ "\\elite", 1.5f, { 0.45f, 0.70f, 1.0f }, 'bipd', "body", k_function_shield_damage, k_glow_flags | k_glow_casts_none, 3.5f },
 	{ "\\dervish", 1.5f, { 0.45f, 0.70f, 1.0f }, 'bipd', "body", k_function_shield_damage, k_glow_flags | k_glow_casts_none, 3.5f },
-	/* (behind the pack, where its little lights are: lights_advance_tick) */
-	{ "\\grunt", 0.55f, { 0.30f, 0.62f, 0.78f }, 'bipd', "body", k_function_alive, k_glow_flags | k_glow_casts_none, 0.8f },
+	/* (dark: its weapon lights it. The row stays, as a checkpoint names a light by its place) */
+	{ "\\grunt", 0.55f, { 0.30f, 0.62f, 0.78f }, 'bipd', "body", k_function_alive, k_glow_flags | k_glow_casts_none, 0.0f },
 	{ "\\jackal", 1.0f, { 0.35f, 1.0f, 0.85f }, 'bipd', "shield_light", k_function_shield, k_glow_flags | k_glow_casts_none, 0.9f },
 	/* the burst of a shield: a part of its effect */
 	{ "\\elite_shield_depletion", 3.4f, { 0.86f, 0.94f, 1.0f }, 'effe', NULL, 0, k_glow_flags, 1.3f, 0.0f, 0.35f },
@@ -203,6 +203,9 @@ s_panel_light const g_panel_lights[] =
 	{ "ss_door_int_mech_large", { 0.0f, 0.0f, 0.0f }, 0.0f },
 	{ "ss_door_int_hab_large", { 0.0f, 0.0f, 0.0f }, 0.0f },
 	{ "ss_gun_rack_slim", { 1.0f, 0.08f, 0.05f }, 0.0f },
+	{ "ss_elevator_gunchamber", { 0.88f, 0.93f, 1.0f }, 0.0f },
+	{ "ss_elevator_vehicle", { 0.88f, 0.93f, 1.0f }, 0.0f },
+	{ "ss_elevator_armory", { 0.88f, 0.93f, 1.0f }, 0.0f },
 };
 enum { k_panel_lights = sizeof(g_panel_lights) / sizeof(g_panel_lights[0]) };
 byte g_panel_of_tag[k_most_tags];    /* its place there and one, or 0 */

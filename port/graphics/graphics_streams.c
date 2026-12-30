@@ -23,6 +23,7 @@
 #include "graphics_target.h"
 #include "graphics_frames.h"
 #include "graphics_time.h"
+#include "graphics_stencil_shadows.h"
 
 /* The buffer word points to a resource header. Its data word is a game physical address
    with a different lower bound (PORT_PHYSICAL_START in graphics_resources.c). */
@@ -908,7 +909,7 @@ static void port_stream_draw(D3DPRIMITIVETYPE primitive, UINT count, UINT start,
 	port_push_run();
 	port_graphics.draws++;
 	port_graphics.vertices += count;
-	if (!count)
+	if (!count || !port_stencil_shadow_some(&primitive, &count, &indices))
 		return;
 	/* a draw of a frame left out is passed over here, before its vertices are
 	   read; with a program that writes constants they are run (a later draw may

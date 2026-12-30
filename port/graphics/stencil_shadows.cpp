@@ -178,7 +178,7 @@ bool level_shader_is_lamp(long tag_index);
 long level_lamp_tag();
 s_level_lamp g_level_lamps[k_level_lamps];
 long g_level_lamp_count, g_level_lamps_fixed;
-#define k_lamp_together 1.7f
+#define k_lamp_together 2.2f
 static bool level_lamp_colour(long material_index, long *shader, real colour[3])
 {
 	if (material_index < 0)
@@ -460,6 +460,7 @@ static long g_round_lights_cast;
 #define k_turning_lamp_near 0.2f         /* its radius by its distance */
 enum { k_turning_lamp_lit_flags = 0x103008, k_glow_that_casts_none = 0x138008, k_turning_lamps_that_cast = 6 };
 static long g_turning_lamps_cast;
+long level_lamp_carrier(long light_index);
 void stencil_round_lights_begin()
 {
 	g_round_lights_cast = g_turning_lamps_cast = 0;
@@ -538,12 +539,23 @@ void light_mark_shadow_casters(long light_index, long light_tag_index, s_visibil
 		/* (a gun in somebody's hands is drawn as a part of them, and it is they who hold the light) */
 		if (carrier != NONE && OBJECT_DATUM_AT(carrier)->object_type == _object_kind_weapon)
 			carrier = top;
+		if (light_tag_index == level_lamp_tag())
+			carrier = level_lamp_carrier(light_index);
 		level_give();
 		port_stencil_shadow_round(&light->frame.position.x, light->radius, carrier, top,
-			(g_structure_bsp3d && bsp3d_find_leaf(g_structure_bsp3d, 0, &light->frame.position) != NONE ? 1 : 0) |
+			(g_structure_bsp3d && level_lamp_carrier(light_index) == NONE && bsp3d_find_leaf(g_structure_bsp3d, 0, &light->frame.position) != NONE ? 1 : 0) |
 				(light_tag_index == level_lamp_tag() && light->primary_color.green > 0.7f * light->primary_color.red &&
 					light->primary_color.green < 1.4f * light->primary_color.red && light->primary_color.blue < 1.4f * light->primary_color.green ? 2 : 0) |
 				(light_tag_index == level_lamp_tag() ? 4 | level_lamp_near(&light->frame.position) << 4 : 0));
+		if (light_tag_index == level_lamp_tag())
+		{
+			for (long i = 0; i < lists->objects->count; ++i)
+				if (!level_lamp_lights(light_index, lists->objects->item_indices[(short)i]))
+					((word *)lists->objects->entry_flags)[(short)i] &= ~(k_visible_item_casts_shadow_flag | k_visible_item_is_lit_flag);
+			for (long i = 0; i < g_stencil_caster_count; ++i)
+				if (!level_lamp_lights(light_index, g_stencil_casters[i]))
+					port_stencil_shadow_round_without(g_stencil_casters[i]);
+		}
 	}
 	if (!is_spherical && definition->flags == k_turning_lamp_lit_flags && !stencil_turning_lamp_may_cast(light))
 	{
