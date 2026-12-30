@@ -442,7 +442,7 @@ static enum told ask_for_help(void)
 {
 	say("To ask for help, double-click make-report.cmd in this folder and send the file\n"
 		"it makes, report.txt. Do it before you play twice more; you can read it first.\n"
-		"Where to send it: https://github.com/kirklandsig/halo2-decompiled/issues/2316\n");
+		"Where to send it: https://github.com/Scarlet-Noble/halo2-enhanced/issues\n");
 	return TOLD_WRONG;
 }
 

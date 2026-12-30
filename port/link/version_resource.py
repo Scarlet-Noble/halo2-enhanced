@@ -18,7 +18,7 @@ LANGUAGE, CODE_PAGE = 0x0409, 1200          # English, UTF-16
 SIGNATURE, STRUCTURE_VERSION = 0xFEEF04BD, 0x10000
 FLAG_MASK, PRERELEASE = 0x3F, 0x2
 WINDOWS32, APPLICATION = 0x4, 0x1
-SOURCE = "https://github.com/kirklandsig/halo2-decompiled"
+SOURCE = "https://github.com/Scarlet-Noble/halo2-enhanced"
 
 
 def padded(data):

@@ -1,8 +1,8 @@
 {
   "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
   "format": 1,
-  "name": "Halo 2 Decomp",
-  "repo": "kirklandsig/halo2-decompiled",
+  "name": "Halo 2 Enhanced",
+  "repo": "Scarlet-Noble/halo2-enhanced",
   "inputs": [
     {
       "id": "game",
