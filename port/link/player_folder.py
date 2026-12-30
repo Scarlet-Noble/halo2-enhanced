@@ -217,8 +217,12 @@ def linux_start(settings, build=None):
 # ---- the page for the player ----
 
 PAGE_TEXT = """\
-Halo 2 (native port) for @SYSTEM@
+Halo 2 Enhanced for @SYSTEM@
 @LINE@
+
+A version of the native port of Halo 2 with choices of the picture: stencil shadows,
+stronger light from gunfire, 60 or 120 frames a second and a longer draw distance.
+"Settings" below says how to change them.
 
 This is the game as a program of your PC's own. It is free, and none of the
 game's data is in it: you need your own copy of Halo 2 for the Xbox, as one of
@@ -314,6 +318,20 @@ screen. A fourth gamepad plays for the player at the keyboard.
 
 Settings
 
+Shadows with sharp edges and the stronger light of gunfire are on. These lines of
+the file settings.txt (the next paragraph says where it is) change the picture:
+
+    HALO2_PORT_FRAME_RATE = 60          frames a second: 30, 60 or 120
+    HALO2_PORT_DRAW_DISTANCE = 4        objects are seen so many times as far: 1 to 8
+    HALO2_PORT_STENCIL_SHADOWS = 0      the Xbox's soft shadows; 1: the sharp ones
+    HALO2_PORT_MUZZLE_LIGHT = 0         the Xbox's light from gunfire; 1: the stronger
+    HALO2_PORT_FIELD_OF_VIEW = 90       a row for the field of view in the campaign's
+                                        pause menu, 70 to 110 degrees
+
+Shadows can cost much of the frame rate where there are many lamps. When the game is
+slow, try it without them, or with 30 frames a second. A line has the name, the = and
+the number alone, without the words that stand behind them here.
+
 The game speaks the language your PC does, where it has it, and has a window of
 the largest size that fits. The port's settings change that and much more:
 they are in the file settings.txt, which the first start makes beside your saves
@@ -373,8 +391,10 @@ The list of all settings is port/docs/settings.md in the source.
 The source
 
 The port is free software under the GNU General Public License, version 3, which
-is in LICENSE.txt. built-from.txt names the source it was made from. Faults and
-questions can be told at @SOURCE@/issues
+is in LICENSE.txt. built-from.txt names the source it was made from. The method of the
+stencil shadows and ideas for making them fast come from the source of Doom 3, which
+id Software released under the same licence. Faults and questions can be told at
+@SOURCE@/issues
 Whoever wants to help to try the port: by-hand.txt lists what only a person at a
 real PC can see.
 """

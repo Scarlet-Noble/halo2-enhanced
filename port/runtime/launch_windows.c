@@ -292,6 +292,10 @@ static void choose_settings(void)
 	   user's, where every newer version finds them (paths.c) */
 	if (is_beside("drives", S_IFDIR))
 		choose("HALO2_PORT_ROOT", beside("drives"));
+	/* Halo 2 Enhanced's own, as in linux/play.sh; 0 in the environment or
+	   the settings file turns one off */
+	choose("HALO2_PORT_STENCIL_SHADOWS", "1");
+	choose("HALO2_PORT_MUZZLE_LIGHT", "1");
 	choose("HALO2_PORT_GRAPHICS", "vulkan");
 	choose("HALO2_PORT_SOUND_OUTPUT", "auto");
 	choose("HALO2_PORT_WINDOW_COUNTS", "100");

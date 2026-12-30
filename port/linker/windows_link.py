@@ -24,6 +24,7 @@ from .port_files import left_out_line
 from .runtime_calls import (
     SOUND_FOLDER, SOUND_PUMP, WORK_COUNTER, WORK_ENTRY, WORK_HEAD, sound_work_call, work_call_name
 )
+from .replacements import marked_names
 from .undefined import GROUPS, Missing
 from .windows_commands import NotMade
 from .windows_files import WindowsFiles
@@ -115,14 +116,46 @@ class WindowsLink:
         self.paths, self.own_copies_note = keep_windows_copies(self.program, games, self.object_names, self.paths,
                                                                self.out / "own-copies")
         doubles = self.program.doubles(games, port)
+        known = self.keep_marked(doubles)
         nowhere = set(n for n in self.program.named if n.startswith("?") and self.program.definition(n) is None)
-        self.choices = whole.choose(self.program, [self.runtime.WINDOWS_ENTRY], doubles, nowhere, link.doubled_known,
+        self.choices = whole.choose(self.program, [self.runtime.WINDOWS_ENTRY], doubles, nowhere, known,
                                     dict((r.name, r) for r in link.choices))
         try:
             self.paths = set_doubles_aside(self.choices, doubles, self.object_names, self.paths, self.out / "aside", inside.Coff,
                                            windows_coff_name)
         except ValueError as e:
             raise NotMade("a definition could not be set aside: %s" % e)
+
+    def keep_marked(self, doubles):
+        """Give the port every name that one of its files marks with port_link_replaces_NAME (replacements.py).
+        The Linux link takes such names out of its choices, so without this the rule would keep the game's here,
+        and nobody would be told. Returns doubled_known.tsv's rows with one for each marked name."""
+        self.marked, known = {}, dict(self.link.doubled_known)
+        here = dict((from_root(o), names) for o, (names, _) in coff_symbols_of(self.files.tools["nm"], self.ports).items())
+        for key, names in sorted(here.items()):
+            for mark, own in marked_names(windows_elf_name(name) for name in names):
+                for name in own:
+                    if name not in doubles or doubles[name][1] != key:
+                        raise NotMade("%s marks %s as its own in place of the game's, and no game object defines that name" % (
+                            self.files.source_of.get(os.path.basename(key), key), name))
+                    self.marked[name] = key
+                    known[name] = whole.ALWAYS_PORT, "the port's file marks it (port_link_replaces_%s)" % mark
+                if not own:
+                    raise NotMade("%s marks %s as its own and does not define it" % (key, mark))
+        return known
+
+    def list_marked(self, library, homes, source_of):
+        """windows/replaced-LIBRARY.tsv: each marked name, and the file whose definition the program's map has.
+        A program that keeps the game's lacks what the port's file is there for: that is an error."""
+        rows = []
+        for name, key in sorted(self.marked.items()):
+            wanted, held = source_of(key), source_of(homes.get(windows_coff_name(name), ""))
+            rows.append((name, wanted, held or "none", "the port's" if held == wanted else "NOT the port's"))
+        write_table(self.out / ("replaced-%s.tsv" % library), ("name", "marked by", "the program has it from", "the program keeps"), rows)
+        wrong = [row[0] for row in rows if row[3] != "the port's"]
+        if wrong:
+            raise NotMade("%s keeps the game's own of what the port's files replace: %s (windows/replaced-%s.tsv)" % (
+                "image-%s.exe" % library, ", ".join(wrong), library))
 
     # ---- the link
 
@@ -154,6 +187,7 @@ class WindowsLink:
             for m in DUPLICATE_RE.finditer(text))
         if file.exists():
             self.check_program(file, places, homes, source_of)
+            self.list_marked(library, homes, source_of)
         return Image(library, file, missing, twice, self.namesake_words(homes))
 
     def check_program(self, file, places, homes, source_of):
@@ -277,6 +311,9 @@ class WindowsLink:
             wrong = self.link.not_joined
             yield "  names inside another file's record: %d joined as in the Linux link (windows/inside/); %s" % (
                 joined, "each at its place in every image" if not wrong else "WRONG: " + "; ".join(wrong))
+        if self.marked:
+            yield "  the port's in place of the game's, as its files mark them: %d, each found in every program's map " \
+                "(windows/replaced-*.tsv)" % len(self.marked)
         if self.own_copies_note:
             yield "  " + self.own_copies_note
         for image in self.images:

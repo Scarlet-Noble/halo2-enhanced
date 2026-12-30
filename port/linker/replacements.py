@@ -1,7 +1,6 @@
 """Find the functions and globals the port replaces and check which definitions the linked program keeps."""
 
 import collections
-import re
 
 from .agreement import ObjectBodies
 from .common import ROOT
@@ -18,6 +17,14 @@ REPLACES_PREFIX = "port_link_replaces_"
 # It marks each replacement with PORT_LINK_REPLACES. The linker gets a copy of the game's object file
 # with that definition made weak, so all references go to the port's definition.
 
+def marked_names(own):
+    """What the marks among one object's own names stand for: [(the plain name a mark gives, [the names it covers])].
+    The mark gives the plain name. A C++ definition has it decorated, as the game's has."""
+    own = sorted(own)
+    marks = [name[len(REPLACES_PREFIX):] for name in own if name.startswith(REPLACES_PREFIX)]
+    return [(mark, [name for name in own if name == mark or name.startswith("?%s@@" % mark)]) for mark in marks]
+
+
 def port_replacements(tables, built, port_built):
     """Finds the definitions the port marks as replacements and the game definitions to make weak.
     Returns (rows, weaken). Each row gives the name, port file and size, game file and size, and replacement status.
@@ -28,13 +35,9 @@ def port_replacements(tables, built, port_built):
     for obj in sorted(port_objs):
         syms = tables.get(obj, ())
         own = dict((n, s) for n, t, s in syms if t in STRONG_TYPES)
-        for n, t, s in syms:
-            if n.startswith(REPLACES_PREFIX) and t not in UNDEF_TYPES:
-                # The mark gives the plain name. A C++ definition has it decorated, as the game's has.
-                mark = n[len(REPLACES_PREFIX):]
-                named = re.compile(r"(%s|\?%s@@.*)$" % (re.escape(mark), re.escape(mark)))
-                for name in [o for o in own if named.match(o)] or [mark]:
-                    marks.append((name, obj, own))
+        # (a mark need not be a strong name, so every name the object defines is looked at)
+        for mark, names in marked_names(n for n, t, s in syms if t not in UNDEF_TYPES):
+            marks += [(name, obj, own) for name in names if name in own] or [(mark, obj, own)]
     rows, weaken = [], collections.defaultdict(set)
     if not marks:
         return rows, weaken
