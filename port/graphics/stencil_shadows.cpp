@@ -153,6 +153,24 @@ static bool level_material_is_clear(long material_index)
 	return shape && shape->tables && !(shape->tables->groups[0].stage_mask & (1 << _render_mode_lightmap));
 }
 
+/* Whether the sky is over a surface's open side. Rooms under a roof take no shadow from the sun, and their walls cast none */
+static bool level_surface_under_sky(point3f const *points, long count, vector3f const *normal, real side)
+{
+	point3f middle = { 0.0f, 0.0f, 0.0f };
+	for (long k = 0; k < count; ++k)
+	{
+		middle.x += points[k].x / count;
+		middle.y += points[k].y / count;
+		middle.z += points[k].z / count;
+	}
+	middle.x += normal->i * side;
+	middle.y += normal->j * side;
+	middle.z += normal->k * side;
+	s_location location;
+	location_find_for_position(&location, &middle);
+	return location.cluster_index != NONE && g_loaded_level_section->clusters[location.cluster_index].sky_index != NONE;
+}
+
 /* The surfaces of one collision mesh, the level's or a piece's that is placed in it */
 static void level_mesh_give(s_bsp3d const *bsp, transform4x3f const *placed)
 {
@@ -183,7 +201,11 @@ static void level_mesh_give(s_bsp3d const *bsp, transform4x3f const *placed)
 			normal.j = (tip.y - origin.y) * scale;
 			normal.k = (tip.z - origin.z) * scale;
 		}
-		port_stencil_shadow_level_surface(points, count, &normal.i, surface->flags & k_surface_two_sided_flag);
+		bool const both = (surface->flags & k_surface_two_sided_flag) != 0;
+		/* (the sky's own surfaces cast nothing from the sun) */
+		bool const sun = count >= 3 && surface->material_index != NONE &&
+			(level_surface_under_sky(points, count, &normal, 0.15f) || (both && level_surface_under_sky(points, count, &normal, -0.15f)));
+		port_stencil_shadow_level_surface(points, count, &normal.i, (both ? 1 : 0) | (sun ? 2 : 0));
 	}
 }
 
@@ -273,6 +295,12 @@ void stencil_post_surfaces_give(long instance_index)
 	}
 }
 
+static void level_give();
+void stencil_level_give()
+{
+	level_give();
+}
+
 static void level_give()
 {
 	s_structure_bsp_tag const *level = g_loaded_level_section;
@@ -287,13 +315,13 @@ static void level_give()
 
 /* In a fight there may be twenty of these lights, a volume of the level for each. The first of a view that are near or
    large in it cast: they come in the order of their size in the picture */
-#define k_round_light_small 0.05f        /* its radius by its distance */
-enum { k_round_lights_that_cast = 4 };
+#define k_round_light_small 0.025f       /* its radius by its distance */
+enum { k_round_lights_that_cast = 12 };
 static long g_round_lights_cast;
 /* The red lamps that turn on Cairo's walls (lamps_apply, tag_changes.cpp): a hall has a dozen, each a beam with a
    picture of depth of its own. The two largest in the picture cast, and those only that the eye is near */
-#define k_turning_lamp_near 0.4f         /* its radius by its distance */
-enum { k_turning_lamp_lit_flags = 0x203202, k_turning_lamps_that_cast = 2 };
+#define k_turning_lamp_near 0.2f         /* its radius by its distance */
+enum { k_turning_lamp_lit_flags = 0x203202, k_turning_lamps_that_cast = 6 };
 static long g_turning_lamps_cast;
 void stencil_round_lights_begin()
 {

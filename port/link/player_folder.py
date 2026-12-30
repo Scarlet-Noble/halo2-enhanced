@@ -79,7 +79,7 @@ if str(ROOT / "port" / "link") not in sys.path:
     sys.path.append(str(ROOT / "port" / "link"))
 import whole  # noqa: E402
 
-SOURCE = "https://github.com/kirklandsig/halo2-decompiled"
+SOURCE = "https://github.com/Scarlet-Noble/halo2-enhanced"
 TAG = "player-folder"
 LINK = ["--compiler", "clang", "--reuse", "--game-opt", "2", "--port-opt", "3", "--online-native", "--no-loops", "--short"]
 WINDOWS_LINK = ["--windows", "--windows-library", "msvcrt"]

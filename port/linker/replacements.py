@@ -1,6 +1,7 @@
 """Find the functions and globals the port replaces and check which definitions the linked program keeps."""
 
 import collections
+import re
 
 from .agreement import ObjectBodies
 from .common import ROOT
@@ -29,7 +30,11 @@ def port_replacements(tables, built, port_built):
         own = dict((n, s) for n, t, s in syms if t in STRONG_TYPES)
         for n, t, s in syms:
             if n.startswith(REPLACES_PREFIX) and t not in UNDEF_TYPES:
-                marks.append((n[len(REPLACES_PREFIX):], obj, own))
+                # The mark gives the plain name. A C++ definition has it decorated, as the game's has.
+                mark = n[len(REPLACES_PREFIX):]
+                named = re.compile(r"(%s|\?%s@@.*)$" % (re.escape(mark), re.escape(mark)))
+                for name in [o for o in own if named.match(o)] or [mark]:
+                    marks.append((name, obj, own))
     rows, weaken = [], collections.defaultdict(set)
     if not marks:
         return rows, weaken

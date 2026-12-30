@@ -149,6 +149,8 @@
 #include "object_lighting_cache.h"
 #include "object_lifecycle.h"
 #include "object_drawing_state.h"
+#include "structure_geometry.h"
+#include "structure_location.h"
 
 extern byte g_simple_shadow_states_ready;
 extern byte *g_object_shadow_light_settings;
@@ -246,6 +248,81 @@ static real object_view_distance(point3f const *position)
 	return (real)sqrt(z * z + y * y + x * x) * g_render_view_storage.camera.scale;
 }
 
+extern "C" int __cdecl port_stencil_sun_painted(void);
+/* Out of doors the sun is where the player sees it, and the shadows painted in the level go away from it. The light that the
+   game keeps for an object there is often what bounces off a wall opposite, and its shadow ran toward the sun. So under the
+   open sky the shadow goes the sun's way, whatever that light says. travel: the way the sunlight goes */
+static bool stencil_shadow_sun(vector3f *travel)
+{
+	static vector3f kept;
+	static long kept_for = NONE;
+	static bool known = false;
+	if (kept_for != g_scenario_loaded_structure)
+	{
+		kept_for = g_scenario_loaded_structure;
+		known = false;
+	}
+	if (g_render_view_storage.view_context.sky_has_render_model && g_render_view_storage.view_context.sky_index != NONE)
+	{
+		s_sky_tag *sky = scenario_get_sky((short)g_render_view_storage.view_context.sky_index);
+		if (sky && sky->light_count > 0)
+		{
+			s_sky_light const *light = TABLE_ENTRY(s_sky_light, sky->lights, 0);
+			real const heading = light->angles.heading, elevation = light->angles.elevation;
+			if (sin(elevation) > 0.1)
+			{
+				/* (the level's painted light comes from the other side of the sky than the sun that is seen there: on Outskirts
+				   what it keeps for an object in the sun travels toward the sun's disc) */
+				real const side = port_stencil_sun_painted() ? 1.0f : -1.0f;
+				kept.i = side * (real)(cos(heading) * cos(elevation));
+				kept.j = side * (real)(sin(heading) * cos(elevation));
+				kept.k = -(real)sin(elevation);
+				known = true;
+			}
+		}
+	}
+	*travel = kept;
+	return known;
+}
+
+extern "C" void __cdecl port_stencil_shadow_sun(float const travel[3]);
+extern "C" int __cdecl port_stencil_sun_painted(void);
+void stencil_level_give();
+
+static bool level_trace(point3f const *from, vector3f const *way, s_collision_test_result *hit);
+
+/* The sun reaches the place, or nothing is over it: not a room, where the lamps have it */
+static bool stencil_shadow_open_sky(point3f const *place, vector3f const *travel)
+{
+	s_collision_test_result hit;
+	vector3f const to_sun = { -travel->i * 100.0f, -travel->j * 100.0f, -travel->k * 100.0f };
+	vector3f const up = { 0.0f, 0.0f, 100.0f };
+	s_location location;
+	location_find_for_position(&location, place);
+	if (location.cluster_index == NONE || g_loaded_level_section->clusters[location.cluster_index].sky_index == NONE)
+		return false;
+	/* (a ray that leaves the level meets nothing: that is the sky too) */
+	return !level_trace(place, &to_sun, &hit) || hit.bsp_material_index == NONE ||
+		!level_trace(place, &up, &hit) || hit.bsp_material_index == NONE;
+}
+
+/* Asked of the level now and then for each object: a trace or two for every one in every picture is too many */
+enum { k_shadow_sky_places = 1024, k_shadow_sky_wait = 20 };
+static bool stencil_shadow_object_outdoors(long object_index, vector3f const *travel)
+{
+	static struct { long object; long wait; bool open; } places[k_shadow_sky_places];
+	long const i = object_index & (k_shadow_sky_places - 1);
+	if (places[i].object != object_index || --places[i].wait <= 0)
+	{
+		s_object_common_datum const *object = OBJECT_DATUM_AT(object_index);
+		point3f const place = { object->bounds_center.x, object->bounds_center.y, object->bounds_center.z + 0.1f };
+		places[i].object = object_index;
+		places[i].wait = k_shadow_sky_wait + (object_index & 7);
+		places[i].open = stencil_shadow_open_sky(&place, travel);
+	}
+	return places[i].open;
+}
+
 /* The light that an object is drawn in. The game's shadows know only the one that is taken as the object moves, so what has its
    light stored in the level had no shadow, nor had what came into the picture with a cut */
 static s_lighting_record const *stencil_shadow_lighting(long object_index)
@@ -267,6 +344,21 @@ static s_lighting_record const *stencil_shadow_lighting(long object_index)
 		turned.secondary_color_vector = lighting->primary_color_vector;
 		lighting = &turned;
 	}
+	vector3f sun;
+	if (lighting && stencil_shadow_sun(&sun) && stencil_shadow_object_outdoors(object_index, &sun))
+	{
+		turned = *lighting;
+		/* (no flatter than the game casts its own: a low sun's long thin shadows broke up on uneven ground) */
+		real const flat = (real)sqrt(sun.i * sun.i + sun.j * sun.j);
+		if (sun.k > -0.64f && flat > 0.01f)
+		{
+			sun.i *= 0.768f / flat;
+			sun.j *= 0.768f / flat;
+			sun.k = -0.64f;
+		}
+		turned.shadow_direction = turned.primary_direction = sun;
+		lighting = &turned;
+	}
 	return lighting;
 }
 
@@ -285,6 +377,13 @@ static bool stencil_shadow_is_flyer(long definition_index)
 		if (g_shadow_flyers[i] == (definition_index & k_tag_index_mask))
 			return true;
 	return false;
+}
+
+/* a craft that flies, whose shadow falls far below it */
+static bool stencil_shadow_flies(s_object_common_datum const *object)
+{
+	return object->object_type == _object_kind_vehicle && object->parent_index == NONE &&
+		stencil_shadow_is_flyer(object->definition_index);
 }
 
 static bool stencil_shadow_opacity(long object_index, real *alpha, bool *is_round)
@@ -322,7 +421,7 @@ long stencil_post_measure(long instance_index, point3f *low, point3f *high, poin
    alone. Here it would go on through the floor, and what lies on a roof would show on the ceiling below it. So the level is
    looked for along the light, from a few places across the object. What has not moved since keeps what was found */
 #define k_shadow_ground_furthest 4.0f     /* as graphics_stencil_shadows.c has it */
-#define k_shadow_ground_past 0.05f
+#define k_shadow_ground_past 0.2f 
 #define k_shadow_ground_still 0.004f
 enum { k_shadow_ground_kept = 256 };
 struct s_shadow_ground
@@ -428,7 +527,8 @@ bool __stdcall object_shadow_render(long object_index, real input_alpha)
 								(object->object_type == _object_kind_biped || object->object_type == _object_kind_vehicle ||
 									object->object_type == _object_kind_creature ? 0 : k_stencil_object_keeps_dark_side) |
 								(g_cutscene_globals && g_cutscene_globals->is_playing ? k_stencil_object_in_cutscene : 0) |
-								(object->object_type == _object_kind_vehicle ? k_stencil_object_is_vehicle : 0));
+								(object->object_type == _object_kind_vehicle ? k_stencil_object_is_vehicle : 0) |
+								(stencil_shadow_flies(object) ? k_stencil_object_flies : 0));
 						// Fit a cylinder around the object and its attachments along the shadow direction.
 						vector3f const *direction = &lighting->shadow_direction;
 						object_shadow_bounds_extend(object_index, &object->bounds_center, direction, &radial, &axial);
@@ -476,8 +576,9 @@ bool __stdcall object_shadow_render(long object_index, real input_alpha)
 						s_oriented_box seen_box = box;
 						if (port_stencil_shadow_all_lights())
 						{
-							seen_box.half_extents.i += 0.5f * k_shadow_ground_furthest;
-							point_offset_along_vector(&box.matrix.position, &box.matrix.forward, 0.5f * k_shadow_ground_furthest,
+							real const longer = stencil_shadow_flies(object) ? 60.0f : k_shadow_ground_furthest;
+							seen_box.half_extents.i += 0.5f * longer;
+							point_offset_along_vector(&box.matrix.position, &box.matrix.forward, 0.5f * longer,
 								&seen_box.matrix.position);
 						}
 						bool visible = render_box_is_on_screen(&seen_box);
@@ -646,6 +747,13 @@ static void level_post_light(s_level_post *post)
 		object_lighting_build_record(_object_kind_scenery, &sample, false, &record);
 		post->forward = record.shadow_direction;
 		vector3f_normalize_get_length(&post->forward);
+		/* (under the open sky its shadow is painted, the sun's way) */
+		vector3f sun;
+		if (stencil_shadow_sun(&sun) && stencil_shadow_open_sky(&post->middle, &sun))
+		{
+			post->strength = 0.0f;
+			continue;
+		}
 		post->strength = (record.shadow_intensity >= k_post_painted && post->thick >= k_post_thin) || post->forward.k > -0.2f ? 0.0f :
 			stencil_shadow_object_strength(&record, _object_kind_scenery);
 	}
@@ -667,7 +775,10 @@ static void level_post_light(s_level_post *post)
 		point3f const past = { place.x + post->forward.i * 0.25f, place.y + post->forward.j * 0.25f, place.z + post->forward.k * 0.25f };
 		vector3f const way = { post->forward.i * 9.0f, post->forward.j * 9.0f, post->forward.k * 9.0f };
 		s_collision_test_result hit;
-		post->depths[i] = level_trace(&past, &way, &hit) ? hit.t * 9.0f + 0.25f + k_shadow_ground_past : 9.0f;
+		/* (no further than a little past the post's own size: further on it came out through floors into the rooms beyond) */
+		real const most = 0.6f + 2.0f * post->radius;
+		real const depth = level_trace(&past, &way, &hit) ? hit.t * 9.0f + 0.25f + k_shadow_ground_past : most;
+		post->depths[i] = depth < most ? depth : most;
 	}
 }
 
@@ -1000,6 +1111,15 @@ void __stdcall object_shadows_render(long layer_mode)
 	if (port_stencil_shadow_all_lights())
 	{
 		posts_shadow_render();
+		vector3f sun;
+		s_location eye;
+		location_find_for_position(&eye, &g_render_view_storage.camera.position);
+		if (stencil_shadow_sun(&sun) && eye.cluster_index != NONE &&
+			g_loaded_level_section->clusters[eye.cluster_index].sky_index != NONE)
+		{
+			stencil_level_give();
+			port_stencil_shadow_sun(&sun.i);
+		}
 		surface_select_with_viewport((short)g_render_main_target_index, 0, true);
 		port_stencil_shadow_objects_end();
 	}
