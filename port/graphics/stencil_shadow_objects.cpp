@@ -1755,7 +1755,7 @@ enum { k_lights_kept = 16, k_lights_seen = 128 };
    shadow. So the nearest ones that can be seen burn as real lights beside that, not brightly. A lamp comes and goes over half
    a second, and with the distance before it is given up. Its light has a place in the game's list only while it is drawn:
    a checkpoint knows nothing of it */
-enum { k_lamps_burning = 28, k_lamps_at_least = 10 };
+enum { k_lamps_burning = 28 };
 #define k_lamp_far 40.0f
 #define k_lamp_fades 16.0f
 #define k_lamp_seconds 1.2f
@@ -1935,31 +1935,6 @@ static void level_lamps_of_doors(point3f const *eye)
 	}
 	g_level_lamp_count = g_level_lamps_fixed + count;
 }
-/* How many of the white lamps may burn. Below 45 frames a second the least of them go out, one a second. The strips of
-   doors and panels always burn */
-static long level_lamps_allowed(long now)
-{
-	static long last, changed, allowed = k_lamps_burning, wait;
-	static real average = 16.0f;
-	long const took = now - last;
-	last = now;
-	if (took <= 0 || took > 60)
-		return allowed;
-	average += (took - average) * 0.05f;
-	if (average > 22.0f && allowed > k_lamps_at_least && now - changed > 1000)
-	{
-		--allowed;
-		changed = now;
-		wait = 4000;
-	}
-	else if (average < 20.0f && allowed < k_lamps_burning && now - changed > wait)
-	{
-		++allowed;
-		changed = now;
-		wait = 400;
-	}
-	return allowed;
-}
 /* A small hall behind a locked door is to be red. A white lamp that hangs in it washed that out: beside a door's strips it is
    a dim one */
 #define k_lamp_by_door 2.0f
@@ -2095,9 +2070,6 @@ static long level_lamps_gather(s_fade_list_input *output, long count, long view)
 	if (!(step >= 0.0f && step < 1.0f))
 		step = 1.0f;
 	times[view] = now;
-	static long most = k_lamps_burning;
-	if (view == 0)
-		most = level_lamps_allowed(now);
 	/* the nearest by their size; one that burns already comes before one that does not */
 	byte here[(k_level_lamps + 7) / 8] = { 0 };       /* in the picture and not hidden */
 	long nearest[k_lamps_burning];
@@ -2163,12 +2135,6 @@ static long level_lamps_gather(s_fade_list_input *output, long count, long view)
 		score[at] = worth;
 		nearest[at] = i;
 	}
-	for (long i = 0, white = 0; i < chosen; ++i)
-		if (!(g_level_lamps[nearest[i]].most > 0.0f) && ++white > most)
-		{
-			chosen = i;
-			break;
-		}
 	/* One that comes into the picture burns already. Only where another takes a lamp's turn does it come and go slowly */
 	for (long i = 0; i < g_level_lamp_count; ++i)
 	{
