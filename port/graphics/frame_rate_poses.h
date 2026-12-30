@@ -11,6 +11,9 @@ void port_poses_note(void);
 void port_poses_begin(void);
 void port_poses_end(void);
 
+/* whether the picture between them is the first after a cut of a cutscene */
+bool port_poses_cut(void);
+
 /* the same for what moves by a step a drawing (frame_rate_effects.cpp): stepped, whether the world has gone on */
 void port_fades_begin(bool stepped);
 void port_fades_end(void);

@@ -414,15 +414,16 @@ static bool stencil_shadow_open_sky(point3f const *place, vector3f const *travel
 /* How much of the sun there is around the eye, 0 to 1. The level's lamps light a room under a roof, and the painted light has
    that already: the volume of the roof would only make it dark, with all who are in it. Whether the sky shows does not tell, for
    it shows through windows too. So places that the eye can see are asked whether the sun reaches them, two more in every
-   picture, and all of them anew after a cut. A few in the sun are enough */
+   picture, and all of them anew after a cut. A few in the sun are enough. There is a margin between enough and too few, in
+   which it stays as it was, and it comes and goes within a second */
 enum { k_sun_places = 64, k_sun_places_a_picture = 2, k_sun_views = 4 };
 #define k_sun_place_reach 25.0f
-#define k_sun_none 0.03f
-#define k_sun_whole 0.12f
+enum { k_sun_too_few = 2, k_sun_likely = 5, k_sun_enough = 8 };
+#define k_sun_seconds 1.0f
 #define k_sun_cut 4.0f
 static real stencil_shadow_sun_around(vector3f const *travel)
 {
-	static struct { point3f eye; long structure, next; bool lit[k_sun_places]; } views[k_sun_views];
+	static struct { point3f eye; long structure, next, time; real part; bool there, lit[k_sun_places]; } views[k_sun_views];
 	long const index = g_render_view_storage.view_context.view_index;
 	point3f const *eye = &g_render_view_storage.camera.position;
 	if (index < 0 || index >= k_sun_views)
@@ -434,9 +435,9 @@ static real stencil_shadow_sun_around(vector3f const *travel)
 	views[index].structure = g_scenario_loaded_structure;
 	for (long i = anew ? k_sun_places : k_sun_places_a_picture; i > 0; --i)
 	{
-		/* (evenly over all directions, and at another depth on each round) */
-		dword const n = (dword)views[index].next++;
-		real const height = 1.0f - (2.0f * (n % k_sun_places) + 1.0f) / k_sun_places;
+		/* (evenly over all directions. Each has its own depth, always the same, or what is seen would change with nothing moved) */
+		dword const n = (dword)views[index].next++ % k_sun_places;
+		real const height = 1.0f - (2.0f * n + 1.0f) / k_sun_places;
 		real const across = (real)sqrt(1.0f - height * height), turn = 2.399963f * n;
 		real const part = 0.35f + 0.6f * ((n * 0.618034f) - (real)(long)(n * 0.618034f));
 		vector3f way = { across * (real)cos(turn) * k_sun_place_reach, across * (real)sin(turn) * k_sun_place_reach,
@@ -450,15 +451,24 @@ static real stencil_shadow_sun_around(vector3f const *travel)
 		}
 		point3f const place = { eye->x + part * way.i, eye->y + part * way.j, eye->z + part * way.k };
 		vector3f const to_sun = { -travel->i * 100.0f, -travel->j * 100.0f, -travel->k * 100.0f };
-		views[index].lit[n % k_sun_places] = !level_trace(&place, &to_sun, &hit) || hit.bsp_material_index == NONE;
+		views[index].lit[n] = !level_trace(&place, &to_sun, &hit) || hit.bsp_material_index == NONE;
 	}
-	if (views[index].next >= k_sun_places * 1024)
-		views[index].next -= k_sun_places * 1000;             /* (never back to 0, which is a view not begun) */
+	if (views[index].next >= 2 * k_sun_places)
+		views[index].next -= k_sun_places;            /* (never back to 0, which is a view not begun) */
 	long lit = 0;
 	for (long i = 0; i < k_sun_places; ++i)
 		lit += views[index].lit[i];
-	real const part = ((real)lit / k_sun_places - k_sun_none) / (k_sun_whole - k_sun_none);
-	return part <= 0.0f ? 0.0f : part >= 1.0f ? 1.0f : part;
+	if (lit >= k_sun_enough || lit <= k_sun_too_few || anew)
+		views[index].there = lit >= (anew ? k_sun_likely : k_sun_enough);
+	long const now = (long)GetTickCount();
+	real const step = 0.001f * (now - views[index].time) / k_sun_seconds, wanted = views[index].there ? 1.0f : 0.0f;
+	views[index].time = now;
+	if (anew || step < 0.0f || step >= 1.0f)
+		views[index].part = wanted;
+	else
+		views[index].part = views[index].part < wanted ? (views[index].part + step < wanted ? views[index].part + step : wanted) :
+			(views[index].part - step > wanted ? views[index].part - step : wanted);
+	return views[index].part;
 }
 
 /* Asked of the level now and then for each object: a trace or two for every one in every picture is too many */

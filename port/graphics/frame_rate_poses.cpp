@@ -144,6 +144,8 @@ struct s_camera_pose
 	s_sway sway;                    /* how the player's own camera looks away from the controls */
 	s_sway sway_at_step;
 	s_sway sway_back;               /* from that at the last step to that at the one before */
+	real usual_way, usual_turn, usual_zoom; /* a cutscene's: the most it moved in a picture lately */
+	long since_cut;                 /* and the pictures since its last cut */
 	long seen;                      /* how many views there are */
 	s_seen_view views[k_most_views]; /* the newest first */
 };
@@ -498,6 +500,33 @@ static bool is_a_cut(s_camera_observer_view const &before, s_camera_observer_vie
 		dot(before.up, own.up) < 0.9f;
 }
 
+/* A cutscene also cuts to a place close by, often along the same look. No camera that moves gets there at once: this is a jump
+   of more than half a metre, six degrees or a tenth of the lens, and four times what the camera did in the pictures before.
+   Taken for movement, a picture halfway between the two shots was shown. How a shot moves is learnt from its first pictures:
+   a camera that rides along with a craft goes as far as that in every step, and stands between them */
+enum { k_pictures_to_learn = 8 };
+
+static bool is_a_jump(real now, real least, real *usual)
+{
+	bool const jumps = now > least && now > 4.0f * *usual;
+	*usual = now > *usual * 0.98f ? now : *usual * 0.98f;
+	return jumps;
+}
+
+static bool is_a_cutscene_cut(s_camera_pose *pose, s_camera_observer_view const &before, s_camera_observer_view const &own)
+{
+	real const along = dot(before.forward, own.forward);
+	bool const moved = is_a_jump((real)sqrt(distance_squared(before.position, own.position)), 0.17f, &pose->usual_way);
+	bool const turned = is_a_jump(along < 1.0f ? (real)acos(along) : 0.0f, 0.1f, &pose->usual_turn);
+	bool const zoomed = is_a_jump((real)fabs(own.vertical_field_of_view - before.vertical_field_of_view),
+		0.1f * before.vertical_field_of_view, &pose->usual_zoom);
+	bool const cuts = is_a_cut(before, own) || (pose->since_cut >= k_pictures_to_learn && (moved || turned || zoomed));
+	pose->since_cut = cuts ? 0 : pose->since_cut + 1;
+	if (cuts)
+		pose->usual_way = pose->usual_turn = pose->usual_zoom = 0.0f;
+	return cuts;
+}
+
 /* the view between two; the later one's directions where they are too far apart */
 static void view_between(s_camera_observer_view const &before, s_camera_observer_view const &own, real part,
 	s_camera_observer_view *out)
@@ -688,17 +717,30 @@ static void sway_shown(s_camera_pose const *pose, real part, s_camera_observer_v
 	view->up.k = up.k * along + left.k * across;
 }
 
+static bool g_cutscene_cut;
+
+bool port_poses_cut(void)
+{
+	return g_cutscene_cut;
+}
+
 static void cameras_begin(real part, bool stepped)
 {
+	g_cutscene_cut = false;
 	for (long user = 0; user < (long)k_most_users; user++)
 	{
 		s_camera_pose *pose = &g_cameras[user];
 		s_camera_observer_view *view = &g_camera_observer_cameras[user].view;
 		long const type = camera_get_view_type(user);
 		s_camera_observer_view const last = pose->own;
+		if (pose->known && type != _camera_view_first_person && g_cutscene_globals && g_cutscene_globals->is_playing)
+		{
+			bool const is_short = is_a_cutscene_cut(pose, last, *view);
+			g_cutscene_cut = g_cutscene_cut || is_short;
+		}
 		/* (the player can turn as far in a picture as a cut does) */
 		bool const follows = pose->known && pose->type == type &&
-			(type == _camera_view_first_person || !is_a_cut(last, *view));
+			(type == _camera_view_first_person || !(g_cutscene_cut || is_a_cut(last, *view)));
 		pose->own = *view;
 		view_keep(pose, pose->own, follows);
 		pose->since_step++;
@@ -729,6 +771,7 @@ static void cameras_begin(real part, bool stepped)
 
 static void cameras_end(void)
 {
+	g_cutscene_cut = false;
 	for (long user = 0; user < (long)k_most_users; user++)
 		if (g_cameras[user].known)
 			g_camera_observer_cameras[user].view = g_cameras[user].own;
