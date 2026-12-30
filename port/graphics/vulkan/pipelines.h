@@ -106,7 +106,7 @@ static int port_vk_drawn_of(struct port_vk_shape_record const *record)
 	port_vk_drawn[i].open_shape_hash = port_vk_key_hash(&open, sizeof(open));
 	port_vk_drawn[i].levels = 0;
 	if (port_vk_why_wanted())
-		fprintf(stderr, "shape drawn: %08lx\n", (unsigned long)port_vk_drawn[i].open);
+		fprintf(stderr, "shape drawn: %08lx\n", (unsigned long)port_vk_drawn[i].open_shape_hash);
 	port_vk_drawn_count++;
 	return i;
 }
