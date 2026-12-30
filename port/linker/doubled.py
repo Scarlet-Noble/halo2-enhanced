@@ -84,10 +84,21 @@ def table_size(tables, key, name):
     return next((s for n, t, s in tables.get(key, ()) if n == name), None)
 
 
-def write_doubled(path, rows, known, dem, file_of, image_sizes, sizes, windows):
+def shared_names(rows, tables, sizes, file_of):
+    """The names whose two definitions are the compiler's copies of one text in a header that both sides include: an inline
+    function, a class's table, a string. Both are weak, the port's file is C++ and their sizes agree. A linker keeps any one
+    of them, so whose it is says nothing."""
+    def weak(key, name):
+        return all(t in WEAK_TYPES for n, t, _ in tables.get(key, ()) if n == name)
+    return set(r.name for r in rows if file_of(r.port).endswith(".cpp") and weak(r.game, r.name) and weak(r.port, r.name) and
+               sizes[r.name][0] is not None and sizes[r.name][0] == sizes[r.name][1])
+
+
+def write_doubled(path, rows, known, dem, file_of, image_sizes, sizes, windows, shared=()):
     """Write doubled.tsv and return descriptions of any mismatches with the chosen definitions.
     Compare Linux symbol sizes in image_sizes with the chosen object sizes in sizes[name] (game, port).
-    For Windows, check the source files in windows[name] against the chosen side. windows may be None."""
+    For Windows, check the source files in windows[name] against the chosen side, but for the names in shared
+    (shared_names). windows may be None."""
     wrong = []
     with open(path, "w") as f:
         f.write("name\tmangled\tkept\tthe game's file\tits size there\tthe port's file\tits size there\twhy\t"
@@ -102,7 +113,7 @@ def write_doubled(path, rows, known, dem, file_of, image_sizes, sizes, windows):
             # (a name joined to a record is in the record's file, another of the game's)
             there = sorted(windows.get(r.name, ())) if windows is not None else []
             astray = [x for x in there if x.startswith("port/") != (r.kept == "port")]
-            if astray:
+            if astray and r.name not in shared:
                 wrong.append("a Windows program has %s from %s, and the rule says the %s's" % (
                     bare_name(dem.get(r.name, r.name)), ", ".join(astray), r.kept))
             f.write("\t".join((dem.get(r.name, r.name), r.name, r.kept, file_of(r.game), str(game or ""), file_of(r.port),
@@ -271,7 +282,8 @@ def list_doubled_and_missing(link):
     if link.choices or gone:
         plain = demangle_all([r.name for r in link.choices] + gone)
         link.doubled_wrong = write_doubled(path, link.choices, link.doubled_known, plain, link.file_of,
-                                           link.image_sizes, link.doubled_sizes, link.windows_holds)
+                                           link.image_sizes, link.doubled_sizes, link.windows_holds,
+                                           shared_names(link.choices, link.tables, link.doubled_sizes, link.file_of))
         link.tell("doubled", *doubled_lines(link.choices, plain, link.file_of, gone))
         link.tell("doubled", *("  WRONG: " + words for words in link.doubled_wrong))
     else:
