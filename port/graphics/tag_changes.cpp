@@ -4,6 +4,8 @@
 
    This file uses the game's build flags. */
 
+#include "effects.h"
+#include "render_pass_states.h"
 #include "base_definitions.h"
 #include <xtl.h>
 #include <string.h>
@@ -72,8 +74,28 @@ char *tag_names_read(dword *size)
    the map's in a longer copy of the table. They stand there with the setting off too, for a checkpoint may name them. */
 struct s_bolt_light
 {
-	char const *name;             /* the end of the projectile's */
+	char const *name;             /* the end of the tag's */
 	real reach, colour[3];
+	dword group;                  /* 0: a projectile. An effect gets the light as a part of its first event */
+	char const *marker;           /* where on the model; NULL: at its own place */
+	long function;                /* the object's value that it burns with; 0: always */
+	dword flags;                  /* 0: a bolt's */
+	real scale;                   /* 0: a bolt's */
+	real angle;                   /* of a beam, in radians; 0: it shines all round */
+	real duration;                /* in seconds; of an effect's light */
+};
+enum
+{
+	/* no shadow map, never inside a wall, and not one of the three lights at a time */
+	k_glow_flags = 0x8 | 0x8000 | 0x100000,
+	k_glow_casts_none = 0x10000 | 0x20000,           /* neither from the level nor from objects: stencil_shadows.cpp */
+	k_turning_beam_flags = 0x103008,                 /* (k_turning_lamp_lit_flags in stencil_shadows.cpp) */
+	/* the game's own names for values of an object, the same in every map */
+	k_function_alive = 0x0500055b,
+	k_function_shield = 0x0f000559,
+	k_function_shield_damage = 0x15000557,
+	k_function_turned_on = 0x09000568,
+	k_function_power = 0x05000081
 };
 s_bolt_light const g_bolt_lights[] =
 {
@@ -89,6 +111,23 @@ s_bolt_light const g_bolt_lights[] =
 	{ "\\flak_bolt", 1.3f, { 0.4f, 0.98f, 0.5f } },
 	{ "\\flak_projectile", 1.5f, { 0.4f, 0.98f, 0.5f } },           /* the fuel rod */
 	{ "\\scarab_main_gun_beam", 4.0f, { 0.45f, 1.0f, 0.6f } },     /* (no further: all the level near it casts) */
+	{ "\\cov_watchtower_pod", 4.0f, { 0.31f, 0.75f, 0.96f }, 'mach', "lift_up", 0, k_glow_flags, 1.1f }, /* it floats on a glowing lift */
+	/* What glows and lit nothing. (New ones at the end alone: a checkpoint names a light by its place here) */
+	{ "\\cov_watchtower_base", 4.5f, { 0.31f, 0.75f, 0.96f }, 'mach', "antigrav_beam", k_function_power, k_glow_flags | k_glow_casts_none, 1.6f },
+	{ "\\light_red_rotate", 5.0f, { 1.0f, 0.05f, 0.04f }, 'scen', "light1", 0, k_turning_beam_flags, 2.4f, 0.9f }, /* the lamps that turn on Cairo */
+	{ "\\light_red_rotate", 5.0f, { 1.0f, 0.05f, 0.04f }, 'scen', "light2", 0, k_turning_beam_flags, 2.4f, 0.9f },
+	{ "\\light_red_rotate_klaxon", 5.0f, { 1.0f, 0.05f, 0.04f }, 'scen', "light1", 0, k_turning_beam_flags, 2.4f, 0.9f },
+	{ "\\light_red_rotate_klaxon", 5.0f, { 1.0f, 0.05f, 0.04f }, 'scen', "light2", 0, k_turning_beam_flags, 2.4f, 0.9f },
+	{ "\\energy_blade", 1.8f, { 0.45f, 0.88f, 1.0f }, 'weap', "flare", k_function_turned_on, k_glow_flags | 0x40, 1.1f }, /* others see it */
+	{ "\\energy_blade", 1.8f, { 0.45f, 0.88f, 1.0f }, 'weap', "flare", k_function_turned_on, k_glow_flags | 0x20, 1.1f }, /* who holds it */
+	/* (a rifle's hit is 0.05 of this value, and the armor glows brightly from there on) */
+	{ "\\elite", 1.5f, { 0.45f, 0.70f, 1.0f }, 'bipd', "body", k_function_shield_damage, k_glow_flags | k_glow_casts_none, 3.5f },
+	{ "\\dervish", 1.5f, { 0.45f, 0.70f, 1.0f }, 'bipd', "body", k_function_shield_damage, k_glow_flags | k_glow_casts_none, 3.5f },
+	{ "\\grunt", 0.75f, { 0.30f, 0.62f, 0.78f }, 'bipd', "body", k_function_alive, k_glow_flags | k_glow_casts_none, 0.6f },
+	{ "\\jackal", 1.0f, { 0.35f, 1.0f, 0.85f }, 'bipd', "shield_light", k_function_shield, k_glow_flags | k_glow_casts_none, 0.9f },
+	/* the burst of a shield: a part of its effect */
+	{ "\\elite_shield_depletion", 3.0f, { 0.47f, 0.73f, 1.0f }, 'effe', NULL, 0, k_glow_flags, 1.8f, 0.0f, 0.3f },
+	{ "\\characters\\jackal\\shield_depletion", 1.8f, { 0.60f, 1.0f, 0.75f }, 'effe', NULL, 0, k_glow_flags | k_glow_casts_none, 1.4f, 0.0f, 0.25f },
 };
 enum { k_bolt_lights = sizeof(g_bolt_lights) / sizeof(g_bolt_lights[0]), k_light_tag_size = 228, k_most_tags = 0x4000,
 	k_most_bolt_attachments = 8, k_attachments = 0x94, k_attachment_size = 0x18,
@@ -98,6 +137,43 @@ s_tag_instance g_longer_tags[k_most_tags];
 byte g_bolt_light_tags[k_bolt_lights][k_light_tag_size];
 byte g_bolt_attachments[k_bolt_lights][k_most_bolt_attachments * k_attachment_size];
 
+/* The names of markers, which the map file has too. The game knows one by its place among them with its length above */
+void marker_names_read(long markers[k_bolt_lights])
+{
+	enum { k_strings_size = 0x168, k_strings_at = 0x170 };
+	char path[128];
+	dword header[(k_strings_at + 4) / 4];
+	DWORD got = 0;
+	long const length = strlen(cache_file_globals.header.name);
+	for (long n = 0; n < k_bolt_lights; n++)
+		markers[n] = NONE;
+	if (length >= 64)
+		return;
+	memcpy(path, "d:\\maps\\", 8);
+	memcpy(path + 8, cache_file_globals.header.name, length);
+	memcpy(path + 8 + length, ".map", 5);
+	HANDLE file = CreateFile(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+	if (file == INVALID_HANDLE_VALUE)
+		return;
+	if (ReadFile(file, header, sizeof(header), &got, NULL) && got == sizeof(header))
+	{
+		dword const size = header[k_strings_size / 4];
+		if (size && size <= k_most_names &&
+			SetFilePointer(file, header[k_strings_at / 4], NULL, FILE_BEGIN) == header[k_strings_at / 4] &&
+			ReadFile(file, g_tag_names, size, &got, NULL) && got == size && !g_tag_names[size - 1])
+		{
+			long place = 0;
+			for (char const *name = g_tag_names; name < g_tag_names + size; name += strlen(name) + 1, place++)
+				for (long n = 0; n < k_bolt_lights; n++)
+					if (g_bolt_lights[n].marker && markers[n] == NONE && !strcmp(name, g_bolt_lights[n].marker))
+						markers[n] = ((long)strlen(name) << 24) | place;
+		}
+	}
+	CloseHandle(file);
+}
+
+enum { k_most_effect_parts = 8 };
+s_effect_part g_burst_parts[k_bolt_lights][k_most_effect_parts];
 void bolt_lights_apply()
 {
 	if (!cache_file_globals.loaded || !g_tag_instances || !cache_file_globals.tags ||
@@ -128,6 +204,33 @@ void bolt_lights_apply()
 			at<real>(light, 0x40 + 4 * k) = at<real>(light, 0x4c + 4 * k) = at<real>(light, 0x58 + 4 * k) =
 				at<real>(light, 0x64 + 4 * k) = g_bolt_lights[n].colour[k];
 		at<real>(light, 0x70) = at<real>(light, 0x74) = 1.4f;
+		s_bolt_light const &wanted = g_bolt_lights[n];
+		if (wanted.flags)
+			at<dword>(light, 0) = wanted.flags;
+		if (wanted.scale > 0.0f)
+			at<real>(light, 0x70) = at<real>(light, 0x74) = wanted.scale;
+		if (wanted.group)
+		{
+			at<long>(light, 0x94) = NONE;                 /* no flare, no drawn beam, no kind of game, no pulse */
+			at<real>(light, 0x98) = 0.0f;
+			at<long>(light, 0xa0) = NONE;
+			at<short>(light, 0xa4) = 0;
+			at<real>(light, 0xb0) = wanted.duration;
+			memset(light + 0xc0, 0, 0xdc - 0xc0);
+			/* (dark where the value is none, and at the end of its time) */
+			if (wanted.function || wanted.duration > 0.0f)
+				for (long k = 0; k < 3; k++)
+					at<real>(light, 0x40 + 4 * k) = at<real>(light, 0x58 + 4 * k) = 0.0f;
+		}
+		if (wanted.angle > 0.0f)
+		{
+			at<short>(light, 4) = 3;
+			at<real>(light, 0x20) = 0.1f;
+			at<real>(light, 0x24) = 1.0f;
+			at<real>(light, 0x28) = wanted.angle;
+			at<real>(light, 0x2c) = 0.02f;
+			at<real>(light, 0x30) = wanted.reach;
+		}
 		for (long k = 0; k < 3; k++)
 			at<short>(light, 0xb8 + 2 * k) = 1;
 		s_tag_instance *tag = &g_longer_tags[count + n];
@@ -138,6 +241,8 @@ void bolt_lights_apply()
 	g_tag_instances = g_longer_tags;
 	if (!port_muzzle_light_wanted())
 		return;
+	static long markers[k_bolt_lights];
+	marker_names_read(markers);
 	dword size = 0;
 	char *names = tag_names_read(&size);
 	if (!names)
@@ -148,23 +253,49 @@ void bolt_lights_apply()
 	char const *name = names;
 	for (long i = 0; i < count && name < names + size; i++, name += strlen(name) + 1)
 	{
-		byte *projectile = tag_bytes(i, 'proj');
-		if (!projectile)
-			continue;
+		long const length = strlen(name);
 		for (long n = 0; n < k_bolt_lights; n++)
 		{
-			long const length = strlen(name), part = strlen(g_bolt_lights[n].name), had = at<long>(projectile, k_attachments);
-			if (length < part || strcmp(name + length - part, g_bolt_lights[n].name) || had < 0 || had >= k_most_bolt_attachments)
+			s_bolt_light const &wanted = g_bolt_lights[n];
+			long const part = strlen(wanted.name);
+			if (length < part || strcmp(name + length - part, wanted.name))
+				continue;
+			/* (attachments stand in the same place in every kind of object) */
+			byte *object = tag_bytes(i, wanted.group ? wanted.group : 'proj');
+			if (!object || (wanted.marker && markers[n] == NONE))
+				continue;
+			if (wanted.group == 'effe')
+			{
+				s_effect_definition *effect = (s_effect_definition *)object;
+				if (effect->event_count < 1 || effect->location_count < 1 || effect->events[0].part_count < 0 ||
+					effect->events[0].part_count >= k_most_effect_parts)
+					continue;
+				s_effect_event *event = &effect->events[0];
+				s_effect_part *parts = g_burst_parts[n];
+				memcpy(parts, event->parts, event->part_count * sizeof(s_effect_part));
+				s_effect_part *burst = &parts[event->part_count];
+				memset(burst, 0, sizeof(*burst));
+				burst->base_group_tag = burst->group_tag = 'ligh';
+				burst->tag_index = g_longer_tags[count + n].datum_index;
+				event->parts = parts;
+				event->part_count++;
+				port_tag_note("a shield bursts with light in", cache_file_globals.header.name);
+				continue;
+			}
+			long const had = at<long>(object, k_attachments);
+			if (had < 0 || had >= k_most_bolt_attachments)
 				continue;
 			byte *entries = g_bolt_attachments[n];
-			memcpy(entries, at<byte *>(projectile, k_attachments + 4), had * k_attachment_size);
+			memcpy(entries, at<byte *>(object, k_attachments + 4), had * k_attachment_size);
 			memset(entries + had * k_attachment_size, 0, k_attachment_size);
 			at<dword>(entries + had * k_attachment_size, 0) = 'ligh';
 			at<long>(entries + had * k_attachment_size, 4) = g_longer_tags[count + n].datum_index;
-			at<byte *>(projectile, k_attachments + 4) = entries;
-			at<long>(projectile, k_attachments) = had + 1;
-			port_tag_note("a bolt lights its way in", cache_file_globals.header.name);
-			break;
+			if (wanted.marker)
+				at<long>(entries + had * k_attachment_size, 8) = markers[n];
+			at<long>(entries + had * k_attachment_size, 0x10) = wanted.function;
+			at<byte *>(object, k_attachments + 4) = entries;
+			at<long>(object, k_attachments) = had + 1;
+			port_tag_note(wanted.name, wanted.group ? "lights what is around it" : "lights its way");
 		}
 	}
 }
@@ -173,7 +304,7 @@ void bolt_lights_apply()
    reaches further by the factor of its sort, has its own colour as the second one too, which shines on metal, and begins
    to fade further from the camera. The red lamps that turn on the walls of Cairo Station, a beam that lights little and
    casts no shadow: it reaches further and casts one, but for the lamp's own (stencil_shadows.cpp) */
-enum { k_turning_lamp_flags = 0x22020a, k_flash_fade = 1 };
+enum { k_turning_lamp_flags = 0x20020a, k_flash_fade = 1 };
 static real const k_flash_reach = 1.75f, k_blast_reach = 1.5f;
 
 /* how much further the light of this name reaches, 0 for one that stays */
@@ -219,7 +350,7 @@ void map_lights_apply()
 		byte *light = tag_bytes(i, 'ligh');
 		if (light && at<dword>(light, 0) == k_turning_lamp_flags && near_to(light + 0x64, 1.0f) && near_to(light + 0x68, 0.0f))
 		{
-			at<dword>(light, 0) = (k_turning_lamp_flags & ~(0x8 | 0x20000)) | 0x1000 | 0x2000;
+			at<dword>(light, 0) = k_turning_lamp_flags | 0x1000 | 0x2000 | 0x100000;
 			at<real>(light, 0x18) = at<real>(light, 0x1c) = 2.0f * at<real>(light, 0x1c);
 			at<real>(light, 0x74) = 1.6f;
 			port_tag_note("a turning lamp lights further in", g_lit_map);

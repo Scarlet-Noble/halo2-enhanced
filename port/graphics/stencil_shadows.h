@@ -26,7 +26,7 @@ enum { k_stencil_object_is_scenery = 1, k_stencil_object_keeps_dark_side = 2, k_
 enum { k_shadow_ground_side = 4, k_shadow_ground_places = k_shadow_ground_side * k_shadow_ground_side };
 extern "C" int __cdecl port_stencil_shadow_light_place(float *at);
 /* The part that casts next is cut out of its triangles by its texture: needles, leaves, a grate */
-extern "C" void __cdecl port_stencil_shadow_part(long cut_out);
+extern "C" void __cdecl port_stencil_shadow_part(long cut_out, unsigned int object);
 extern "C" void __cdecl port_stencil_shadow_ground(float const *middle, float const *forward, float const *right,
 	float const *up, float reach, float const *depths);
 /* The next light shines all round. The object it hangs on casts no shadow from it, nor does the topmost one that carries it

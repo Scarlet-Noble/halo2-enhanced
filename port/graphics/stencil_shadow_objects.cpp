@@ -185,6 +185,109 @@ struct s_fade_list_input
 bool __stdcall object_get_shadow_opacity(long object_index, real *out_alpha, bool *out_is_round);
 long shadow_gather_casters(c_entry_list const *list, s_fade_list_input *output, long layer_mode);
 bool render_box_is_on_screen(s_oriented_box const *box);
+
+/* Whether any of a shadow's box is in the picture. The console's test asks for its edges, and finds none of them where the
+   box is larger than the picture: then the middle of the picture looks at a side of it, or from inside it */
+PRIVATE bool stencil_shadow_box_is_seen(s_oriented_box const *box)
+{
+	if (render_box_is_on_screen(box))
+		return true;
+	vector3f const *const axes[3] = { &box->matrix.forward, &box->matrix.left, &box->matrix.up };
+	real const half[3] = { box->half_extents.i, box->half_extents.j, box->half_extents.k };
+	vector3f const *const way = &g_render_view_storage.camera.forward;
+	real const x = g_render_view_storage.camera.position.x - box->matrix.position.x;
+	real const y = g_render_view_storage.camera.position.y - box->matrix.position.y;
+	real const z = g_render_view_storage.camera.position.z - box->matrix.position.z;
+	real first = 0.0f, last = 1000.0f;
+	for (long i = 0; i < 3; ++i)
+	{
+		real const from = x * axes[i]->i + y * axes[i]->j + z * axes[i]->k;
+		real const along = way->i * axes[i]->i + way->j * axes[i]->j + way->k * axes[i]->k;
+		if (along < 1.0e-5f && along > -1.0e-5f)
+		{
+			if (from > half[i] || from < -half[i])
+				return false;
+			continue;
+		}
+		real const a = (-half[i] - from) / along, b = (half[i] - from) / along;
+		if ((a < b ? a : b) > first)
+			first = a < b ? a : b;
+		if ((a < b ? b : a) < last)
+			last = a < b ? b : a;
+	}
+	return first <= last;
+}
+
+/* The box of an object that is not in the picture, with its shadow */
+PRIVATE bool stencil_shadow_beside_is_seen(s_object_common_datum const *object, vector3f const *travel, real longer)
+{
+	s_oriented_box box;
+	box.matrix.scale = 1.0f;
+	box.matrix.forward = *travel;
+	vector3f_normalize_get_length(&box.matrix.forward);
+	if (fabs(box.matrix.forward.k) > 0.9f)
+		cross3f_staged(&box.matrix.forward, g_real_math_left3d, &box.matrix.up);
+	else
+		cross3f_staged(&box.matrix.forward, g_real_math_up3d, &box.matrix.up);
+	vector3f_normalize_get_length(&box.matrix.up);
+	cross3f_staged(&box.matrix.up, &box.matrix.forward, &box.matrix.left);
+	box.half_extents.i = object->bounds_radius + 0.5f * longer;
+	box.half_extents.j = box.half_extents.k = object->bounds_radius;
+	point_offset_along_vector(&object->bounds_center, &box.matrix.forward, 0.5f * longer, &box.matrix.position);
+	return stencil_shadow_box_is_seen(&box);
+}
+
+/* Some materials have no pass that casts a shadow (a road cone's, some crates'): the game never asks for one. Where all of
+   what an object is made of is solid, the default material stands in for it, since only its shape counts. True if one does */
+bool visible_part_get_sort_info(short index, s_visible_part_sort_context *context, short part, short region_index);
+void *visible_geometry_get_section_data(short index, bool instance, bool load);
+PRIVATE bool stencil_shadow_materials_stand_in()
+{
+	long const first = (word)g_visible_geometry.list.previous, past = (word)g_visible_geometry.list.current;
+	long const stand_in = render_globals_get()->default_material.tag_index;
+	long const place = g_visible_geometry.list.replacement_material_count;
+	if (first >= past || stand_in == NONE || place >= k_replacement_material_limit)
+		return false;
+	for (long i = first; i < past; ++i)
+	{
+		s_visible_geometry_entry const *entry = &g_visible_geometry.visible_geometry_entries[i];
+		s_draw_geometry *geometry = (s_draw_geometry *)visible_geometry_get_section_data((short)i, false, false);
+		if (!geometry || g_visible_geometry.list.material_indices[i] != k_no_replacement_material)
+			return false;
+		for (long part = 0; part < geometry->part_count; ++part)
+		{
+			s_visible_part_sort_context context;
+			if (!visible_part_get_sort_info((short)i, &context, (short)part, (short)VISIBLE_ENTRY_REGION(entry->flags)) ||
+				context.material == NONE || g_tag_instances[context.material & k_tag_index_mask].group_tag != _tag_code_shader)
+				return false;
+			s_material_shader_data const *material =
+				((s_material_shader *)g_tag_instances[context.material & k_tag_index_mask].bytes)->data;
+			s_shader_pass_tables *tables =
+				((s_material_shader_template *)g_tag_instances[material->template_index & k_tag_index_mask].bytes)->tables;
+			dword const stages = tables->group_count > 0 ? TABLE_ENTRY(s_shader_stage_group, tables->groups, 0)->stage_mask : 0;
+			if (!(stages & (1 << _render_mode_lightmap)) || (stages & (1 << _render_mode_transparent)))
+				return false;
+		}
+	}
+	g_visible_geometry.list.materials[place] = stand_in;
+	g_visible_geometry.list.replacement_material_count = place + 1;
+	for (long i = first; i < past; ++i)
+		g_visible_geometry.list.material_indices[i] = (byte)place;
+	return true;
+}
+
+/* Leaves one object in the list, whole and casting. The query takes the camera's list as its filter: an object that
+   the camera does not see would lose its flag there, and with it a shadow that is still in the picture. */
+PRIVATE void stencil_shadow_list_caster(c_entry_list *list, long object_index)
+{
+	s_object_common_datum const *object = OBJECT_DATUM_AT(object_index);
+	s_object_definition const *definition = (s_object_definition *)g_tag_instances[object->definition_index & k_tag_index_mask].bytes;
+	list->count = 0;
+	/* (whether it casts at all is settled by now: a dropship's and some crates' own flag says no: stencil_shadow_opacity) */
+	if (definition->model_tag_index == NONE)
+		return;
+	list->add(object_index, (short)(k_visible_item_casts_shadow_flag | k_visible_item_is_contained_flag), 0, NONE);
+}
 void shadow_draw_ground_quad(long object_index, real opacity);
 __declspec(noinline) bool lightmap_matches_structure();
 __declspec(noinline) byte object_shadows_are_enabled();
@@ -229,6 +332,7 @@ static real stencil_shadow_not_glow(s_lighting_record const *lighting)
    nothing in a dim street, for scenery had no shadow to give. So what is no character or vehicle has the shadow of the
    light that falls on it: the brighter and the more from one side, the stronger. In real darkness it has none */
 #define k_scenery_shadow_most 0.95f
+#define k_shadow_vehicle_least 0.6f    /* in a dark tunnel a vehicle had none at all */
 static real stencil_shadow_object_strength(s_lighting_record const *lighting, long kind)
 {
 	real const strength = stencil_shadow_strength(lighting->shadow_intensity);
@@ -236,7 +340,8 @@ static real stencil_shadow_object_strength(s_lighting_record const *lighting, lo
 		0.11f * lighting->primary_color.blue;
 	real own = 5.0f * light * (0.4f + lighting->direction_length);
 	own = own > k_scenery_shadow_most ? k_scenery_shadow_most : own;
-	return own > strength ? own : strength;
+	real const most = own > strength ? own : strength;
+	return kind == _object_kind_vehicle && most < k_shadow_vehicle_least ? k_shadow_vehicle_least : most;
 }
 
 #define k_shadow_light_size 100.0f         /* in pixels: how often the light is taken anew goes by it */
@@ -285,7 +390,7 @@ static bool stencil_shadow_sun(vector3f *travel)
 	return known;
 }
 
-extern "C" void __cdecl port_stencil_shadow_sun(float const travel[3]);
+extern "C" void __cdecl port_stencil_shadow_sun(float const travel[3], float part);
 extern "C" int __cdecl port_stencil_sun_painted(void);
 void stencil_level_give();
 
@@ -304,6 +409,56 @@ static bool stencil_shadow_open_sky(point3f const *place, vector3f const *travel
 	/* (a ray that leaves the level meets nothing: that is the sky too) */
 	return !level_trace(place, &to_sun, &hit) || hit.bsp_material_index == NONE ||
 		!level_trace(place, &up, &hit) || hit.bsp_material_index == NONE;
+}
+
+/* How much of the sun there is around the eye, 0 to 1. The level's lamps light a room under a roof, and the painted light has
+   that already: the volume of the roof would only make it dark, with all who are in it. Whether the sky shows does not tell, for
+   it shows through windows too. So places that the eye can see are asked whether the sun reaches them, two more in every
+   picture, and all of them anew after a cut. A few in the sun are enough */
+enum { k_sun_places = 64, k_sun_places_a_picture = 2, k_sun_views = 4 };
+#define k_sun_place_reach 25.0f
+#define k_sun_none 0.03f
+#define k_sun_whole 0.12f
+#define k_sun_cut 4.0f
+static real stencil_shadow_sun_around(vector3f const *travel)
+{
+	static struct { point3f eye; long structure, next; bool lit[k_sun_places]; } views[k_sun_views];
+	long const index = g_render_view_storage.view_context.view_index;
+	point3f const *eye = &g_render_view_storage.camera.position;
+	if (index < 0 || index >= k_sun_views)
+		return 1.0f;
+	real const x = eye->x - views[index].eye.x, y = eye->y - views[index].eye.y, z = eye->z - views[index].eye.z;
+	bool const anew = !views[index].next || views[index].structure != g_scenario_loaded_structure ||
+		x * x + y * y + z * z > k_sun_cut * k_sun_cut;
+	views[index].eye = *eye;
+	views[index].structure = g_scenario_loaded_structure;
+	for (long i = anew ? k_sun_places : k_sun_places_a_picture; i > 0; --i)
+	{
+		/* (evenly over all directions, and at another depth on each round) */
+		dword const n = (dword)views[index].next++;
+		real const height = 1.0f - (2.0f * (n % k_sun_places) + 1.0f) / k_sun_places;
+		real const across = (real)sqrt(1.0f - height * height), turn = 2.399963f * n;
+		real const part = 0.35f + 0.6f * ((n * 0.618034f) - (real)(long)(n * 0.618034f));
+		vector3f way = { across * (real)cos(turn) * k_sun_place_reach, across * (real)sin(turn) * k_sun_place_reach,
+			height * k_sun_place_reach };
+		s_collision_test_result hit;
+		if (level_trace(eye, &way, &hit))
+		{
+			way.i *= hit.t;
+			way.j *= hit.t;
+			way.k *= hit.t;
+		}
+		point3f const place = { eye->x + part * way.i, eye->y + part * way.j, eye->z + part * way.k };
+		vector3f const to_sun = { -travel->i * 100.0f, -travel->j * 100.0f, -travel->k * 100.0f };
+		views[index].lit[n % k_sun_places] = !level_trace(&place, &to_sun, &hit) || hit.bsp_material_index == NONE;
+	}
+	if (views[index].next >= k_sun_places * 1024)
+		views[index].next -= k_sun_places * 1000;             /* (never back to 0, which is a view not begun) */
+	long lit = 0;
+	for (long i = 0; i < k_sun_places; ++i)
+		lit += views[index].lit[i];
+	real const part = ((real)lit / k_sun_places - k_sun_none) / (k_sun_whole - k_sun_none);
+	return part <= 0.0f ? 0.0f : part >= 1.0f ? 1.0f : part;
 }
 
 /* Asked of the level now and then for each object: a trace or two for every one in every picture is too many */
@@ -325,6 +480,55 @@ static bool stencil_shadow_object_outdoors(long object_index, vector3f const *tr
 
 /* The light that an object is drawn in. The game's shadows know only the one that is taken as the object moves, so what has its
    light stored in the level had no shadow, nor had what came into the picture with a cut */
+/* (no flatter than the game casts its own: long thin shadows broke up on uneven ground) */
+static void stencil_shadow_steepen(vector3f *travel)
+{
+	real const flat = (real)sqrt(travel->i * travel->i + travel->j * travel->j);
+	if (travel->k <= -0.64f)
+		return;
+	if (flat > 0.01f)
+	{
+		travel->i *= 0.768f / flat;
+		travel->j *= 0.768f / flat;
+		travel->k = -0.64f;
+	}
+	else
+	{
+		travel->i = travel->j = 0.0f;
+		travel->k = -1.0f;
+	}
+}
+
+/* Light from right above, as the lamps of a tunnel give, left all of a truck's shadow under the truck. It leans a little, the
+   way that light leans or else the lesser light, and not at all where neither does */
+#define k_shadow_lean_down -0.85f
+#define k_shadow_lean_aside 0.527f
+static void stencil_shadow_lean(vector3f *travel, vector3f const *lesser)
+{
+	if (travel->k > k_shadow_lean_down)
+		return;
+	vector3f way = *travel;
+	real flat = (real)sqrt(way.i * way.i + way.j * way.j);
+	if (flat < 0.03f)
+	{
+		way = *lesser;
+		flat = (real)sqrt(way.i * way.i + way.j * way.j);
+	}
+	if (flat < 0.03f)
+		return;
+	travel->i = way.i * k_shadow_lean_aside / flat;
+	travel->j = way.j * k_shadow_lean_aside / flat;
+	travel->k = k_shadow_lean_down;
+}
+/* cars, trucks and containers, most of which are crates to the game */
+#define k_shadow_large_crate 0.5f
+static bool stencil_shadow_is_large(long object_index)
+{
+	s_object_common_datum const *object = OBJECT_DATUM_AT(object_index);
+	return object->object_type == _object_kind_vehicle ||
+		(object->object_type == _object_kind_crate && object->bounds_radius >= k_shadow_large_crate);
+}
+
 static s_lighting_record const *stencil_shadow_lighting(long object_index)
 {
 	static s_lighting_record turned;
@@ -348,15 +552,17 @@ static s_lighting_record const *stencil_shadow_lighting(long object_index)
 	if (lighting && stencil_shadow_sun(&sun) && stencil_shadow_object_outdoors(object_index, &sun))
 	{
 		turned = *lighting;
-		/* (no flatter than the game casts its own: a low sun's long thin shadows broke up on uneven ground) */
-		real const flat = (real)sqrt(sun.i * sun.i + sun.j * sun.j);
-		if (sun.k > -0.64f && flat > 0.01f)
-		{
-			sun.i *= 0.768f / flat;
-			sun.j *= 0.768f / flat;
-			sun.k = -0.64f;
-		}
+		stencil_shadow_steepen(&sun);
 		turned.shadow_direction = turned.primary_direction = sun;
+		lighting = &turned;
+	}
+	else if (lighting && stencil_shadow_is_large(object_index))
+	{
+		/* (under a roof too: a light from low on the wall, or from the road, left a vehicle none) */
+		turned = *lighting;
+		stencil_shadow_steepen(&turned.shadow_direction);
+		stencil_shadow_lean(&turned.shadow_direction, &lighting->secondary_direction);
+		turned.primary_direction = turned.shadow_direction;
 		lighting = &turned;
 	}
 	return lighting;
@@ -581,7 +787,7 @@ bool __stdcall object_shadow_render(long object_index, real input_alpha)
 							point_offset_along_vector(&box.matrix.position, &box.matrix.forward, 0.5f * longer,
 								&seen_box.matrix.position);
 						}
-						bool visible = render_box_is_on_screen(&seen_box);
+						bool visible = port_stencil_shadow_all_lights() ? stencil_shadow_box_is_seen(&seen_box) : render_box_is_on_screen(&seen_box);
 						if (visible)
 						{
 							// What the shadow can fall on
@@ -598,7 +804,10 @@ bool __stdcall object_shadow_render(long object_index, real input_alpha)
 							visibility_object_lists_update_flags(lists, object_index, false, 0);
 							/* (a stencil shadow falls on whatever is in it: nothing of the level is drawn for it once more) */
 							if (port_stencil_shadow_all_lights())
+							{
 								lists->clusters->count = lists->instances->count = 0;
+								stencil_shadow_list_caster(lists->objects, object_index);
+							}
 							visible_geometry_collect(includes_children);
 							visible_entries_mark_parts();
 							g_render_view_storage.is_rendering_light = 1;
@@ -620,6 +829,12 @@ bool __stdcall object_shadow_render(long object_index, real input_alpha)
 								g_shader_input_state.shadow_opacity = alpha;
 								render_queues_build(_depth_layer_none);
 								dword pass_flags = g_render_queues.groups[_render_queue_shadow_casters].flags;
+								if (port_stencil_shadow_all_lights() && !((pass_flags >> _render_mode_shadow_casters) & 1) &&
+									stencil_shadow_materials_stand_in())
+								{
+									render_queues_build(_depth_layer_none);
+									pass_flags = g_render_queues.groups[_render_queue_shadow_casters].flags;
+								}
 								dword mode_flags = g_render_queues.groups[_render_queue_lit].flags;
 								if (!(bool)((~(pass_flags >> _render_mode_shadow_casters)) & 1) &&
 									(port_stencil_shadow_all_lights() ||
@@ -909,7 +1124,8 @@ void __fastcall object_get_distance_fades(long object_index, real distance, byte
 extern "C" char const port_link_replaces_object_get_distance_fades = 1;
 
 enum { k_stencil_casters = 48 };
-#define k_shadow_beside_eye 6.0f          /* an object outside the picture casts into it from as far as this and its own size */
+#define k_shadow_beside_eye 40.0f         /* an object outside the picture casts into it from as far as this and its own size */
+enum { k_stencil_beside = 192 };
 #define k_shadow_least_room 4.0f
 #define k_shadow_building_part 1.0f       /* a machine this large is a door, a lift or a moving piece of the walls */
 #define k_shadow_in_the_middle 6.25f      /* (0.4 of its radius from its middle) */
@@ -935,18 +1151,18 @@ static bool stencil_shadow_holds_character(s_object_common_datum const *object, 
 }
 
 /* What casts a stencil shadow: every object that has a shadow, where the console keeps four whole and lets the others fade.
-   The strongest come first, and the round ones of small creatures, which are no volumes, last */
+   Those with the most triangles come first, and the round ones of small creatures, which are no volumes, last */
 static long stencil_shadow_gather(c_entry_list const *list, s_fade_list_input *output, long layer_mode)
 {
 	real order[k_stencil_casters], size[k_stencil_casters];
 	long selected = 0, beside_count = 0;
 	/* What the picture does not show casts into it all the same */
-	long beside[k_stencil_casters];
+	long beside[k_stencil_beside];
 	if (layer_mode == _depth_layer_none)
 	{
 		s_object_table_cursor cursor;
 		object_iterator_new(&cursor, k_object_iterator_all_types, k_object_header_in_clusters);
-		while (beside_count < k_stencil_casters && object_advance_walk(&cursor))
+		while (beside_count < k_stencil_beside && object_advance_walk(&cursor))
 		{
 			s_object_common_datum const *object = OBJECT_DATUM_AT(cursor.object_index);
 			real const reach = k_shadow_beside_eye + object->bounds_radius;
@@ -954,6 +1170,10 @@ static long stencil_shadow_gather(c_entry_list const *list, s_fade_list_input *o
 			real const y = object->bounds_center.y - g_render_view_storage.camera.position.y;
 			real const z = object->bounds_center.z - g_render_view_storage.camera.position.z;
 			if (object->parent_index != NONE || x * x + y * y + z * z > reach * reach)
+				continue;
+			/* (behind the eye, and too far for its shadow to come past it) */
+			vector3f const *way = &g_render_view_storage.camera.forward;
+			if (x * way->i + y * way->j + z * way->k < -(object->bounds_radius + 5.0f) && !stencil_shadow_flies(object))
 				continue;
 			/* (one that was never drawn has no light yet, and a place for it may cost another its own) */
 			long const cache = object->lighting_cache_index;
@@ -986,6 +1206,9 @@ static long stencil_shadow_gather(c_entry_list const *list, s_fade_list_input *o
 			stencil_shadow_object_strength(lighting, object->object_type) : 0.0f;
 		if (!is_round && !(strength > k_least_shadow_opacity))
 			continue;
+		if (!listed && (is_round || !stencil_shadow_beside_is_seen(object, &lighting->shadow_direction,
+			stencil_shadow_flies(object) ? 60.0f : 4.0f)))
+			continue;
 		real const x = object->bounds_center.x - g_render_view_storage.camera.position.x;
 		real const y = object->bounds_center.y - g_render_view_storage.camera.position.y;
 		real const z = object->bounds_center.z - g_render_view_storage.camera.position.z;
@@ -1014,21 +1237,25 @@ static long stencil_shadow_gather(c_entry_list const *list, s_fade_list_input *o
 				continue;
 		}
 		size[at] = large;
-		order[at] = strength;
+		/* The volumes are made by other threads while the next objects are gathered, and drawn by strength when all are there
+		   (port_shadow_works_draw). So those with the most work come first: vehicles, characters, then the largest. The round
+		   shadows are last */
+		order[at] = is_round ? -1.0f : object->bounds_radius + (object->object_type == _object_kind_vehicle ? 2000.0f :
+			object->object_type == _object_kind_biped ? 1000.0f : 0.0f);
 		output[at].object_index = object_index;
 		output[at].strength = 1.0f;
 	}
 	for (long i = 1; i < selected; ++i)
 	{
 		s_fade_list_input const entry = output[i];
-		real const strength = order[i];
+		real const work = order[i];
 		long at = i;
-		for (; at > 0 && order[at - 1] < strength; --at)
+		for (; at > 0 && order[at - 1] < work; --at)
 		{
 			order[at] = order[at - 1];
 			output[at] = output[at - 1];
 		}
-		order[at] = strength;
+		order[at] = work;
 		output[at] = entry;
 	}
 	return selected;
@@ -1117,8 +1344,12 @@ void __stdcall object_shadows_render(long layer_mode)
 		if (stencil_shadow_sun(&sun) && eye.cluster_index != NONE &&
 			g_loaded_level_section->clusters[eye.cluster_index].sky_index != NONE)
 		{
-			stencil_level_give();
-			port_stencil_shadow_sun(&sun.i);
+			real const part = stencil_shadow_sun_around(&sun);
+			if (part > 0.0f)
+			{
+				stencil_level_give();
+				port_stencil_shadow_sun(&sun.i, part);
+			}
 		}
 		surface_select_with_viewport((short)g_render_main_target_index, 0, true);
 		port_stencil_shadow_objects_end();
@@ -1208,6 +1439,21 @@ void visibility_submit_objects(s_visibility_query *query, bool includes_children
 	long list_index = 0;
 	while (list_index < query->lists[_visibility_list_objects]->count)
 	{
+		/* (the light's own query takes the camera's list as its filter too: who has just left the picture stands in the
+		   light still. Not who holds the light, whom its tag may leave out) */
+		if (port_stencil_shadow_all_lights() && query->mode == _visibility_query_light && query->filter)
+		{
+			long const object_index = query->lists[_visibility_list_objects]->item_indices[(short)list_index];
+			word *const flags = (word *)&query->lists[_visibility_list_objects]->entry_flags[(short)list_index];
+			s_object_common_datum const *object = OBJECT_DATUM_AT(object_index);
+			real const x = query->center.x - object->bounds_center.x, y = query->center.y - object->bounds_center.y,
+				z = query->center.z - object->bounds_center.z;
+			if (!(*flags & (k_visible_item_is_lit_flag | k_visible_item_casts_shadow_flag)) &&
+				!(object->object_flags & k_object_shadow_disabled) && object->parent_index == NONE &&
+				x * x + y * y + z * z > object->bounds_radius * object->bounds_radius &&
+				g_visibility_camera_query.lists[_visibility_list_objects]->find(object_index) == NONE)
+				*flags |= k_visible_item_casts_shadow_flag;
+		}
 		bool const spared = port_stencil_shadow_all_lights() &&
 			!(((word const *)query->lists[_visibility_list_objects]->entry_flags)[(short)list_index] & k_visible_item_casts_shadow_flag);
 		bool used_first_person = visibility_submit_object(query, (short)list_index, only_casts_shadow,
@@ -1282,9 +1528,176 @@ void __fastcall visible_part_apply_shader(byte const *source, long stage, byte s
 		real slope = 2.0f;
 		g_render_state_cache[_render_state_polygon_offset_slope] = *(dword *)&slope;
 		D3DDevice_SetRenderState(D3DRS_POLYGONOFFSETZSLOPESCALE, *(dword *)&slope);
-		port_stencil_shadow_part(port_stencil_shadow_all_lights() && stencil_shadow_material_cut_out_kept(shader_tag));
+		port_stencil_shadow_part(port_stencil_shadow_all_lights() && stencil_shadow_material_cut_out_kept(shader_tag),
+			(dword)VISIBLE_ENTRY_OBJECT(entry));
 	}
 	shader_inputs_set_context(VISIBLE_ENTRY_OBJECT(entry));
 	shader_pass_set(shader_tag, group, stage, pass, variant, scale);
 }
 extern "C" char const port_link_replaces_visible_part_apply_shader = 1;
+
+void __stdcall light_update_color_and_intensity(long light_index);
+/* An object from a checkpoint of an older version has slots for the attachments that its tag had then. Its memory grows by
+   the slots that are missing and the lights in them are made, so that an old checkpoint shows the new lights too */
+enum { k_most_slots = 16 };
+static void stencil_lights_complete()
+{
+	if (!cache_file_globals.loaded || !cache_file_globals.tags || !g_object_headers || !g_tag_instances)
+		return;
+	long const own_tags = cache_file_globals.tags->instance_count;
+	for (long i = 0; i < g_object_headers->high_water_index; ++i)
+	{
+		s_object_header_datum const *header = &((s_object_header_datum const *)g_object_headers->data)[i];
+		if (!header->identifier || !header->object)
+			continue;
+		s_object_common_datum const *old = (s_object_common_datum const *)OBJECT_DATUM_AT(i);
+		s_object_definition const *definition =
+			(s_object_definition const *)g_tag_instances[old->definition_index & k_tag_index_mask].bytes;
+		long const count = definition->attachments.count;
+		long const had = old->attachments_size / (long)sizeof(s_object_attachment_slot);
+		s_attachment_definition const *entries = (s_attachment_definition const *)definition->attachments.address;
+		if (count <= had || count > k_most_slots || (entries[count - 1].tag_index & k_tag_index_mask) < own_tags)
+			continue;
+		s_object_attachment_slot slots[k_most_slots];
+		memset(slots, 0xff, sizeof(slots));
+		if (had > 0)
+			memcpy(slots, (byte const *)old + old->attachments_offset, had * sizeof(slots[0]));
+		long const object_index = data_datum_index(g_object_headers, i);
+		if (!object_memory_append(object_index, (long)offsetof(s_object_common_datum, attachments_size),
+			(short)(count * sizeof(slots[0])), 2))
+			continue;
+		for (long k = had; k < count; ++k)
+			if (entries[k].group == 'ligh' && (entries[k].tag_index & k_tag_index_mask) >= own_tags)
+			{
+				slots[k].index = light_create_for_attachment(entries[k].tag_index, object_index, (short)k,
+					entries[k].function_name, (short)entries[k].tint_index);
+				if (slots[k].index != NONE)
+					slots[k].kind = _attachment_light;
+			}
+		s_object_common_datum *object = (s_object_common_datum *)OBJECT_DATUM_AT(i);
+		memcpy((byte *)object + object->attachments_offset, slots, count * sizeof(slots[0]));
+		object->object_flags |= 1 << _object_has_attached_light_bit;
+	}
+}
+
+enum { k_light_of_shield = 0x0f000559 };   /* the function that it burns with (k_function_shield where the lights are made) */
+/* The game's own (src/dynamic_lights.cpp), after the above */
+void lights_advance_tick()
+{
+	static long turn;
+	if (++turn % 30 == 0)
+		stencil_lights_complete();
+	long const time = g_game_time_globals->game_time;
+	for (long i = data_find_index(g_lights, 0); i != NONE; i = data_find_index(g_lights, i + 1))
+	{
+		long const index = data_datum_index(g_lights, i);
+		s_light_datum *light = &((s_light_datum *)g_lights->data)[i];
+		s_light_settings const *definition = (s_light_settings const *)g_tag_instances[light->tag_index & k_tag_index_mask].bytes;
+		light_update_color_and_intensity(index);
+		/* (the light of a jackal's shield has the shield's colour, which goes by rank; who has none has no light) */
+		if (light->function_name == k_light_of_shield && light->owner_index != NONE &&
+			(light->tag_index & k_tag_index_mask) >= cache_file_globals.tags->instance_count)
+		{
+			long const rank = OBJECT_DATUM_AT(light->owner_index)->variant_index;
+			real const lit = rank == 1 ? light->fraction : 0.0f;
+			if (rank > 0)
+			{
+				light->primary_color.red = light->secondary_color.red = lit;
+				light->primary_color.green = light->secondary_color.green = 0.60f * lit;
+				light->primary_color.blue = light->secondary_color.blue = 0.18f * lit;
+			}
+		}
+		if (light->flags & k_light_datum_connected_flag)
+		{
+			long const carrier = light->owner_index != NONE ? light->owner_index : light->parent_index;
+			if (carrier != NONE && (((s_object_header_datum const *)g_object_headers->data)[carrier & k_object_pool_index_mask].flags >>
+				_object_header_late_update_bit) & 1)
+			{
+				light_remove_from_cluster_partition(index);
+				light_connect_to_map(index);
+			}
+		}
+		if ((light->flags & k_light_datum_has_lifetime_flag) &&
+			(real)(time - light->start_time) > (real)g_game_time_globals->ticks_per_second * definition->duration)
+			light_disconnect_and_release(index, true);
+	}
+}
+extern "C" char const port_link_replaces_lights_advance_tick = 1;
+
+/* (src/render_lights_shadows_sky.cpp has the two functions and these) */
+struct s_fade_list_entry
+{
+	s_fade_list_input input;
+	real strength_delta;
+	real current_strength;
+	dword last_seen;
+	dword created;
+};
+struct s_fade_list
+{
+	s_fade_list_entry entries[32];
+	long count;
+};
+void fade_list_update_entries(s_fade_list *state, s_fade_list_input const *inputs, long count);
+long __stdcall fade_list_rank_and_fade(s_fade_list *state, s_fade_list_input *output, long limit, real step);
+extern s_fade_list g_light_view_fade_table[k_local_player_limit];
+
+/* The lights that are drawn. The game draws three at full strength, those largest in the picture, and has a new one on a gun
+   begin at nothing: a flash is over before it shows, wherever three lamps burn. The Xbox had no time for more. With the
+   stencil shadows on there are sixteen, and what is found is what burns: the nearest of a crowd, the player's own first */
+enum { k_lights_kept = 16, k_lights_seen = 128 };
+#define k_light_rank_least_depth 0.1f
+#define k_light_rank_step 0.01f
+long __stdcall light_gather_visible(s_fade_list_input *output)
+{
+	long const view = g_render_view_storage.view_context.view_index < 0 ? 0 :
+		g_render_view_storage.view_context.view_index > k_local_player_limit - 1 ? k_local_player_limit - 1 :
+		g_render_view_storage.view_context.view_index;
+	bool const more = port_stencil_shadow_all_lights();
+	c_entry_list const *list = g_visibility_camera_query.lists[_visibility_list_lights];
+	long const total = list->count;
+	long count = 0;
+	for (long i = 0; i < total && count < k_lights_seen; ++i)
+	{
+		long const index = list->item_indices[(short)i];
+		byte shape[sizeof(s_light_shape)];
+		if (index == NONE || !light_should_draw(index, (s_light_shape *)shape))
+			continue;
+		s_light_datum const *entry = &((s_light_datum *)g_lights->data)[index & k_record_pool_index_mask];
+		s_light_projection_definition const *definition =
+			(s_light_projection_definition const *)g_tag_instances[entry->tag_index & k_tag_index_mask].bytes;
+		long const root_index = object_get_root(entry->owner_index);
+		s_fade_list_input *result = &output[count];
+		result->source_index = index;
+		result->object_index = root_index;
+		result->strength_bits = entry->distance_fade_bits;
+		real depth = g_render_view_storage.projection.camera.world_y_axis.k * entry->centre.y +
+			g_render_view_storage.projection.camera.world_x_axis.k * entry->centre.x +
+			g_render_view_storage.projection.camera.world_z_axis.k * entry->centre.z +
+			g_render_view_storage.projection.camera.world_origin.z;
+		if (!(depth >= 0.0f))
+			depth = 0.0f - depth;
+		if (!(depth > k_light_rank_least_depth))
+			depth = k_light_rank_least_depth;
+		result->screen_size = (g_render_view_storage.projection.scale.y / depth) * entry->radius * 2.0f;
+		result->weapon_attachment = (byte)(entry->owner_index != NONE &&
+			OBJECT_DATUM_AT(entry->owner_index)->object_type == _object_kind_weapon);
+		result->first_person = object_is_in_first_person_view(root_index);
+		result->priority = (byte)((definition->flags >> _light_in_first_person_bit) & 1);
+		result->exempt_from_fade = (byte)(more || ((definition->flags >> _light_is_kept_from_fading_bit) & 1));
+		++count;
+	}
+	if (more)
+		for (; count > k_lights_kept; --count)
+		{
+			long least = 0;
+			for (long i = 1; i < count; ++i)
+				if ((output[i].first_person ? 1.0e6f : 0.0f) + output[i].screen_size <
+					(output[least].first_person ? 1.0e6f : 0.0f) + output[least].screen_size)
+					least = i;
+			output[least] = output[count - 1];
+		}
+	fade_list_update_entries(&g_light_view_fade_table[view], output, count);
+	return fade_list_rank_and_fade(&g_light_view_fade_table[view], output, more ? k_lights_kept : 3, k_light_rank_step);
+}
+extern "C" char const port_link_replaces_light_gather_visible = 1;

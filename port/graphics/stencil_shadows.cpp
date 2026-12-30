@@ -321,7 +321,7 @@ static long g_round_lights_cast;
 /* The red lamps that turn on Cairo's walls (lamps_apply, tag_changes.cpp): a hall has a dozen, each a beam with a
    picture of depth of its own. The two largest in the picture cast, and those only that the eye is near */
 #define k_turning_lamp_near 0.2f         /* its radius by its distance */
-enum { k_turning_lamp_lit_flags = 0x203202, k_turning_lamps_that_cast = 6 };
+enum { k_turning_lamp_lit_flags = 0x103008, k_glow_that_casts_none = 0x138008, k_turning_lamps_that_cast = 6 };
 static long g_turning_lamps_cast;
 void stencil_round_lights_begin()
 {
@@ -386,11 +386,20 @@ void light_mark_shadow_casters(long light_index, long light_tag_index, s_visibil
 
 	/* With the stencil shadows on, a light that the console gives no shadow casts one from objects and from the level, though
 	   not from what the light hangs on */
+	/* (a glow that is said to cast nothing) */
+	if ((definition->flags & k_glow_that_casts_none) == k_glow_that_casts_none)
+	{
+		*casts_shadow = false;
+		return;
+	}
 	if (is_spherical && g_render_shadows_enabled && port_stencil_shadow_all_lights() && stencil_round_light_may_cast(light))
 	{
 		/* (an effect's light, as a gun's flash is, knows what it hangs on by another name) */
 		long carrier = parent_index != NONE ? parent_index : light->parent_index;
 		long top = carrier != NONE ? object_get_root(carrier) : NONE;
+		/* (a gun in somebody's hands is drawn as a part of them, and it is they who hold the light) */
+		if (carrier != NONE && OBJECT_DATUM_AT(carrier)->object_type == _object_kind_weapon)
+			carrier = top;
 		level_give();
 		port_stencil_shadow_round(&light->frame.position.x, light->radius, carrier, top,
 			g_structure_bsp3d && bsp3d_find_leaf(g_structure_bsp3d, 0, &light->frame.position) != NONE);

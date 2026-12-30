@@ -139,6 +139,8 @@ struct port_shadow_work
 	unsigned cut_count[2], cut_room[2];
 	uint32_t *dark_triangles;     /* those that face away from the light */
 	unsigned dark_count, dark_room;
+	uint32_t *kept_triangles;     /* all of them, for the round lights (kept) */
+	unsigned kept_count, kept_room;
 	uint32_t *flat_triangles;     /* the object's own that face the light, while `triangles` are cut along the turn (port_shadow_smooth) */
 	unsigned flat_count, flat_room;
 	float *turn;                  /* each corner's cosine to the light */
@@ -165,7 +167,8 @@ struct port_shadow_work
 	int cut_out;                  /* the part that casts has a shape in its texture alone (port_stencil_shadow_part) */
 	int whole;                    /* the light at hand has a map of its own (port_shadow_light) */
 	/* How far the level lets the shadow of the object at hand go (stencil_shadows.h) */
-	struct { int known; float middle[3], forward[3], right[3], up[3], reach, depths[PORT_GROUND_SIDE * PORT_GROUND_SIDE]; } ground;
+	struct { int known; float middle[3], forward[3], right[3], up[3], reach, depths[PORT_GROUND_SIDE * PORT_GROUND_SIDE];
+		int even; float across[3], across_at; } ground;     /* even: it ends on the plane across . (point - light) = across_at */
 	/* what the volume needs of the device, as it was when its object was drawn */
 	float constants[PORT_ROWS_KEPT][4];
 	D3DVIEWPORT8 window;
@@ -202,13 +205,13 @@ static struct
 } passing;
 
 /* The objects of this picture that cast shadows, for the lights that shine all round */
-enum { PORT_KEPT_OBJECTS = 64, PORT_KEPT_BOTH_SIDES = 1u << 31 };
+enum { PORT_KEPT_OBJECTS = 128, PORT_KEPT_BOTH_SIDES = 1u << 31 };
 static struct
 {
 	float (*corners)[6];          /* in the world, and their normals */
 	uint32_t *triangles;          /* three corners each, turned so that the normal leads out. The first may have the mark of a
 	                                 triangle that is seen from both sides */
-	unsigned corner_room, triangle_count, triangle_room;
+	unsigned corner_room, triangle_room;
 	struct { int32_t object; int unseen; unsigned corner_count, triangle_count; float middle[3], radius; } objects[PORT_KEPT_OBJECTS];
 	unsigned object_count;        /* (each has its corners and triangles from the end of the one before) */
 	int32_t object;               /* the one at hand */
@@ -317,7 +320,7 @@ static int port_shadow_room(void **list, unsigned *room, unsigned count, size_t 
 
 static void port_shadow_empty(void)
 {
-	shadow.corner_count = shadow.edge_count = shadow.triangle_count = shadow.dark_count = shadow.lit_count = 0;
+	shadow.corner_count = shadow.edge_count = shadow.triangle_count = shadow.dark_count = shadow.lit_count = shadow.kept_count = 0;
 	shadow.flat_count = 0;
 	memset(shadow.corner_slots, 0, sizeof(shadow.corner_slots));
 	memset(shadow.edge_slots, 0, sizeof(shadow.edge_slots));
@@ -462,10 +465,10 @@ static void port_shadow_normal(uint32_t const corner[3], int lit, int both_sides
 	for (k = 0; k < 3; k++)
 		for (i = 0; i < 3; i++)
 			shadow.corners[corner[k]].normal[i] += (to_light > 0.0f) == lit ? normal[i] : -normal[i];
-	if (!shadow.whole && kept.object_count < PORT_KEPT_OBJECTS && port_shadow_room((void **)&kept.triangles, &kept.triangle_room,
-		3 * (kept.triangle_count + 1), sizeof(*kept.triangles)))
+	if (!shadow.whole && port_shadow_room((void **)&shadow.kept_triangles, &shadow.kept_room, 3 * (shadow.kept_count + 1),
+		sizeof(*shadow.kept_triangles)))
 	{
-		uint32_t *const triangle = &kept.triangles[3 * kept.triangle_count++];
+		uint32_t *const triangle = &shadow.kept_triangles[3 * shadow.kept_count++];
 		int const turned = (to_light > 0.0f) != lit;
 		triangle[0] = corner[0] | (both_sides ? PORT_KEPT_BOTH_SIDES : 0);
 		triangle[1] = corner[turned ? 2 : 1];
@@ -660,8 +663,40 @@ static void port_shadow_flat_again(void)
 	shadow.flat_count = 0;
 }
 
+/* In how many pieces a bend is made, so that they stay nearer to it than this part of the window's height: about a fifth of a
+   pixel of a picture with 1440 lines. A bend that leaves its edge by AWAY in the middle lies within AWAY / n^2 of n pieces.
+   What counts is how near the eye is to the place where its shadow can fall, which is anywhere on its way on from the light */
+#define PORT_CURVE_FINE (1.0f / 8000.0f)
+static int port_shadow_eye(float eye[3]);
+static unsigned port_shadow_bend_pieces(float const at[3], float away_squared, float const eye[3], float scale)
+{
+	float to_eye[3], way[3], on, squared;
+	unsigned n = 1;
+	int k;
+	for (k = 0; k < 3; k++)
+	{
+		to_eye[k] = eye[k] - at[k];
+		way[k] = at[k] - shadow.light[k];
+	}
+	on = port_shadow_dot(to_eye, way);
+	squared = port_shadow_dot(to_eye, to_eye);
+	if (on > 0.0f)
+		squared -= on * on / port_shadow_dot(way, way);
+	/* AWAY * scale / distance > n^2, all squared */
+	while (n < PORT_CURVE_PIECES && away_squared * scale * scale > (float)(n * n * n * n) * squared)
+		n++;
+	return n;
+}
+
 static void port_shadow_curve(int round)
 {
+	float eye[3];
+	/* how many times the finest step a length of 1 is, seen from a distance of 1. (Without an eye all have the most) */
+	float const (*c)[4] = (float const (*)[4])shadow.constants;
+	int const seen = port_shadow_eye(eye);
+	float const scale = !seen ? 0.0f : sqrtf(port_shadow_dot(c[PORT_ROW_PROJECTION + 1], c[PORT_ROW_PROJECTION + 1]) /
+		port_shadow_dot(c[PORT_ROW_PROJECTION + 3], c[PORT_ROW_PROJECTION + 3])) * fabsf(c[PORT_ROW_WINDOW + 1][1]) /
+		(PORT_CURVE_FINE * (float)shadow.window.Height);
 	unsigned const edges = shadow.edge_count;
 	uint32_t const *first;
 	unsigned i, k, n;
@@ -680,6 +715,7 @@ static void port_shadow_curve(int round)
 		struct port_shadow_corner a, b;
 		float along[3], leave[3], arrive[3], middle[3], length, long_a, long_b, part_a, part_b;
 		uint32_t last = from;
+		unsigned pieces = PORT_CURVE_PIECES;
 		if (!times || from >= shadow.level_corners || to >= shadow.level_corners)
 			continue;
 		a = shadow.corners[from];
@@ -702,9 +738,14 @@ static void port_shadow_curve(int round)
 		}
 		if (!(port_shadow_facing(b.at, a.at, middle, shadow.light) * (turned ? -1.0f : 1.0f) > 0.0f))
 			continue;
-		for (n = 1; n < PORT_CURVE_PIECES; n++)
+		if (seen)
 		{
-			float const t = (float)n / PORT_CURVE_PIECES, u = 1.0f - t;
+			float const bend[3] = { 0.125f * (leave[0] - arrive[0]), 0.125f * (leave[1] - arrive[1]), 0.125f * (leave[2] - arrive[2]) };
+			pieces = port_shadow_bend_pieces(middle, port_shadow_dot(bend, bend), eye, scale);
+		}
+		for (n = 1; n < pieces; n++)
+		{
+			float const t = (float)n / (float)pieces, u = 1.0f - t;
 			struct port_shadow_corner *made;
 			float way[3];
 			uint32_t piece[3];
@@ -850,11 +891,10 @@ static void port_shadow_keep(void)
 		triangles += kept.objects[i].triangle_count;
 	}
 	if (kept.object_count == PORT_KEPT_OBJECTS || shadow.lost ||
-		!port_shadow_room((void **)&kept.corners, &kept.corner_room, corners + shadow.corner_count, sizeof(*kept.corners)))
-	{
-		kept.triangle_count = triangles;
+		!port_shadow_room((void **)&kept.corners, &kept.corner_room, corners + shadow.corner_count, sizeof(*kept.corners)) ||
+		!port_shadow_room((void **)&kept.triangles, &kept.triangle_room, 3 * (triangles + shadow.kept_count), sizeof(*kept.triangles)))
 		return;
-	}
+	memcpy(kept.triangles + 3 * triangles, shadow.kept_triangles, 3 * shadow.kept_count * sizeof(*kept.triangles));
 	for (i = 0; i < shadow.corner_count; i++)
 	{
 		memcpy(kept.corners[corners + i], shadow.corners[i].at, sizeof(shadow.corners[i].at));
@@ -874,7 +914,7 @@ static void port_shadow_keep(void)
 	kept.objects[i].object = kept.object;
 	kept.objects[i].unseen = shadow.unseen;
 	kept.objects[i].corner_count = shadow.corner_count;
-	kept.objects[i].triangle_count = kept.triangle_count - triangles;
+	kept.objects[i].triangle_count = shadow.kept_count;
 	kept.object_count++;
 }
 
@@ -1210,6 +1250,64 @@ static int port_shadow_round_draw(void)
 
 static unsigned port_shadow_works_waiting;
 
+/* A vehicle and those who are in it are drawn as one, their parts in turn. They share no corner, so each has a volume of its
+   own and a thread that makes it: together they are the largest there is, and the picture would wait for it. The vehicle
+   itself, or whatever comes first, is the volume at hand; these are the others */
+enum { PORT_SHADOW_PIECES = 12 };
+static struct
+{
+	struct { uint32_t name; struct port_shadow_work *work; } list[PORT_SHADOW_PIECES];
+	unsigned count;
+	uint32_t name, first;         /* of the part to be drawn, and of the volume at hand */
+} port_shadow_pieces;
+static struct port_shadow_work *port_shadow_work_new(void);
+
+/* the volume of the part to be drawn */
+static struct port_shadow_work *port_shadow_piece(void)
+{
+	struct port_shadow_work *const whole = port_shadow_at;
+	struct port_shadow_work *made;
+	unsigned i;
+	if (!shadow.vehicle || !port_shadow_pieces.name)
+		return whole;
+	if (!port_shadow_pieces.first)
+		port_shadow_pieces.first = port_shadow_pieces.name;
+	if (port_shadow_pieces.first == port_shadow_pieces.name)
+		return whole;
+	for (i = 0; i < port_shadow_pieces.count; i++)
+		if (port_shadow_pieces.list[i].name == port_shadow_pieces.name)
+			return port_shadow_pieces.list[i].work;
+	if (i == PORT_SHADOW_PIECES || !(made = port_shadow_work_new()))
+		return whole;
+	port_shadow_pieces.list[i].name = port_shadow_pieces.name;
+	port_shadow_pieces.list[i].work = made;
+	port_shadow_pieces.count++;
+	port_shadow_at = made;
+	port_shadow_empty();
+	shadow.step = whole->step;
+	shadow.unseen = whole->unseen;
+	shadow.scenery = whole->scenery;
+	shadow.keeps_dark_side = whole->keeps_dark_side;
+	shadow.in_cutscene = whole->in_cutscene;
+	shadow.vehicle = whole->vehicle;
+	shadow.flies = whole->flies;
+	shadow.ground = whole->ground;
+	port_shadow_at = whole;
+	return made;
+}
+
+static void port_shadow_part_take(D3DPRIMITIVETYPE primitive, struct port_vertex_out const *vertices, unsigned const *order,
+	unsigned count)
+{
+	int const holes = port_shadow_texture_holes();
+	/* (a tree's needles are on cards whose texture the game binds for no shadow: each would be a slab) */
+	if (shadow.scenery && (holes || shadow.cut_out))
+		return;
+	shadow.taking_sheer = holes;
+	port_shadow_take(primitive, vertices, order, count);
+	shadow.taking_sheer = 0;
+}
+
 int port_stencil_shadow_draw(D3DPRIMITIVETYPE primitive, struct port_vertex_out const *vertices, unsigned const *order,
 	unsigned count)
 {
@@ -1232,23 +1330,21 @@ int port_stencil_shadow_draw(D3DPRIMITIVETYPE primitive, struct port_vertex_out 
 	if (*port_shadow_mode != PORT_MODE_CASTERS)
 		return PORT_STENCIL_SHADOW_NONE;
 	/* (nothing of an object goes to the map, which is never cleared: port_stencil_shadow_clears) */
-	if (shadow.lost || (!shadow.triangle_count && !port_shadow_light(0)))
-		return PORT_STENCIL_SHADOW_TAKEN;
 	{
-		int const holes = port_shadow_texture_holes();
-		/* (a tree's needles are on cards whose texture the game binds for no shadow: each would be a slab) */
-		if (!shadow.scenery || !(holes || shadow.cut_out))
-		{
-			shadow.taking_sheer = holes;
-			port_shadow_take(primitive, vertices, order, count);
-			shadow.taking_sheer = 0;
-		}
+		struct port_shadow_work *const whole = port_shadow_at;
+		int const cut_out = shadow.cut_out;
+		port_shadow_at = port_shadow_piece();
+		shadow.cut_out = cut_out;
+		if (!shadow.lost && (shadow.triangle_count || port_shadow_light(0)))
+			port_shadow_part_take(primitive, vertices, order, count);
+		port_shadow_at = whole;
 	}
 	return PORT_STENCIL_SHADOW_TAKEN;
 }
 
-void port_stencil_shadow_part(long cut_out)
+void port_stencil_shadow_part(long cut_out, uint32_t object)
 {
+	port_shadow_pieces.name = object;
 	shadow.cut_out = cut_out != 0;
 }
 
@@ -1258,6 +1354,80 @@ int port_stencil_shadow_light_place(float at[3])
 	shadow.ground.known = 0;
 	memcpy(at, c[PORT_ROW_LIGHT], 3 * sizeof(*at));
 	return isfinite(at[0]) && isfinite(at[1]) && isfinite(at[2]);
+}
+
+/* One plane that a shadow may end on, laid through what was found of the level and moved past the deepest of it. A far end
+   that went up and down with the places rose out of rough ground between two of them, and the shadow lay there in pieces.
+   With a clear step in the ground (a balcony, a cliff) a character's far end keeps to the places, or it would show on the
+   floor below too. Under a vehicle nobody walks, and it ends as deep as the deepest */
+#define PORT_GROUND_STEP 0.6f
+#define PORT_GROUND_PAST 0.15f
+#define PORT_GROUND_NONE 3.99f                   /* nothing found: k_shadow_ground_furthest in stencil_shadow_objects.cpp */
+static int port_shadow_ground_even(void)
+{
+	enum { places = PORT_GROUND_SIDE * PORT_GROUND_SIDE };
+	float at[places][3], rest[places], sum[3] = { 0.0f, 0.0f, 0.0f }, to_middle[3], on_middle, slope[2] = { 0.0f, 0.0f };
+	float xx = 0.0f, xy = 0.0f, yy = 0.0f, xz = 0.0f, yz = 0.0f, over, deepest = -INFINITY;
+	int i, k, n = 0, step;
+	for (k = 0; k < 3; k++)
+		to_middle[k] = shadow.ground.middle[k] - shadow.light[k];
+	on_middle = port_shadow_dot(to_middle, shadow.ground.forward);
+	if (!(on_middle > 0.001f))
+		return 0;
+	for (i = 0; i < places; i++)
+	{
+		float const depth = shadow.ground.depths[i], wider = 1.0f + depth / on_middle;
+		if (depth >= PORT_GROUND_NONE)
+			continue;
+		at[n][0] = shadow.ground.reach * (2.0f * (i % PORT_GROUND_SIDE) / (PORT_GROUND_SIDE - 1) - 1.0f) * wider;
+		at[n][1] = shadow.ground.reach * (2.0f * (i / PORT_GROUND_SIDE) / (PORT_GROUND_SIDE - 1) - 1.0f) * wider;
+		at[n][2] = depth;
+		for (k = 0; k < 3; k++)
+			sum[k] += at[n][k];
+		n++;
+	}
+	if (n < 3 || (n < places && !shadow.vehicle))
+		return 0;
+	for (k = 0; k < 3; k++)
+		sum[k] /= n;
+	for (i = 0; i < n; i++)
+	{
+		float const x = at[i][0] - sum[0], y = at[i][1] - sum[1], z = at[i][2] - sum[2];
+		xx += x * x, xy += x * y, yy += y * y, xz += x * z, yz += y * z;
+	}
+	over = xx * yy - xy * xy;
+	if (over > 1.0e-4f * (xx * yy + 1.0e-6f))
+	{
+		slope[0] = (xz * yy - yz * xy) / over;
+		slope[1] = (yz * xx - xz * xy) / over;
+		/* (no steeper to the light than about 65 degrees) */
+		over = sqrtf(slope[0] * slope[0] + slope[1] * slope[1]);
+		if (over > 2.1f)
+			slope[0] *= 2.1f / over, slope[1] *= 2.1f / over;
+	}
+	for (i = 0; i < n; i++)
+	{
+		float const r = at[i][2] - slope[0] * at[i][0] - slope[1] * at[i][1];
+		for (k = i; k > 0 && rest[k - 1] > r; k--)
+			rest[k] = rest[k - 1];
+		rest[k] = r;
+	}
+	for (i = 1, step = 0; i < n; i++)
+		step |= rest[i] - rest[i - 1] > PORT_GROUND_STEP;
+	if (step)
+	{
+		if (!shadow.vehicle)
+			return 0;
+		slope[0] = slope[1] = 0.0f;
+		for (i = 0; i < n; i++)
+			deepest = fmaxf(deepest, at[i][2]);
+	}
+	else
+		deepest = rest[n - 1];
+	for (k = 0; k < 3; k++)
+		shadow.ground.across[k] = shadow.ground.forward[k] - slope[0] * shadow.ground.right[k] - slope[1] * shadow.ground.up[k];
+	shadow.ground.across_at = deepest + PORT_GROUND_PAST + port_shadow_dot(shadow.ground.across, to_middle);
+	return 1;
 }
 
 void port_stencil_shadow_ground(float const middle[3], float const forward[3], float const right[3], float const up[3],
@@ -1270,6 +1440,7 @@ void port_stencil_shadow_ground(float const middle[3], float const forward[3], f
 	memcpy(shadow.ground.up, up, sizeof(shadow.ground.up));
 	memcpy(shadow.ground.depths, depths, sizeof(shadow.ground.depths));
 	shadow.ground.reach = reach;
+	shadow.ground.even = shadow.ground.known ? -1 : 0;       /* (its light is not known yet) */
 }
 
 /* How many times as far from the light as the corner its far end is. With the level known, it is a little past the deepest
@@ -1287,10 +1458,19 @@ static float port_shadow_further(struct port_shadow_corner const *corner)
 	int k, x, y;
 	if (!shadow.ground.known || shadow.whole)
 		return most;
+	if (shadow.ground.even < 0)
+		shadow.ground.even = port_shadow_ground_even();
 	for (k = 0; k < 3; k++)
 	{
 		to_middle[k] = shadow.ground.middle[k] - shadow.light[k];
 		to_corner[k] = corner->at[k] - shadow.light[k];
+	}
+	if (shadow.ground.even)
+	{
+		float const on = port_shadow_dot(shadow.ground.across, to_corner);
+		float const further = on > 0.15f * sqrtf(port_shadow_dot(shadow.ground.across, shadow.ground.across) *
+			port_shadow_dot(to_corner, to_corner)) ? shadow.ground.across_at / on : most;
+		return further < 1.0f ? 1.0f : further < most ? further : most;
 	}
 	on_middle = port_shadow_dot(to_middle, shadow.ground.forward);
 	on_corner = port_shadow_dot(to_corner, shadow.ground.forward);
@@ -2028,12 +2208,12 @@ static void port_shadow_darken(void)
 /* The volumes of objects are made by threads of their own, one to a volume, while the game goes on to the next object. The
    game's thread draws them in their order when all objects are through (port_shadow_works_draw), and helps with those that
    nobody has begun. HALO2_PORT_SHADOW_THREADS says how many threads; with 0 it makes each itself */
-enum { PORT_WORKS = 96, PORT_WORK_THREADS = 8, PORT_WORK_LOOKS = 20000, PORT_FILLS = 1024, PORT_FILL_MOST = 3000 };
+enum { PORT_WORKS = 256, PORT_WORK_THREADS = 8, PORT_WORK_LOOKS = 20000, PORT_FILLS = 1024, PORT_FILL_MOST = 3000 };
 static struct
 {
 	pthread_mutex_t lock;
 	pthread_cond_t more;
-	struct port_shadow_work *list[PORT_WORKS], *spare[PORT_WORKS + 1];
+	struct port_shadow_work *list[PORT_WORKS], *spare[PORT_WORKS + PORT_SHADOW_PIECES + 1];
 	unsigned given, taken;        /* those of the list that are ready to be made, and those that somebody has begun */
 	unsigned spare_count;
 	int sleepers, threads;        /* threads: -1 before the first */
@@ -2197,18 +2377,22 @@ int port_stencil_shadow_fill(struct port_shadow_fill const *fill, size_t corner_
 static unsigned port_shadow_works_waiting;
 static void port_shadow_works_draw(void);
 
-/* The object at hand is handed over, and another place taken for the next */
-static void port_shadow_work_give(void)
+static struct port_shadow_work *port_shadow_work_new(void)
+{
+	if (port_shadow_fills.through != port_shadow_fills.given)
+		port_stencil_shadow_fills_wait();
+	return port_shadow_works.spare_count ? port_shadow_works.spare[--port_shadow_works.spare_count] :
+		port_shadow_memory(NULL, 0, sizeof(struct port_shadow_work));
+}
+
+/* The volume at hand is handed over, and another place taken for the next. (NEXT: that place, or NULL for one to be found) */
+static void port_shadow_work_give(struct port_shadow_work *next)
 {
 	struct port_shadow_work *const work = port_shadow_at;
-	struct port_shadow_work *next;
 	work->done = work->made = 0;
 	work->soft_count = work->soft_order_count = work->skin_count = 0;
 	fegetenv(&work->rounding);
-	if (port_shadow_fills.through != port_shadow_fills.given)
-		port_stencil_shadow_fills_wait();
-	next = port_shadow_works.spare_count ? port_shadow_works.spare[--port_shadow_works.spare_count] : port_shadow_memory(NULL, 0, sizeof(*next));
-	if (!next)
+	if (!next && !(next = port_shadow_work_new()))
 	{
 		work->lost = 1;       /* (no shadow then) */
 		return;
@@ -2216,8 +2400,6 @@ static void port_shadow_work_give(void)
 	__atomic_store_n(&port_shadow_works.list[port_shadow_works.given % PORT_WORKS], work, __ATOMIC_RELEASE);
 	port_shadow_works_waiting++;
 	port_shadow_at = next;
-	port_shadow_empty();
-	shadow.ground.known = shadow.whole = 0;
 	if (!port_shadow_work_threads())
 	{
 		port_shadow_works.taken = ++port_shadow_works.given;
@@ -2228,8 +2410,13 @@ static void port_shadow_work_give(void)
 		__atomic_add_fetch(&port_shadow_works.given, 1, __ATOMIC_SEQ_CST);
 		port_shadow_work_wake();
 	}
-	if (port_shadow_works_waiting == PORT_WORKS - 1)
-		port_shadow_works_draw();
+}
+
+/* the pieces are left as they are, and their places free for others */
+static void port_shadow_pieces_leave(void)
+{
+	while (port_shadow_pieces.count)
+		port_shadow_works.spare[port_shadow_works.spare_count++] = port_shadow_pieces.list[--port_shadow_pieces.count].work;
 }
 
 int port_stencil_shadow_ready(int32_t const *mode, uint32_t const *view_flags)
@@ -2247,6 +2434,23 @@ int port_stencil_shadow_ready(int32_t const *mode, uint32_t const *view_flags)
 	}
 	else
 		port_shadow_empty();
+	{
+		struct port_shadow_work *const whole = port_shadow_at;
+		unsigned i;
+		for (i = 0; i < port_shadow_pieces.count; i++)
+		{
+			port_shadow_at = port_shadow_pieces.list[i].work;
+			if (shadow.triangle_count && !shadow.lost)
+			{
+				port_shadow_rows_keep();
+				port_shadow_keep();
+				ready = 1;
+			}
+		}
+		port_shadow_at = whole;
+		if (!ready)
+			port_shadow_pieces_leave();
+	}
 	/* (without a volume the object has no shadow: what would take it from the map is left out) */
 	passing.counted = 1;
 	return ready ? 1 : -1;
@@ -2262,6 +2466,7 @@ int port_stencil_shadow_clears(void)
 
 static int port_sun_step(void);
 static void port_sun_cast(void);
+static void port_sun_prepare(void);
 
 /* The volumes that wait, one after another */
 static void port_shadow_works_draw(void)
@@ -2269,6 +2474,7 @@ static void port_shadow_works_draw(void)
 	struct port_shadow_work *const at_hand = port_shadow_at, *work;
 	unsigned n, i;
 	/* (the volume at hand may have a scenery's or a light's state of its own already: it is left as it is) */
+	port_sun_prepare();
 	while ((work = port_shadow_works_waiting ? port_shadow_work_take() : NULL))
 		port_shadow_work_make(work);
 	if (!passing.waiting)
@@ -2344,8 +2550,33 @@ static void port_shadow_works_draw(void)
 
 void port_stencil_shadow_count(void)
 {
-	port_shadow_window_keep();
-	port_shadow_work_give();
+	/* (where the list is full, what it holds is drawn first) */
+	if (port_shadow_works_waiting + PORT_SHADOW_PIECES + 1 >= PORT_WORKS)
+		port_shadow_works_draw();
+	if (shadow.triangle_count && !shadow.lost)
+	{
+		port_shadow_window_keep();
+		port_shadow_work_give(NULL);
+	}
+	{
+		struct port_shadow_work *const next = port_shadow_at;
+		unsigned i;
+		for (i = 0; i < port_shadow_pieces.count; i++)
+		{
+			port_shadow_at = port_shadow_pieces.list[i].work;
+			if (shadow.triangle_count && !shadow.lost)
+			{
+				port_shadow_window_keep();
+				port_shadow_work_give(next);
+			}
+			else
+				port_shadow_works.spare[port_shadow_works.spare_count++] = port_shadow_at;
+		}
+		port_shadow_pieces.count = 0;
+		port_shadow_at = next;
+	}
+	port_shadow_empty();
+	shadow.ground.known = shadow.whole = 0;
 	passing.counted = 1;
 }
 
@@ -2369,6 +2600,7 @@ static struct
 	int32_t key;
 	float travel[3], asked_travel[3];
 	int made, asked;
+	float part;                   /* how much of the sun there is around the eye: how strong they are */
 } port_sun;
 
 /* HALO2_PORT_STENCIL_SUN_SIDE=painted: shadows go the way of the level's painted light, not away from the sun in the sky */
@@ -2383,8 +2615,9 @@ int __cdecl port_stencil_sun_painted(void)
 	return painted;
 }
 
-void port_stencil_shadow_sun(float const travel[3])
+void port_stencil_shadow_sun(float const travel[3], float part)
 {
+	port_sun.part = part;
 	memcpy(port_sun.asked_travel, travel, sizeof(port_sun.asked_travel));
 	port_sun.asked = 1;
 }
@@ -2507,40 +2740,38 @@ static int port_sun_step(void)
 		char const *const v = getenv("HALO2_PORT_STENCIL_SUN");        /* 0 is none, 1 as dark as an object's */
 		strength = v ? fminf(fmaxf((float)atof(v), 0.0f), 1.0f) : PORT_SUN_STRENGTH;
 	}
-	return (int)(strength * PORT_SHADOW_STEPS + 0.5f);
+	return (int)(strength * port_sun.part * PORT_SHADOW_STEPS + 0.5f);
 }
 
 /* The pieces that the view can see the shadow of, into the count of the stencil */
-static void port_sun_cast_at(void);
-static void port_sun_cast(void)
+enum { PORT_SUN_WORKS = 1024 };
+static struct { struct port_shadow_work *list[PORT_SUN_WORKS]; unsigned count, room; int ready; } port_sun_works;
+static void port_sun_prepare_in(struct port_shadow_work *first);
+/* They are worked out while the volumes of the objects are still being made */
+static void port_sun_prepare(void)
 {
-	static struct port_shadow_work own;
+	static struct port_shadow_work first;
 	struct port_shadow_work *const before = port_shadow_at;
-	port_shadow_at = &own;
-	port_sun_cast_at();
+	if (!port_sun.asked || port_sun_works.ready)
+		return;
+	port_sun_works.count = 0;
+	port_sun_works.ready = 1;
+	if (!port_sun_step() || !port_level.whole || !port_level.count)
+		return;
+	if (port_shadow_fills.through != port_shadow_fills.given)
+		port_stencil_shadow_fills_wait();
+	port_shadow_at = &first;
+	port_sun_prepare_in(&first);
 	port_shadow_at = before;
 }
 
-static void port_sun_cast_at(void)
+static void port_sun_prepare_in(struct port_shadow_work *first)
 {
 	float eye[3];
 	unsigned n, i, k;
-	int step, seen;
-	step = port_sun_step();
-	port_sun.asked = 0;
-	if (!step || !port_level.whole || !port_level.count)
-		return;
+	int seen;
 	if (!port_sun.made || port_sun.key != port_level.key || memcmp(port_sun.travel, port_sun.asked_travel, sizeof(port_sun.travel)))
 		port_sun_make();
-	if (!port_sun.count)
-		return;
-	if (passing.waiting && passing.waiting_step != step)
-		port_shadow_step_end();
-	if (!passing.waiting)
-	{
-		port_shadow_part_empty(passing.step_part.low, passing.step_part.high);
-		port_shadow_part_empty(passing.all_part.low, passing.all_part.high);
-	}
 	port_shadow_window_keep();
 	port_shadow_rows_keep();
 	seen = port_shadow_eye(eye);
@@ -2559,7 +2790,15 @@ static void port_sun_cast_at(void)
 		}
 		if (past & PORT_PAST_ALL)
 			continue;
-		port_shadow_empty();
+		if (port_sun_works.count == PORT_SUN_WORKS || (port_sun_works.count == port_sun_works.room &&
+			!(port_sun_works.list[port_sun_works.room] = port_shadow_memory(NULL, 0, sizeof(**port_sun_works.list)))))
+			break;
+		port_sun_works.room += port_sun_works.count == port_sun_works.room;
+		port_shadow_at = port_sun_works.list[port_sun_works.count];
+		shadow.window = first->window;
+		shadow.guard = first->guard;
+		memcpy(shadow.constants, first->constants, sizeof(shadow.constants));
+		shadow.lost = 0;
 		if (!port_shadow_room((void **)&shadow.vertices, &shadow.vertex_room, piece->vertices, sizeof(*shadow.vertices)) ||
 			!port_shadow_room((void **)&shadow.order, &shadow.order_room, 3 * piece->orders, sizeof(*shadow.order)) ||
 			!port_shadow_room((void **)&shadow.marks, &shadow.mark_room, piece->vertices, sizeof(*shadow.marks)))
@@ -2575,9 +2814,35 @@ static void port_sun_cast_at(void)
 		shadow.outside = !inside;
 		shadow.close_up = 0;
 		port_shadow_sides();
+		port_sun_works.count++;
+		port_shadow_at = first;
+	}
+}
+
+static void port_sun_cast(void)
+{
+	struct port_shadow_work *const before = port_shadow_at;
+	int const step = port_sun_step();
+	unsigned n;
+	port_sun_prepare();
+	port_sun.asked = port_sun_works.ready = 0;
+	if (!port_sun_works.count)
+		return;
+	if (passing.waiting && passing.waiting_step != step)
+		port_shadow_step_end();
+	if (!passing.waiting)
+	{
+		port_shadow_part_empty(passing.step_part.low, passing.step_part.high);
+		port_shadow_part_empty(passing.all_part.low, passing.all_part.high);
+	}
+	port_shadow_fills.open = 1;
+	for (n = 0; n < port_sun_works.count; n++)
+	{
+		port_shadow_at = port_sun_works.list[n];
 		port_shadow_volume_draw(PORT_SHADOW_COUNT_BITS);
 	}
-	port_shadow_empty();
+	port_shadow_fills.open = 0;
+	port_shadow_at = before;
 	passing.step_part.low[0] = passing.step_part.low[1] = passing.all_part.low[0] = passing.all_part.low[1] = -16.0f;
 	passing.step_part.high[0] = passing.step_part.high[1] = passing.all_part.high[0] = passing.all_part.high[1] = 2048.0f;
 	passing.waiting_step = step;
@@ -2749,13 +3014,14 @@ void port_stencil_shadow_light_end(void)
 /* The shadows of a view's objects begin, and the next of them */
 void port_stencil_shadow_objects(void)
 {
-	kept.triangle_count = kept.object_count = 0;
+	kept.object_count = 0;
 }
 
 void port_stencil_shadow_object(int32_t object, float strength, int seen, int kind)
 {
 	float const part = strength;
 	kept.object = object;
+	port_shadow_pieces.name = port_shadow_pieces.first = 0;
 	shadow.unseen = !seen;
 	shadow.scenery = (kind & 1) != 0;
 	shadow.keeps_dark_side = (kind & 2) != 0;
