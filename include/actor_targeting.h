@@ -14,7 +14,10 @@ union vector3f;
    minimum-speed arc. For a falling projectile, range sets the requested flight time scale.
    The solver can use it to lower the launch speed. For other shots on foot, use the
    actor's horizontal position and the supplied origin's height.
-   Flight time is in seconds and speed in world units per second. */
+   Flight time is in seconds and speed in world units per second.
+   For an arc, distance_out gives launch speed times flight time. Straight aim gives
+   the distance from the firing point to the target.
+   is_linear_out is false whenever the ballistic solver runs, even if it aims straight. */
 bool __fastcall actor_aim_weapon_barrel(
 	long actor_index, long weapon_index, short barrel_index, point3f const *origin, point3f const *target,
 	bool high_arc, vector3f *direction, real *flight_time_out, real *distance_out,
@@ -23,7 +26,9 @@ bool __fastcall actor_aim_weapon_barrel(
 /* Return true if the solver accepts the grenade's launch direction and speed.
    Straight aim succeeds even at zero speed. A fallback direction alone does not count as success.
    Try speed in world units per second. On failure, retry just above the minimum speed if it
-   is positive and below speed. time_scale can be NULL. Supplying velocity requires speed_out.
+   is positive and below speed. A positive time_scale multiplies the flight time of the
+   minimum-speed arc. The solver can lower the launch speed to meet that time.
+   Pass NULL for no time adjustment. Supplying velocity requires speed_out.
    On success, flight time is in seconds and the optional velocity uses the solved speed.
    The optional gravity is zero for the linear solver. The ballistic solver keeps the
    projectile's gravity even if it aims straight. */

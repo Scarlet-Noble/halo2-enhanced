@@ -63,8 +63,9 @@ void bitstream_write_buffer(s_bitstream *stream, void const *source, long bits);
    leaves later bytes alone. Check for overflow before using the result. */
 void bitstream_read_buffer(s_bitstream *stream, void *destination, long bits);
 
-/* Whether the data has a bit at this position. end is the number of its bits. The console lets the first bit past the
-   end through and takes it from the next byte. The PC version does not. */
+/* Returns true if the reader takes a bit from the buffer at this position. end is the number of
+   bits in the data. The console also accepts the first bit past the end and reads it from the
+   next byte. The PC version rejects it. */
 #if GAME_BUILD
 #define STREAM_HOLDS_BIT(position, end) ((position) < (end))
 #else
@@ -114,7 +115,8 @@ inline void stream_save_position(s_bitstream *stream)
 }
 
 /* Writes the low bits of a value in the given number of bits (bitstream_write_number_checked).
-   If the value does not fit, the function formats a warning and discards it. */
+   If the value does not fit, the function formats and discards a warning. It still writes the
+   low bits. */
 inline void stream_write_checked(s_bitstream *stream, dword value, long bits)
 {
 	if (bits < k_stream_dword_bits && value >= (dword)(1 << bits))

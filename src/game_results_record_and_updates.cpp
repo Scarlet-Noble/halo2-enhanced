@@ -481,8 +481,9 @@ byte game_results_update_decode(s_bitstream *stream, void *results)
 		}
 	}
 
-	// Check each counter against its range. After a check fails, the decoder
-	// still reads the group flags but skips the remaining counter lists.
+		// Check each counter against its range. After a check fails, the decoder
+		// finishes reading that list but skips later lists without consuming their bits.
+		// It can then read counter data as flags. The update fails in either case.
 	for (i = 0; i < (long)k_results_slot_count; i++)
 	{
 		s_counter_group_update *group = &update->groups[i];
@@ -1031,8 +1032,9 @@ static inline s_player_datum *machine_player_try_get(long index)
 	return 0;
 }
 
-// Notes which machine each player is on, removes the machines without players and adds those that are
-// missing.
+// Updates each player's machine index and adds missing machines.
+// Frees machine slots that no active results record references. A vacant player slot can still
+// have an active results record that keeps its machine in the table.
 // @retail 0x199310
 void game_results_update_player_machines(byte *results_from_valid)
 {
@@ -1698,7 +1700,8 @@ void game_results_start(void)
 						entry->standing = k_no_result_standing;
 						entry->score = 0;
 						memset(entry->identity, 0, sizeof(entry->identity));
-						// Write the level through the first of the team's three rows of four shorts to match the original's code.
+						// Both writes below set entry->matchmaking_level. They use the first of the team's
+						// three rows of four shorts to match the original's code.
 						long row = team * (long)k_rows_per_team;
 						entry->matchmaking_rating = NONE;
 						((short (*)[k_team_row_columns])g_game_results.teams)[row][k_team_level_column] = NONE;

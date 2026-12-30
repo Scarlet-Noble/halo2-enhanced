@@ -1,4 +1,5 @@
-/* Distance and aim determine how urgently another machine needs an update about an entity or a point. */
+/* Rates how much an entity or a point matters to the players on another machine.
+   These players are the observers. Each supplies a viewpoint, a direction of aim and a zoom level. */
 
 #ifndef SIMULATION_RELEVANCE_H
 #define SIMULATION_RELEVANCE_H
@@ -12,7 +13,7 @@ union point3f;
    Otherwise the nearest object and observer set a score that falls linearly to zero at
    maximum_distance in world units. With no observers the score is zero.
    If any zoomed observer aims close enough to a biped or vehicle, the score has a minimum even beyond
-   maximum_distance. Each aim test at zoom level one or two replaces the previous minimum.
+   maximum_distance. Each aim test at the first zoom setting (0) or the second (1) replaces the previous minimum.
    The last such test supplies the minimum even if that observer misses the aim threshold.
    If supplied, exact reports only an entity match. */
 real __fastcall simulation_entities_get_relevance(

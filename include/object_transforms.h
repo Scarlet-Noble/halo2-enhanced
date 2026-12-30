@@ -88,8 +88,10 @@ short __stdcall objects_search_by_radius(
 	long mask, dword type_mask, void const *location, point3f const *position, real radius, long *objects,
 	short maximum_count);
 
-/* Blends animations into the selected node orientations. An object function supplies a named value
-   that selects a frame (zero for first, one for last) or weights a repeating animation.
+/* Blends animations into the selected node orientations. The orientations array holds one
+   real_quaternion_transform per node, with rotation, position and scale relative to its parent.
+   An object function supplies a named value that selects a frame (zero for first, one for last)
+   or weights a repeating animation.
    node_mask holds the address of a bit vector that selects the nodes. Zero selects all nodes. */
 void __stdcall object_apply_function_animations(
 	long object_index, s_render_model_default_nodes *render_model, s_animation_state *state, long node_mask,
@@ -100,8 +102,9 @@ void __stdcall object_apply_function_animations(
    to the bits of the nodes to update. Does nothing without stored orientations, a model or a render model. */
 void __fastcall object_orientations_from_matrices(long object_index, long node_mask);
 
-/* Applies a velocity change and a spin to the physics bodies of the object's root, the outermost object it is
-   attached to. Both objects need physics components. Either vector may be NULL.
+/* Applies a velocity change and a spin to the physics bodies of the object's root. The root is the outermost
+   object it is attached to, or the object itself if unattached. Both the object and its root need physics
+   components. Either vector may be NULL.
    For an attached object whose acceleration scale exceeds 0.001, both vectors are multiplied by the root's
    acceleration scale divided by the object's acceleration scale.
    The resulting velocity change times the body's mass is the impulse. It acts at the world point, or through

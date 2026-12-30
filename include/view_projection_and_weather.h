@@ -33,10 +33,11 @@ void __fastcall lens_flares_submit_for_view(bool enabled);
 bool __fastcall render_camera_get_clip_bounds(s_render_camera_viewport const *view, real *clip_bounds);
 
 /* Builds a camera from a placement and sets its near and far clipping distances.
-   Multiplies the placement's vertical field of view and its scale by 0.785. With both grid arguments, the factor is
-   0.5 for twice the screen aspect ratio or 0.8 for half. Without a placement, uses the origin, the default horizontal
-   field of view converted to a vertical angle and a scale of 1.
-   Clears the crop and leaves the offset settings alone. */
+   Multiplies the placement's vertical field of view and field of view ratio by 0.785.
+   The ratio is the horizontal field of view divided by the default angle.
+   With both grid arguments, the factor is 0.5 for twice the screen aspect ratio or 0.8 for half.
+   Without a placement, uses the origin, the default horizontal field of view converted to a vertical
+   angle and a scale of 1. Clears the crop and leaves the offset settings alone. */
 void __fastcall view_camera_from_placement(
 	s_view_camera_fields *view, s_camera_placement const *source, s_view_grid_point const *cell_extent,
 	s_view_grid_point const *grid_size);
@@ -74,7 +75,8 @@ void __fastcall split_screen_place_view(
 void __fastcall view_compute_projection_matrices(
 	s_view_camera_fields const *view, box2f const *clip, byte *projection_buffer);
 
-/* Requests resources for clusters in an expanded view from the given camera transform.
+/* Requests resources for the regions of the level visible from the given camera transform.
+   The search includes clusters (regions of the level) just outside the normal view.
    Temporarily releases the physics scratch pool if it shares the visibility buffer. */
 void __fastcall camera_request_visible_resources(transform4x3f const *matrix);
 
@@ -83,7 +85,9 @@ void __fastcall camera_request_visible_resources(transform4x3f const *matrix);
    Skips a fog tag of zero or NONE. */
 void __fastcall layered_fog_update(void);
 
-/* Updates this player's share of an s_weather_particle_volume in a box ahead of the camera and always returns true.
+/* Updates this player's share of the weather particles in a box ahead of the camera and always returns true.
+   state points to an s_weather_particle_volume. definition points to the s_weather_definition
+   that supplies its wind and portal fade distance. Both records are in weather_particles.h.
    If the geometry is unavailable, only elapsed time advances.
    portal_distance is the distance in world units to the nearest portal plane that leads straight from the camera's
    cluster to a visible cluster with this weather. It is -1 if the camera's cluster has this weather itself.

@@ -346,8 +346,9 @@ bool __fastcall network_session_initialize(
 	c_network_game_session *session, long owner_index, s_network_observer *observer,
 	s_network_session_list *session_list, long session_kind, long key_index, void *out_of_band_sender);
 
-/* Starts joining another session and returns true once the join starts. The peer still needs the host's
-   first roster and settings. The attempt closes any local copy of the destination session first.
+/* Starts joining another session and returns true when the peer enters the joining state.
+   The peer still needs the host's first roster and settings.
+   The attempt closes any local copy of the destination session first.
    Joining needs secure addresses. With uses_local_addresses set, the host's address cannot be found and the
    join fails. Each player supplies an XUID, playlist level and rating. Missing levels and ratings are NONE.
    The request takes up to MAXIMUM_PLAYERS_PER_SESSION players and optional s_matchmaking_join_details.
@@ -372,10 +373,10 @@ bool __stdcall network_session_host(
 /* Admits a machine and returns true if it gets a roster slot and channel or keeps them on an early retry.
    The host can also reserve places by XUID and playlist level for its party. Admission can succeed even
    if some reservations fail. The timeout is in milliseconds or NONE for no expiry.
-   The host refuses a returning machine whose roster entry has no channel. An exact duplicate during the
-   initial wait for properties succeeds with the existing channel. Any other returning machine loses its old
-   roster entry before the host tries to attach a new channel. Only failure writes an e_join_refusal
-   to refusal_reason. */
+   The host refuses a returning machine whose roster entry has no channel. During the grace period,
+   a machine with the same full identity keeps its channel if its properties have yet to arrive.
+   The rest of the request can differ. Otherwise the host removes the old roster entry before trying
+   to attach a new channel. Only failure writes an e_join_refusal to refusal_reason. */
 bool __stdcall network_session_admit_machine(
 	c_network_game_session *session, const s_session_member_identity *identity, long player_count,
 	const XUID *identities, const long *hopper_levels, bool reserves_places, long reservation_timeout,

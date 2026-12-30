@@ -121,7 +121,8 @@ struct s_firing_position_search_context
 
 	byte type; /* Low byte of the short in s_firing_position_request and s_firing_position_search. */
 	byte unknown01[3];
-	/* Repositioning distances share storage with the settings for seeking a lost target. */
+	/* Retreat and repositioning use the same distance settings.
+	   These share storage with the settings for seeking a lost target. */
 	union
 	{
 		struct
@@ -232,7 +233,9 @@ struct s_firing_position_search_context
 	bool restricts_default_areas;
 	byte unknown69d;
 	short area_type_mask;
-	long flight_point_cache; /* First four bytes of the request's s_flight_point_list. Pass its address for the list. */
+	long flight_point_cache; /* First four bytes of the request's s_flight_point_list.
+	   Pass this field's address for the list only when the context occupies
+	   a full s_firing_position_request. The rest of the list extends past this field. */
 };
 CHECK_OFFSET(s_firing_position_search_context, cover_markers, 0x64);
 CHECK_OFFSET(s_firing_position_search_context, has_weapon_aim_offset, 0x5fc);
@@ -246,8 +249,9 @@ CHECK_OFFSET(s_firing_position_search_context, target_cluster_index, 0x660);
 CHECK_OFFSET(s_firing_position_search_context, prop_ref_index, 0x664);
 CHECK_OFFSET(s_firing_position_search_context, area_type_mask, 0x69e);
 
-/* With a candidate, a rule returns whether it remains valid. Without one, the rule adds
-   its maximum bonus to remaining_score_bonus or returns false to prevent an early stop. */
+/* Applies a final scoring rule and returns true if the candidate remains valid.
+   With no candidate, true means the rule permits an early stop. The rule then adds
+   its maximum possible bonus to remaining_score_bonus. False prevents an early stop. */
 typedef bool (__stdcall *firing_position_evaluate_proc)(
 	long actor_index, s_firing_position_search_context *context, s_firing_position_candidate *position);
 

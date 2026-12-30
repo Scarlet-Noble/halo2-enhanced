@@ -137,9 +137,10 @@ enum
 	k_ctf_default_on = 2
 };
 
-/* The weapon sets, values of map_pickup_palette. game_engine_apply_weapon_set replaces the weapons that lie on the map
-   by those of the set. _variant_map_pickups (0) keeps them. The comments tell which weapons a set leaves, by their
-   slots in the list of the multiplayer globals (_listed_weapon_* in multiplayer_starting_weapons.h). */
+/* The weapon sets are the choices for map_pickup_palette. game_engine_apply_weapon_set replaces or removes
+   weapons on the map only if they appear in the multiplayer globals list. _variant_map_pickups (0) keeps
+   every weapon. The comments identify the weapons each set leaves by their slots in that list
+   (_listed_weapon_* in multiplayer_starting_weapons.h). */
 enum e_weapon_set_choice
 {
 	_weapon_set_none = 1,
@@ -163,7 +164,10 @@ enum e_weapon_set_choice
 	k_random_weapon_set = 19                     /* one of 2 to 18, the same throughout a game */
 };
 
-/* The settings of capture the flag (engine type 1) and assault (9). Times are in seconds. */
+/* Capture the Flag (engine type 1) and Assault (9) share these settings. Times are in seconds.
+   For the team's own flag, marker modes 0, 1 and 2 mean dropped, always and away from home.
+   For an enemy bomb, they mean always, dropped and armed. Mode 3 hides these markers.
+   Both games default to the dropped item rule. */
 struct s_game_variant_flag_settings
 {
 	dword flags;                /* 8 bits */
@@ -176,7 +180,8 @@ struct s_game_variant_flag_settings
 	short bomb_fuse_time;       /* 0..15 (assault) */
 };
 
-/* The settings of oddball (engine type 3). */
+/* Oddball (engine type 3) defaults to marker mode 0, which marks loose balls and enemy carriers.
+   Mode 1 marks only loose balls. Modes 2 and 3 suppress these ball markers. */
 struct s_game_variant_ball_settings
 {
 	dword flags;                /* 3 bits */

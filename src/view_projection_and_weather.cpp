@@ -160,8 +160,9 @@ struct s_render_camera_viewport : s_camera_storage
 {
 };
 
-// Writes the left, right, bottom and top edges of the view in clip space and always returns true.
-// The height of safe_area spans -1 to 1 vertically. The viewport aspect sets the horizontal scale.
+// Writes the left, right, bottom and top edges of the rectangle that the projection shows on screen.
+// Always returns true. These coordinates are in clip space, with the origin at the center of safe_area.
+// The bottom and top of safe_area are at -1 and 1. The viewport aspect sets the horizontal scale.
 // Cropped and offset views and all views in the main menu scenario set the detail override.
 // This favors more detailed materials and textures.
 // @retail 0x2f970
@@ -659,11 +660,11 @@ void camera_request_visible_resources(transform4x3f const *matrix)
 		havok_scratch_pool_initialize();
 }
 
-/* The layered fog as one view sees it. Four evenly spaced sheets take turns passing the camera.
-   ring indexes the nearest sheet. phase measures travel as a fraction of the spacing between sheets,
-   from 0 to 1. points holds the texture offsets. angle accumulates the rotation of the textures
-   as the camera turns, scaled by heading_scale. The wind gets a new target direction and speed
-   once duration seconds have passed since changed_time. */
+/* The layered fog as one view sees it. Four evenly spaced sheets cycle between the near and far bounds.
+   ring indexes the nearest sheet. phase measures its distance from the near bound as a fraction
+   of the spacing between sheets, from 0 to 1. points holds the texture offsets.
+   angle accumulates the rotation of the textures as the camera turns, scaled by heading_scale.
+   The wind gets a new target direction and speed once duration seconds have passed since changed_time. */
 struct s_layered_fog_state
 {
 	bool initialized;
@@ -733,7 +734,7 @@ static __forceinline dword weather_random_next_word(dword *seed)
 	return *seed >> (long)k_random_result_shift;
 }
 
-// Uses the game's seed and scales the result to the range 0 through 1.
+// Returns a random number from 0 through 1, including both endpoints. Advances the game's shared seed.
 static __forceinline real weather_random_unit_real(void)
 {
 	return (real)weather_random_next_word(&g_random_seeds->seed) * (1.0f / k_random_word_maximum_real);
@@ -1080,8 +1081,8 @@ static inline void transform_point(transform4x3f const *matrix, point3f const *p
 // Updates the weather particles ahead of the camera and always returns true.
 // If the particle block is unavailable, only elapsed time advances.
 // Particles wrap at the edges of the box. Those inside the camera exclusion radius or a nearby
-// exclusion volume go out of use. New particles start around the camera at age zero and become
-// visible once their age is positive.
+// exclusion volume go out of use. New particles start around the camera at age zero.
+// The renderer draws only particles whose age is positive. Their opacity can still be zero.
 // state and definition are cast at each use: with typed locals the original compiler makes other code.
 // @retail 0x38450
 bool __stdcall weather_particles_update(byte *state, byte const *definition, real portal_distance)
@@ -1114,7 +1115,8 @@ bool __stdcall weather_particles_update(byte *state, byte const *definition, rea
 		real radius = MAX(MAX(((s_weather_particle_volume *)state)->extent.width,
 			((s_weather_particle_volume *)state)->extent.height), ((s_weather_particle_volume *)state)->extent.depth);
 
-		// Keep only exclusion volumes close enough to overlap the particle box.
+		// Keep exclusion volumes whose spheres overlap a sphere centered on the camera.
+		// Its radius is the largest dimension of the particle box.
 		s_sphere_plane_volume *nearby[k_nearby_weather_volume_limit];
 		if (structure->weather_exclusion_count > 0)
 		{

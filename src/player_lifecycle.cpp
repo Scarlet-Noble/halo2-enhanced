@@ -1699,8 +1699,9 @@ void players_swap_slots(long first_slot_index, long second_slot_index)
 	}
 }
 
-// Replaces the list of up to 16 machines. Players follow their machine's address to its new index, and the
-// players of machines that are gone leave the game.
+// Replaces the machine list and updates each player's machine index by matching addresses.
+// The caller supplies all 16 addresses. Each set bit in valid_mask selects a machine.
+// Players whose machines disappear leave the game.
 // @retail 0x14c630
 void players_set_machines(dword valid_mask, s_machine_address const *addresses)
 {
@@ -1950,8 +1951,9 @@ void __stdcall player_initialize_from_record(long player_index, bool initial_spa
 		++shot;
 	} while (--count);
 
-	// The settings take effect before the player gets local controls. The session's record keeps them in the
-	// same layout from the name to the rating.
+	// The settings take effect before the player gets local controls. The fields from name through
+	// hopper_rating form one s_player_settings_block. The simulation calls this same block
+	// s_player_creation_record::settings in simulation_player_updates.cpp.
 	player_set_configuration(player_index, (s_player_settings_block const *)record->name);
 	if (player->machine_index != NONE &&
 		player->machine_index == ((s_players_globals *)g_local_player_assignments)->local_machine_index)
@@ -2062,8 +2064,9 @@ static __forceinline long player_round_ticks(real value)
 // Applies one tick of player input to the unit and updates the action in place.
 // Handles interactions, reloading, leaving a vehicle, power-ups, melee attacks and grenades.
 // Counts sprint time on foot outside multiplayer. While either weapon tracks a target, the player
-// remembers the last target for five seconds after losing aim. When neither weapon tracks a target,
-// the player forgets it immediately.
+// saves the target and marker when a target exists and k_aim_requires_target is clear.
+// Otherwise the saved pair expires after more than five seconds. When neither weapon tracks
+// a target, the player forgets the pair immediately.
 // @retail 0x14f820
 void __stdcall player_perform_action_requests(long player_index, long unit_index, s_player_action *action)
 {
@@ -2794,7 +2797,7 @@ void __stdcall players_update_spawns_and_actions(byte const *input)
 		}
 		else if (g_current_game->game_type == _game_state_campaign && g_current_game->simulation_mode != _simulation_distributed_client)
 		{
-			// A first spawn with a kept unit must wait until the cutscene ends.
+			// In the port, a first spawn with a kept unit waits until the cutscene ends.
 			PORT_CONTINUE_IF((flags & k_player_initial_spawn_flag) && player->kept_unit_index != NONE && cutscene_is_playing());
 			if (flags & k_player_initial_spawn_flag)
 				player_spawn_unit(index);
@@ -2913,7 +2916,8 @@ void __stdcall players_update_spawns_and_actions(byte const *input)
 		}
 		else if (player->user_index != NONE)
 		{
-			// Wait for release before accepting another request to boot the betrayer.
+			// Allow another boot request when the Use button's held flag is clear.
+			// The button can still be down before it reaches the hold threshold.
 			long betrayer_index;
 			if (game_engine_has_betrayal_prompt(index, &betrayer_index) && player_can_boot_betrayer(index))
 			{

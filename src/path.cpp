@@ -106,8 +106,9 @@ CHECK_SIZE(s_path_input_view, sizeof(s_path_source));
 CHECK_OFFSET(s_path_input_view, point, offsetof(s_path_source, point));
 CHECK_OFFSET(s_path_input_view, repeller_point, offsetof(s_path_source, repeller_point));
 
-// The goal of the search as path_set_destination writes it into s_path_search_state. Without one the search only
-// records costs, which path_estimate_distance reads later.
+// The goal of the search as path_set_destination writes it into s_path_search_state.
+// Without a goal the search still records routes and costs. path_estimate_distance
+// uses them to estimate the distance and initial direction to a target.
 struct s_path_destination_view
 {
 	byte unknown00[0x54];
@@ -117,8 +118,10 @@ struct s_path_destination_view
 	real destination_radius;
 };
 
-/* A node of the search: a sector, the point where the path enters it and the costs so far. The table is
-   hashed by sector. The parent and child indices refer to search nodes.
+/* A search node records a sector, the point where the path enters it and the costs so far.
+   The table is hashed by sector. The parent and child indices refer to search nodes.
+   depth is the index of this node's step in the reconstructed route. A move with separate
+   start and end points advances it by two.
    s_path_node_heap_view in path.h begins at heap_index instead. */
 struct s_path_node_key_view
 {
@@ -177,7 +180,8 @@ struct s_path_link_view
 // Records the fallback point for a route that misses the goal sector. With a positive goal radius,
 // the search keeps the nearest entry it finds, starting with the origin. With a zero radius it keeps
 // the origin until it reaches the goal sector. distance is the remaining distance to the goal.
-// estimated_cost includes both the cost to reach this node and the remaining distance.
+// estimated_cost is the cost to reach the fallback plus its remaining distance to the goal.
+// Reaching the goal sector replaces the node, point and distance but leaves this estimate unchanged.
 struct s_path_closest_view
 {
 	byte unknown00[0x90];
@@ -253,8 +257,9 @@ void path_source_assign_origin(s_path_source *source, s_path_node_position const
 	source->start_sector_index = sector_index;
 }
 
-// Sets the repeller, a point that routes keep away from. Inside its radius a segment costs up to 1 + weight
-// times its length. The last parameter also makes the repeller an obstacle to steer around.
+// Sets the repeller, a point that routes keep away from. Inside its radius the search multiplies
+// the segment length by up to 1 + weight before adding any link penalty.
+// Setting avoids_repeller also makes the repeller an obstacle to steer around.
 // @retail 0x2705c0
 void path_source_configure_influence(s_path_source *source, point3f const *point,
 	real radius, long object_index, real weight, bool avoids_repeller)
@@ -1152,8 +1157,8 @@ PRIVATE bool path_expand_open_nodes(s_path_search_state *state)
 				path_heap_sift_up(state, child->heap_index);
 			}
 
-			// Only a goal with a radius has a fallback, the entry nearest to the goal so far. Without a radius the start
-			// stays the closest node, which then sets the cost cutoff above.
+			// A positive goal radius lets a nearer entry replace the start as the fallback.
+			// With a zero radius the start stays the closest node and sets the cost cutoff above.
 			if (destination->destination_valid)
 			{
 				s_path_node_position entry_point = child->entry_point;

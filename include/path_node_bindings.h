@@ -16,7 +16,9 @@ union vector3f;
 
 enum { k_path_node_binding_count = 100 };
 
-/* Each of the 100 entries in g_path_node_bindings identifies the object and node that path points follow.
+/* Each active entry in g_path_node_bindings identifies the object and node that path points follow.
+   An entry is unused when object_index is NONE. Rebuilding the table clears only that field
+   in each of the 100 entries before filling the active ones.
    vertical_axis selects the node axis that becomes z in pathfinding coordinates. projection_side selects
    the order of the other two axes. */
 struct s_path_node_binding
@@ -40,8 +42,8 @@ bool __fastcall path_bind_object_nodes(s_path_object_sector_table *table, long o
    collision model key selects the node. A key of NONE skips the lookup. */
 short __fastcall path_get_object_node_binding_index(long object_index, long bsp_key);
 
-/* Returns the index in g_path_node_bindings of the object node that a sector moves with, or NONE for a
-   sector that belongs to no object. */
+/* Returns the index in g_path_node_bindings of the node that a sector moves with, or NONE if no binding
+   is found. A sector can belong to an object that has no node bindings. */
 short __fastcall path_get_sector_binding_index(long sector_index);
 
 /* Converts a path point to world space and returns true if the conversion succeeds or the binding is NONE.

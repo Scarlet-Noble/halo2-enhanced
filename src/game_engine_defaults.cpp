@@ -353,7 +353,8 @@ bool c_game_engine::teams_are_hostile(short team, short other_team)
 	return team != other_team;
 }
 
-// Gives the event to announce for a kill; the default has none.
+// Returns NONE to keep the usual kill announcement.
+// A game mode can return a different event to replace it.
 // @retail 0x24dd90
 long c_game_engine::get_kill_event(long attacker_index, long victim_index, bool kill_uncredited)
 {
@@ -382,7 +383,8 @@ long c_game_engine::get_player_status_message(long player_index, byte *allow_ove
 	return NONE;
 }
 
-// Sets the sent state of a player to its first values: a speed factor of 1, no last betrayer and all else 0.
+// Initializes the player state sent to clients. The speed factor is 1, no betrayer is recorded
+// and all other fields are zero.
 // @retail 0x24de50
 void c_game_engine::initialize_player_state(long player_slot, long state_size, s_player_update *state)
 {
@@ -391,7 +393,8 @@ void c_game_engine::initialize_player_state(long player_slot, long state_size, s
 	state->betrayer_slot_index = NONE;
 }
 
-// Sets the sent state of the match to its first values: all 0, and no designator given to a team.
+// Initializes the match state sent to clients. No base has a team assigned.
+// All other fields are zero.
 // @retail 0x24e320
 void c_game_engine::initialize_shared_settings(s_engine_settings *settings)
 {

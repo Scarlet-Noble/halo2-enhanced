@@ -174,7 +174,7 @@ struct s_actor_looking_view
 	bool is_moving;
 	bool movement_aiming_valid;
 	byte unknown5d2[0x5ec - 0x5d2];
-	vector3f waypoint_delta;
+	vector3f path_direction; // Vector to the waypoint or the direction supplied by a direct move.
 	vector3f movement_aiming_direction;
 	byte unknown604[0x684 - 0x604];
 	short override_priority;
@@ -243,9 +243,9 @@ bool actor_is_aiming_at_target(long actor_index)
 	return result;
 }
 
-// Returns true if an explicit gaze request names the target or matches its prop reference.
-// Default gaze uses the aim test at k_alert_fast_notice or above. Neither test requires
-// the actor to have a current target.
+// Returns true if an explicit gaze request names the target or its prop, or if default gaze
+// passes the aim test at k_alert_fast_notice or above. The aim test calls actor_is_aiming_at_target.
+// Neither test requires a current target or checks the final gaze direction.
 // @retail 0x298bc0
 bool actor_is_looking_at_target(long actor_index)
 {
@@ -325,8 +325,9 @@ PRIVATE bool actor_direction_is_within_cone(real cosine, vector3f const *referen
 }
 
 // Scores how much a prop draws the actor's attention.
-// A body scores more in its first seven seconds. The first part of the score is dropped for the actor's own
-// vehicle and for anyone in it, but also when both are on foot, since neither has a vehicle then.
+// A body scores more for the first seven seconds that the actor records it as dead.
+// The first part of the score is dropped for the actor's own vehicle and for anyone in it,
+// but also when both are on foot, since neither has a vehicle then.
 // @retail 0x296600
 real actor_score_prop_interest(long actor_index, long prop_ref_index)
 {
@@ -345,8 +346,8 @@ real actor_score_prop_interest(long actor_index, long prop_ref_index)
 	{
 		if (state->has_depleted_body)
 		{
-			short ticks_since_death = state->depleted_body_ticks;
-			interest = k_recent_body_seconds > (real)ticks_since_death * g_game_time_globals->seconds_per_tick
+			short depleted_body_ticks = state->depleted_body_ticks;
+			interest = k_recent_body_seconds > (real)depleted_body_ticks * g_game_time_globals->seconds_per_tick
 				? k_recent_body_interest : k_old_body_interest;
 		}
 		else
@@ -673,11 +674,11 @@ bool actor_resolve_direction(long actor_index, s_actor_direction_specification *
 	{
 		if (!actor->is_moving)
 			goto done;
-		*direction = actor->waypoint_delta;
+		*direction = actor->path_direction;
 		// On foot at alert activity, use the next leg within one unit of an intermediate waypoint.
 		if (actor_is_following_path(actor_index) && actor->vehicle_index == NONE &&
 			actor->activity_mode == _activity_alert && actor->route.index < actor->route.count - 1 &&
-			magnitude3d(&actor->waypoint_delta) < k_next_leg_distance)
+			magnitude3d(&actor->path_direction) < k_next_leg_distance)
 		{
 			s_actor_look_path const *route = &actor->route;
 			path_point_vector_between(&route->points[route->index].node,
@@ -841,8 +842,9 @@ done:
 	return result;
 }
 
-// Updates the aim the actor keeps while moving. Losing the path resets the aim mode for an aim along
-// the path but leaves the saved movement aim unchanged.
+// Saves an aim direction for steering when the actor aims on the move or aims to fire.
+// If the actor aims along a path that ends, it resets the aim mode to default and leaves
+// the saved direction and its validity flag unchanged.
 // @retail 0x296580
 void actor_update_movement_aim(long actor_index)
 {
@@ -1158,7 +1160,7 @@ PRIVATE bool actor_update_idle_direction(long actor_index, bool looking, bool us
 // Chooses aim and gaze for the unit. For aim, cover, firing, an eligible override and the aiming mode take
 // precedence in that order. An out-of-cone aim normally falls back to reference_vector. While peeking,
 // the actor keeps an aim outside the cone for requested aim, aim while moving and aim to fire.
-// It can ask to leave the pose instead.
+// It also asks to leave the pose if the animation allows a new action.
 // @retail 0x298370
 void actor_update_looking(long actor_index)
 {

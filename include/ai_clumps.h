@@ -1,5 +1,7 @@
 /* Nearby actors on the same team form a clump and share a list of props, the objects they know about.
-   Each actor tracks what it has noticed through its own prop references, as space permits. */
+   Each actor tracks what it has noticed through its own prop references, as space permits.
+   The clump also keeps a common alert state and decides when members may announce
+   enemy sightings, searches and renewed contact with a target. */
 
 #ifndef AI_CLUMPS_H
 #define AI_CLUMPS_H
@@ -79,6 +81,8 @@ struct s_clump
 	byte unknown31[3];
 	long last_enemy_sighting_time; /* Game tick, or NONE before the first sighting. */
 	long last_player_contact_time; /* Game tick used to postpone cleanup, or NONE before first contact. */
+	/* Requests a cleanup check. Scripts can withdraw a member's eligibility without
+	   clearing this flag, so clump_cull_marked_actors checks each member again. */
 	bool has_marked_actors;
 	byte unknown3d;
 	union
@@ -113,7 +117,8 @@ struct s_iterator
 	long next; /* NONE at the end. */
 };
 
-/* Return the shared prop index for object_index in this clump, or NONE. */
+/* Return the index of the shared prop whose object index equals object_index, or NONE.
+   A prop for another creature in the same swarm does not match. */
 long clump_find_object_prop(long clump_index, long object_index);
 
 /* Start at the first member. clump_advance_member_walk returns each actor in turn. */
@@ -180,8 +185,9 @@ long __fastcall clump_ensure_actor_prop_reference(long object_index, long actor_
    It drops other references and gets missing ones as space allows. */
 void __fastcall clump_enroll_member(long clump_index, long actor_index);
 
-/* Removes props for the deleted object. If another creature in its swarm remains, that creature replaces
-   it in the prop and its references. Props and tracking records forget a deleted vehicle. */
+/* Removes props for an object being deleted. Call while the object record still exists.
+   If another creature in its swarm remains, that creature replaces it in the prop and its references.
+   Props and tracking records forget a deleted vehicle. */
 void __fastcall clump_on_object_deleted(long object_index);
 
 #endif

@@ -366,8 +366,9 @@ bool __stdcall scenery_create(long scenery_index, void *placement, bool *out_of_
 }
 
 // Removes the scenery from the surface lookup table, waking neighboring bodies first when
-// the BSP shape collection is present. Each call, even a repeated one, also makes every Havok tree agent
-// search for overlapping children again instead of reusing what its last search found.
+// the BSP shape collection is present. A Havok tree agent finds the child shapes in a collision tree
+// that overlap another shape's search box. Every call, even a repeated one, disables reuse of the
+// last search results for all tree agents. They search again on their next collision check.
 // @retail 0x10a250
 void __stdcall scenery_unregister(long scenery_index)
 {
@@ -448,8 +449,9 @@ CHECK_SIZE(s_scenery_collision_permutation, 0x14);
 CHECK_SIZE(s_scenery_collision_region, 0xc);
 CHECK_OFFSET(s_scenery_collision_model_view, regions, 0x20);
 
-// Tells whether a piece of scenery adds surfaces to the level's collision shape. It has to be in a cluster and
-// supplies them through its physics model or through the collision BSPs of its collision model.
+// Returns true if a piece of scenery adds surfaces to the level's collision shape.
+// The scenery must be in a cluster. It supplies surfaces through its physics model
+// or through the collision trees (BSPs) of its collision model.
 // @retail 0x10a520
 bool scenery_has_collision_surfaces(long object_index)
 {

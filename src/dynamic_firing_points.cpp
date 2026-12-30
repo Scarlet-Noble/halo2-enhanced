@@ -93,7 +93,7 @@ void dynamic_firing_points_set_owner(long actor_index, long owner_index)
 		if (actor->location_record_index != NONE)
 			dynamic_firing_points_detach_actor(actor_index);
 		actor->location_record_owner_index = owner_index;
-		actor->location_record_update_count = 0;
+		actor->location_record_failed_update_ticks = 0;
 	}
 }
 
@@ -322,8 +322,9 @@ s_firing_position_definition_view *__stdcall dynamic_firing_points_get_entry(s_r
 	return result;
 }
 
-// Returns true if the object exists, the actor is close enough and the root object passes the speed test
-// or ignore_speed skips that test. Distance is measured from the root object's bounds center.
+// Returns true if the actor is close enough to the root object's bounds center and either
+// the root moves slowly enough or ignore_speed is set.
+// NONE returns false. Any other object index must name a live object.
 // An actor already using the set can skip the speed test.
 // @retail 0x26df40
 bool dynamic_firing_points_can_attach(long actor_index, long object_index, bool ignore_speed)
@@ -401,7 +402,7 @@ bool dynamic_firing_points_add_marker(long record_index, s_path_node_position co
 			position.x = g_real_math_up3d->i * k_marker_cluster_probe_height + position.x;
 			position.y = g_real_math_up3d->j * k_marker_cluster_probe_height + position.y;
 			position.z = g_real_math_up3d->k * k_marker_cluster_probe_height + position.z;
-			long leaf_index = bsp3d_find_leaf((s_bsp3d *)g_structure_collision_bsp, 0, &position);
+			long leaf_index = bsp3d_find_leaf((s_bsp3d *)g_structure_collision_bsp, 0 /* root */, &position);
 			if (leaf_index == NONE)
 				goto done;
 			// Both cluster lookups read the leaf's cluster_index as an unsigned word before testing entry->cluster_index.
@@ -534,7 +535,7 @@ long dynamic_firing_points_generate_rings(long object_index)
 					point.x = up->i * k_ring_cluster_probe_height + contact.x;
 					point.y = up->j * k_ring_cluster_probe_height + contact.y;
 					point.z = up->k * k_ring_cluster_probe_height + contact.z;
-					long leaf_index = bsp3d_find_leaf((s_bsp3d *)g_structure_collision_bsp, 0, &point);
+					long leaf_index = bsp3d_find_leaf((s_bsp3d *)g_structure_collision_bsp, 0 /* root */, &point);
 					if (leaf_index != NONE)
 						entry->cluster_index = (word)g_loaded_level_section->leaves[leaf_index].cluster_index;
 
@@ -579,7 +580,7 @@ void __stdcall dynamic_firing_points_update_actor(long actor_index)
 		if (valid)
 		{
 			long record_index = actor->location_record_index;
-			actor->location_record_update_count = 0;
+			actor->location_record_failed_update_ticks = 0;
 			if (record_index == NONE)
 			{
 				record_index = dynamic_firing_points_find(actor->location_record_owner_index,
@@ -608,8 +609,8 @@ failure:
 			dynamic_firing_points_detach_actor(actor_index);
 		// A failed allocation or validity check starts the count at one. Only failed attachment
 		// tests let it grow past five seconds.
-		++actor->location_record_update_count;
-		if ((real)actor->location_record_update_count * g_game_time_globals->seconds_per_tick >
+		++actor->location_record_failed_update_ticks;
+		if ((real)actor->location_record_failed_update_ticks * g_game_time_globals->seconds_per_tick >
 			k_dynamic_attach_failure_timeout_seconds)
 		{
 			dynamic_firing_points_set_owner(actor_index, NONE);

@@ -47,6 +47,7 @@
 #include "unit_animation_layers.h"
 #include "unit_animation_control.h"
 #include "unit_actions.h"
+#include "animation_state.h"
 #include "unit_animation_access.h"
 #include "projectiles.h"
 #include "view_projection_and_weather.h"
@@ -83,7 +84,6 @@ enum
 	_impulse_blend_short = 1,
 	_impulse_blend_long = 2,
 	_perch_variant_2 = 2,
-	k_pose_start_lookup_flags = 3,
 	_unit_mode_ignores_facing = 0x6000084,
 	_animation_mode_retreat = 0x4000089
 };
@@ -230,7 +230,8 @@ bool actor_choose_evasion_direction(point2f const *heading, long actor_index, re
 			if (actor->is_moving)
 			{
 				vector2f left = { 0.0f - heading->y, heading->x };
-				real side = dot_product2d((vector2f const *)&actor->path_direction, &left);
+				// The dot product takes the horizontal point as a vector.
+				real side = dot_product2d((vector2f const *)&actor->path_direction.xy, &left);
 				if (side > k_minimum_steering_component)
 				{
 					selected = _evade_left;
@@ -604,7 +605,9 @@ real actor_get_vertical_exit_height(long unit_index)
 	real result = k_default_vertical_exit_height;
 	transform4x3f matrix;
 
-	if (unit_animation_get_start_matrix(unit_index, _animation_mode_vertical, _animation_exit_vertical, k_pose_start_lookup_flags, &matrix, false))
+	// For the starting pose, lookup flag 1 is unused. Flag 2 lets the search fall back to idle.
+	if (unit_animation_get_start_matrix(unit_index, _animation_mode_vertical, _animation_exit_vertical,
+		k_animation_set_is_unused_flag | k_animation_set_tries_default_set_flag, &matrix, false))
 		result = 0.0f - matrix.position.z;
 	return result;
 }
@@ -824,10 +827,14 @@ bool actor_can_jump_to_point(long actor_index, point3f const *origin, point3f co
 		NULL, NULL, NULL, NULL, NULL);
 }
 
-/* Return true if a high jump arc reaches the target and a perched unit accepts any required leap request.
+/* Return true if the solver finds a launch direction and a perched unit accepts any required leap request.
+   Ask for the high arc. The solver can also aim straight at the target. In that case it
+   leaves the minimum speed and both launch speed components untouched.
    Prefer a second solution at minimum speed plus 0.03 when forced or when the minimum is below
    1.25 times the given speed. Perched units (pose 5) leap by request.
-   Normal movement handles low jumps. Higher jumps save a launch velocity.
+   Normal movement handles low jumps. The lowest jump bit prevents a saved launch
+   even when the jump is forced. Otherwise, a unit off a perch saves a launch velocity
+   only if the chosen speed exceeds 1.2 times the lowest jump speed.
    Passing minimum by address matches the original's code. */
 static __forceinline bool actor_try_ballistic_launch(s_actor_view *actor, point3f const *target, real speed, bool force,
 	bool uses_lowest_jump, real *minimum)
@@ -902,7 +909,8 @@ static __forceinline bool actor_try_ballistic_launch(s_actor_view *actor, point3
 	return result;
 }
 
-// Return true if a jump arc reaches the target and the unit accepts any required leap from a perch.
+// Return true if the solver finds a launch direction and the unit accepts any required leap from a perch.
+// The solver can give a jump arc or aim straight at the target.
 // The lowest jump class on the link sets the initial speed, up to the character's limit.
 // A forced jump or one without a mask starts at the character's own speed.
 // Low jumps can succeed without queuing a jump.
@@ -966,8 +974,8 @@ bool actor_try_jump_to_point(long actor_index, signed char const *jump_mask, poi
 // A rejected exit request still counts as reaching the waypoint.
 // A perch request leaves the flag unchanged. The unit can still move up or down this tick.
 // @retail 0x1f5ab0
-void __stdcall actor_update_vertical_movement(long actor_index, vector3f const *input, vector3f *facing_out,
-	short *movement_axis_out, vector3f *movement_out, bool *has_reached_waypoint)
+void __stdcall actor_update_vertical_movement(long actor_index, vector3f const *path_direction,
+	vector3f *facing_out, short *movement_axis_out, vector3f *movement_out, bool *has_reached_waypoint)
 {
 	s_actor_view *actor = actor_get(actor_index);
 	real distance = k_unmeasured_path_distance;
@@ -1005,7 +1013,7 @@ void __stdcall actor_update_vertical_movement(long actor_index, vector3f const *
 		}
 
 		// Face along the surface direction or retain the unit's heading.
-		vector3f direction = *input;
+		vector3f direction = *path_direction;
 		if (vector3f_normalize_get_length(&direction) == 0.0f)
 			direction = *g_real_math_up3d;
 		if (surface)
@@ -1092,10 +1100,11 @@ done:
 		*movement_out = movement;
 }
 
-/* Returns the vehicle's speed multiplier along the path. The goal and velocity scales multiply
-   the smallest limit from facing, turning, approach and following. ignore_facing skips both facing
-   and velocity adjustments. A nonzero pass-through speed replaces the usual approach limit at
-   the destination for a pass-through goal. */
+/* Return the speed multiplier for a vehicle or flying unit along the path.
+   Multiply the smallest limit from facing, turning, approach and following by the goal
+   and velocity scales. ignore_facing skips both facing and velocity adjustments.
+   A nonzero pass-through speed replaces the usual approach limit at the destination
+   for a pass-through goal. */
 // @retail 0x1f9e70
 real actor_get_path_speed_scale(long actor_index, long object_index, point2f const *position,
 	vector2f const *path_direction, vector2f const *requested_facing, vector2f const *current_facing,
@@ -1180,8 +1189,8 @@ real actor_get_path_speed_scale(long actor_index, long object_index, point2f con
 		{
 			// Closing speed uses only horizontal velocity. The dot product takes
 			// a vector2f, while velocity.xy is a point2f.
-			real closing = dot_product2d((vector2f const *)&object->velocity, path_direction) -
-				dot_product2d(path_direction, (vector2f const *)&other->velocity);
+			real closing = dot_product2d((vector2f const *)&object->velocity.xy, path_direction) -
+				dot_product2d(path_direction, (vector2f const *)&other->velocity.xy);
 			if (closing > 0.0f)
 			{
 				real fraction = (settings->slowdown_radius - gap) / settings->slowdown_radius;
@@ -1222,14 +1231,16 @@ bool __stdcall actor_try_obstacle_transition(long actor_index, short obstacle_ac
 	switch (obstacle_action)
 	{
 	case _obstacle_climb:
-		if (!unit_animation_get_start_matrix(actor->unit_index, _animation_climb, _animation_enter, k_pose_start_lookup_flags, &animation, false) ||
+		if (!unit_animation_get_start_matrix(actor->unit_index, _animation_climb, _animation_enter,
+			k_animation_set_is_unused_flag | k_animation_set_tries_default_set_flag, &animation, false) ||
 			!path_choose_climb_marker(actor_index, object_index, character->radius, &marker, &target))
 			goto failed;
 		minimum_alignment = k_climb_alignment;
 		break;
 
 	case _obstacle_vault:
-		if (!unit_animation_get_start_matrix(actor->unit_index, _animation_vault, _animation_enter, k_pose_start_lookup_flags, &animation, false) ||
+		if (!unit_animation_get_start_matrix(actor->unit_index, _animation_vault, _animation_enter,
+			k_animation_set_is_unused_flag | k_animation_set_tries_default_set_flag, &animation, false) ||
 			!path_choose_vault_marker(actor_index, object_index, character->radius, &marker, &target))
 			goto failed;
 		minimum_alignment = k_vault_alignment;
@@ -1374,11 +1385,14 @@ PRIVATE inline real movement_normalize2d(point2f *direction)
 	return length;
 }
 
-// Return the angle in radians that changes the heading toward the waypoint to the heading
-// toward an adjusted approach point. A left turn gives a negative angle.
+// Return the steering correction in radians for the approach to a waypoint.
+// Measure the angle between the headings to the waypoint and to the adjusted approach point.
+// Give it a negative sign if the outgoing heading turns left from the heading to the waypoint.
 // At the destination (type 0), use the final facing to place the turn center.
 // At an earlier waypoint (type 1), use the heading of the next segment.
-// A blocked approach or a forward distance of at most 0.11 turn radii to the adjusted point gives zero.
+// Return zero if the adjusted point is at most 0.11 turn radii ahead.
+// If the actor has a starting sector, also return zero when the obstacle trace blocks the approach.
+// Without a starting sector, skip the obstacle trace.
 // @retail 0x1f99d0
 real actor_get_turn_adjustment(long actor_index, long object_index, short turn_type, point2f const *target,
 	point2f const *origin, point2f const *outgoing_direction, s_obstacle_list const *obstacles)

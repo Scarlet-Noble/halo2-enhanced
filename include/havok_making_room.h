@@ -11,8 +11,10 @@
 
 extern long g_havok_world_entity_count;
 
-/* A copy of another machine's object is only built anew when it is sent away. That makes no room, and its new bodies come
-   back to the same place: hence is_running, and a limit for attempts after which the world is as full as before. */
+/* Evicting a copy of an object controlled by another machine rebuilds it with fixed motion.
+   Its new bodies go back into the same world. Inserting them can start another attempt to make room.
+   is_running prevents that nested attempt. The rebuild limit stops repeated attempts that leave
+   the world as full as before. */
 class c_havok_making_room
 {
 public:
@@ -21,10 +23,11 @@ public:
 
 	bool is_nested() const { return was_running; }
 
-	/* Record the entity count before each attempt with begin_attempt.
-	   is_stuck returns true on the 32nd attempt that sends something away but leaves the entity count
-	   unchanged or higher. Call it only after an attempt that sends something away.
-	   A decrease does not reset the count of attempts. */
+	/* Record the entity count with begin_attempt before each eviction attempt.
+	   Call is_stuck only when havok_evict_object returns true. This includes rebuilding
+	   a client copy with fixed motion.
+	   is_stuck returns true on the 32nd such attempt that leaves the entity count
+	   unchanged or higher. A decrease does not reset the count of these attempts. */
 	void begin_attempt() { count_before = g_havok_world_entity_count; }
 	bool is_stuck()
 	{

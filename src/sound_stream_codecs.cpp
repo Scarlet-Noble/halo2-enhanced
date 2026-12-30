@@ -101,6 +101,8 @@ void c_wma_codec::release_decoder()
 }
 
 // Allocates the two packets of the WMA codec and marks both as free.
+// The caller must pass a view of a complete c_wma_codec. The packet status words follow
+// the last field of s_sound_wma_codec_view.
 // @retail 0x2ae1d0
 void sound_wma_allocate_packets(s_sound_wma_codec_view *codec_view)
 {
@@ -324,7 +326,8 @@ void sound_stream_release_chunk(s_sound_stream *stream, s_sound_chunk *chunk)
 }
 
 // Sets up a stream and returns true if the device creates it.
-// Attaches the codec before creation and sets headroom even if creation fails. WMA decodes to stereo.
+// Attaches the codec before creation. Sets the stream's headroom, its margin against clipping,
+// to zero even if creation fails. WMA decodes to stereo.
 // @retail 0x2ae660
 bool sound_stream_create(s_sound_stream *stream, c_sound_stream_codec *codec, DSSTREAMDESC *description, short channel_type)
 {
@@ -363,7 +366,7 @@ static inline void sound_stream_halt(s_sound_stream *stream)
 	}
 }
 
-// Clears the stream's chunk counts and halts playback only in the no-chunks state.
+// Clears both chunk counts in every state. Halts playback only in the no-chunks state.
 // The driver calls sound_driver_channel_halt first to stop playback and release the chunks.
 // Clearing the counts alone releases no locks.
 // @retail 0x2ae6f0

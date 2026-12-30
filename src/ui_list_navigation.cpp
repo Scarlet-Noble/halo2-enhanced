@@ -50,8 +50,9 @@ void c_ui_item_list::attach_items()
 	}
 }
 
-/* Assigns widget IDs and fills the rows with the first records. Unless the list already contains
-   the focus, the first row takes it. The list's focus handlers are called only if that row has a record. */
+/* Assigns widget IDs and fills the rows with the first records. If focus is outside the list,
+   the list requests focus for its first row. It calls the list's focus handlers if that row has
+   a record, even if the window rejects the focus request. */
 // @retail 0x24bb9c
 void c_ui_item_list::initialize()
 {
@@ -124,7 +125,8 @@ long c_ui_item_list::get_intro_delay()
 	return animation_delay_time;
 }
 
-/* Gives the focus to a widget, then to its first child that can take it, and so on down the tree. */
+/* Requests focus for a widget, then for its first child whose type allows focus, and so on down the tree.
+   The search continues even if the window rejects a request. */
 // @retail 0x22eb8c
 void c_ui_widget::focus_first_child(c_ui_widget *widget)
 {
@@ -142,8 +144,9 @@ void c_ui_widget::focus_first_child(c_ui_widget *widget)
 	}
 }
 
-/* Moves focus forward to the next widget that can take it, wrapping from the last sibling to the first.
-   This widget or one of its siblings must be able to take focus. Otherwise the search never ends. */
+/* Requests focus for the next sibling whose type allows focus, wrapping from the last sibling to the first.
+   The search stops even if the window rejects the request.
+   This widget or one of its siblings must have a type that allows focus. Otherwise the search never ends. */
 // @retail 0x22ebc3
 void c_ui_widget::focus_next_sibling()
 {
@@ -160,8 +163,9 @@ void c_ui_widget::focus_next_sibling()
 	}
 }
 
-/* Moves focus backward to the previous widget that can take it, wrapping from the first sibling to the last.
-   This widget or one of its siblings must be able to take focus. Otherwise the search never ends. */
+/* Requests focus for the previous sibling whose type allows focus, wrapping from the first sibling to the last.
+   The search stops even if the window rejects the request.
+   This widget or one of its siblings must have a type that allows focus. Otherwise the search never ends. */
 // @retail 0x22ec1b
 void c_ui_widget::focus_previous_sibling()
 {
@@ -291,7 +295,8 @@ long c_ui_widget::get_screen_window_slot()
 	return k_window_channel_shared_window;
 }
 
-/* Passes focus to the first row and notifies the focus handlers if that row has a record. */
+/* Requests focus for the first row. If that row has a record, the list notifies its focus handlers
+   even if the window rejects the request. */
 // @retail 0x24c09d
 void c_ui_item_list::on_focus()
 {

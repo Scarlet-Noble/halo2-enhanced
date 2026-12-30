@@ -82,12 +82,10 @@ enum
 {
 	_creature_dies_on_shield_bit = 4,
 	_creature_attaches_on_hit_bit = 5,
-	_creature_physics_follows_surfaces_bit = 3,
 	k_creature_physics_flying_bit = 4,
 	k_force_velocity_update = 1,
 	k_maximum_contact_ticks = 0xfe,
-	k_campaign_use_default_team = 0,
-	_biped_physics_none = 0
+	k_campaign_use_default_team = 0
 };
 
 enum
@@ -131,6 +129,7 @@ void creature_mark_pushed(long object_index)
 	flags->was_pushed = true;
 }
 
+// Sets or clears just the creature state bits selected by mask.
 PRIVATE __forceinline void creature_flags_set(s_creature_flags *flags, word mask, bool enabled)
 {
 	if (enabled)
@@ -332,7 +331,7 @@ void creature_apply_impulse(long object_index, vector3f const *impulse)
 	velocity.j = impulse->j + velocity_before_impulse.j;
 	velocity.k = impulse->k + velocity_before_impulse.k;
 	if (TEST_FIELD_BIT(object->body_depleted) ||
-		(bool)((definition->physics.flags >> _creature_physics_follows_surfaces_bit) & 1) ||
+		(bool)((definition->physics.flags >> k_character_physics_follows_surfaces_bit) & 1) ||
 		object->mode == _biped_physics_flying)
 	{
 		vector3f axis;
@@ -356,6 +355,7 @@ void creature_apply_impulse(long object_index, vector3f const *impulse)
 	}
 }
 
+// Tests for a forward, backward or sideways step.
 PRIVATE __forceinline bool animation_name_is_directional_move(long name)
 {
 	return name == _animation_move_forward || name == _animation_move_back ||
@@ -637,9 +637,10 @@ bool creature_animation_update(long object_index, s_creature_animation_request *
 
 // Creates the creature and returns true if it has animation storage and any required controller block.
 // Initializes physics, controls, team and animation and allocates any swarm or flock data.
-// Only a failure to allocate the controller block sets *failed.
+// *out_of_memory reports a memory shortage. Only a failure to allocate the controller block sets it.
+// Missing animation storage returns false without changing *out_of_memory.
 // @retail 0x118510
-bool __stdcall creature_create(long object_index, s_object_placement_data const *placement, bool *failed)
+bool __stdcall creature_create(long object_index, s_object_placement_data const *placement, bool *out_of_memory)
 {
 	s_creature_datum *creature = CREATURE_GET(object_index);
 	s_creature_definition *definition =
@@ -652,6 +653,7 @@ bool __stdcall creature_create(long object_index, s_object_placement_data const 
 	// The physics header shares the creature's mode, object_index, carrier_object_index
 	// and settled_carrier_index fields. Walkers start airborne until ground contact settles.
 	s_character_motion_header *physics = (s_character_motion_header *)creature->physics;
+	// This form stands to match the original's code.
 	physics->carrier_object_index = NONE;
 	physics->settled_carrier_index = NONE;
 	physics->object_index = object_index;
@@ -695,7 +697,7 @@ bool __stdcall creature_create(long object_index, s_object_placement_data const 
 				k_animation_set_tries_default_set_flag);
 		}
 		else
-			*failed = true;
+			*out_of_memory = true;
 	}
 	return result;
 }
@@ -782,7 +784,7 @@ void __stdcall creature_late_update(long object_index)
 			creature_flags_set(&creature->flags, k_creature_contact_airborne_flag, (bool)(result.flags & k_contact_airborne));
 			if (TEST_FIELD_BIT(creature->flags.is_airborne))
 			{
-				real threshold_scale = (bool)((physics_definition->flags >> _creature_physics_follows_surfaces_bit) & 1) ?
+				real threshold_scale = (bool)((physics_definition->flags >> k_character_physics_follows_surfaces_bit) & 1) ?
 					k_creature_long_contact_delay_scale : 1.0f;
 				if (creature->ground_ticks * g_game_time_globals->seconds_per_tick >
 					threshold_scale * k_creature_contact_delay_seconds)
@@ -790,7 +792,7 @@ void __stdcall creature_late_update(long object_index)
 			}
 			else
 			{
-				real threshold_scale = (bool)((physics_definition->flags >> _creature_physics_follows_surfaces_bit) & 1) ?
+				real threshold_scale = (bool)((physics_definition->flags >> k_character_physics_follows_surfaces_bit) & 1) ?
 					k_creature_long_contact_delay_scale : 1.0f;
 				if (was_launched || CREATURE_FIELD(byte, airborne_ticks) * g_game_time_globals->seconds_per_tick >
 					threshold_scale * k_creature_contact_delay_seconds)
@@ -1077,11 +1079,12 @@ enum
 	k_scenario_creature_placements_offset = 0x368,
 	k_scenario_creature_palette_offset = 0x370,
 	k_scenario_creature_placement_size = 0x34,
-	k_creature_callback_count = 29,
-	k_creature_type_count = 2
+	k_creature_callback_count = (offsetof(s_object_type_definition, type_hierarchy) -
+		offsetof(s_object_type_definition, callbacks_before_create)) / sizeof(void *)
 };
 
-/* The type list starts with the base object type and ends with the creature type. */
+/* The type hierarchy starts with the base object type and ends with the creature type.
+   The remaining entries are NULL. next links the definitions in g_object_type_list. */
 struct s_creature_type_definition_view
 {
 	char const *name;
@@ -1091,12 +1094,13 @@ struct s_creature_type_definition_view
 	short scenario_palette_offset;
 	short scenario_datum_size;
 	void *functions[k_creature_callback_count];
-	void *types[k_creature_type_count];
-	byte unknown8c[0xc8 - 0x8c];
+	void *type_hierarchy[k_object_type_hierarchy_size];
+	s_object_type_definition *next;
 };
 
 CHECK_SIZE(s_creature_type_definition_view, 0xc8);
-CHECK_OFFSET(s_creature_type_definition_view, types, 0x84);
+CHECK_OFFSET(s_creature_type_definition_view, type_hierarchy, 0x84);
+CHECK_OFFSET(s_creature_type_definition_view, next, 0xc4);
 
 s_creature_type_definition_view g_object_type_creature =
 {

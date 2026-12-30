@@ -74,8 +74,9 @@ class c_network_message_type_table;
 struct s_network_stream_header;
 
 /* The head slot holds sequence number last_retired + 1. The window includes newest,
-   so equal bounds mean the window is empty. Link connections read the bounds through
-   s_network_stream_header in link_connection.h. */
+   so equal bounds mean the window is empty. For the outgoing fragment window,
+   link connections read the bounds through s_network_stream_header in link_connection.h.
+   The acknowledgement stream has its own layout for its two windows. */
 struct s_sequence_window
 {
 	bool valid;
@@ -88,7 +89,8 @@ struct s_sequence_window
 	long count;  /* includes gaps between arrivals */
 };
 
-/* The message stream holds each outgoing fragment until delivery. */
+/* The message stream frees outgoing fragments in order. A delivered fragment stays
+   in the window until all earlier fragments have been delivered. */
 struct s_stream_message
 {
 	byte flags;                     /* e_stream_message_flags */
@@ -119,8 +121,12 @@ struct s_sent_packet
 };
 
 /* The connection calls these methods through c_connection_client. It reserves space for
-   every stream before asking any of them to write to the shared packet. The connection uses
-   s_network_stream_header for the fields common to both stream pools. */
+   every stream before asking any of them to write to the shared packet.
+   reserve_bits returns the number of bits this stream requests. The connection passes
+   that number to write_packet as stream_bits. reserved_bits covers the later clients
+   and the padding flag. A true result from write_packet means the client defers data
+   to another packet. The connection uses s_network_stream_header for the fields
+   common to both stream pools. */
 class c_network_stream
 {
 public:
@@ -165,7 +171,8 @@ public:
 
 	/* Write queued fragments to a numbered packet and return true if a fragment does not fit.
 	   The writer rolls back a fragment if it would leave too little room for the end marker
-	   and reserved_bits for the other streams. Set has_error if even the first one fails to fit.
+	   and reserved_bits. Those bits cover the later clients and the padding flag.
+	   Set has_error if even the first fragment fails to fit.
 	   An unnumbered packet carries no fragments and returns false. */
 	virtual bool write_packet(long identifier, s_bitstream *stream, long stream_bits, long reserved_bits);
 

@@ -423,8 +423,9 @@ long window_manager_away_from_main_menu(void)
 void online_team_get_details(long task_index, XUID const *team, XONLINE_TEAM *details);
 void online_team_member_get_details(long task_index, XUID const *member_user_id, XONLINE_TEAM_MEMBER *member);
 
-/* Reads the details of the selected player's first clan and starts listing its members as soon as the
-   first results arrive. The clan lookup then closes even if more results could follow. */
+/* Reads the details of the selected player's first clan and starts listing its members.
+   When the first results arrive, both steps require a signed-in controller that is not a guest.
+   The clan lookup then closes even if no such controller remains or more results could follow. */
 // @retail 0x1495aa
 void window_manager_update_team_task(void)
 {
@@ -534,9 +535,9 @@ void window_manager_update_online(void)
 	}
 }
 
-/* Handles a button in the campaign. Start opens the shared pause screen if the controller has a user in the network
-   session. Another open screen or a cutscene prevents that. Y closes the menus and opens the online menu if that
-   can open. */
+/* Handles Start and Y in the campaign. Start opens the shared pause screen if the controller has a user
+   in the network session. A current or queued screen in any window or a cutscene prevents that.
+   Y closes the menus and opens the online menu if it can open. */
 // @retail 0x149366
 void window_manager_handle_campaign_event(s_widget_event const *event)
 {
@@ -576,9 +577,9 @@ void window_manager_handle_campaign_event(s_widget_event const *event)
 	}
 }
 
-/* Handles a button in multiplayer. Start opens the pause screen in the controller's own window if the controller has a
-   user in the network session. A screen in any window or a simulation waiting to run prevents that. Y works as in
-   the campaign. */
+/* Handles Start and Y in multiplayer. Start opens the pause screen in the controller's own window if the
+   controller has a user in the network session. A current or queued screen in any window or a simulation
+   waiting to run prevents that. Y works as in the campaign. */
 // @retail 0x1493ef
 void window_manager_handle_multiplayer_event(s_widget_event const *event)
 {

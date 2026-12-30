@@ -110,8 +110,8 @@ struct s_sensor_object
 	long gunner_index;
 };
 
-// The fields of an object's tag that the sensor reads. Creatures and units store their blip size at
-// different places in it.
+// An object's tag holds its definition. These are the fields the sensor reads from that definition.
+// Creatures and units store their blip size at different places in it.
 struct s_sensor_definition
 {
 	byte unknown00[0xbc];
@@ -731,10 +731,10 @@ void motion_sensor_render(long local_player_index, short const *origin)
 	}
 }
 
-// Returns true if the nonplayer list contains an enemy vehicle with a boarding seat that passes the
-// distance, speed and direction tests. Its world position must be less than 4 units from the player's
-// unit and its speed below 1.5 units per second. The direction from the unit's bounds center to the
-// vehicle's bounds center must be more than 30 degrees from the unit's forward direction.
+// Returns true if the nonplayer list contains an enemy vehicle that passes the distance, speed and
+// direction tests and has at least one boarding seat. The vehicle's world position must be less than
+// 4 units from the player's unit and its speed below 1.5 units per second. The direction from the unit's
+// bounds center to the vehicle's bounds center must be more than 30 degrees from the unit's forward direction.
 // @retail 0x1a2965
 bool motion_sensor_enemy_vehicle_outside_front_cone(long local_player_index)
 {

@@ -64,9 +64,6 @@ enum
 {
 	k_movement_suppress_aim_flag = 2,
 	k_movement_jump_to_goal_flag = 8,
-	k_path_marker_vault_mask = 3,
-	k_path_marker_climb_mask = 0x1800,
-	k_path_marker_leap_mask = 0xe0,
 	k_obstacle_transition_mask = k_path_marker_vault_mask | k_path_marker_climb_mask,
 	k_minimum_obstacle_jump_bit = 1,
 	_weave_second_half = 1,
@@ -937,8 +934,9 @@ void __stdcall actor_update_biped_movement(long actor_index, vector3f const *pat
 	*movement_out = throttle;
 	bool maneuver_handled = actor_approach_perch(actor_index, facing_out, axis_out);
 
-	/* Entering the destination sector counts as reaching a jump point. For a ledge, accepting the
-	   climb or jump request already counts as reaching it. */
+	/* Entering the destination sector counts as reaching a jump point. A ledge counts as reached
+	   when the unit accepts the climb request or the jump test succeeds. A low jump can pass
+	   that test without queuing a jump. */
 	s_movement_actor *current = (s_movement_actor *)actor_get(actor_index);
 	if (current->control.path.has_valid_path && current->control.path.route_status == k_route_following && !movement_actor_unit_busy(actor) &&
 		!maneuver_handled && step->type != NONE)
@@ -949,7 +947,8 @@ void __stdcall actor_update_biped_movement(long actor_index, vector3f const *pat
 		if (step->surface_index != NONE && pathfinding)
 			surface = (s_path_surface_link_view *)pathfinding->surfaces + step->surface_index;
 
-		bool jump_accepted = false;
+		// The step can proceed if the jump test passes or the actor prepares a fallback jump.
+		bool jump_step_ready = false;
 		switch (step->type)
 		{
 		case _path_surface_jump:
@@ -1005,9 +1004,11 @@ void __stdcall actor_update_biped_movement(long actor_index, vector3f const *pat
 				}
 			}
 
-			// Only a jump within one coordinate frame can fall back to the default launch speed.
-			jump_accepted = actor_try_jump_to_point(actor_index, surface ? &surface->jump_type_mask : NULL, &target, !crosses_coordinate_frames);
-			if (jump_accepted)
+			// Fall back to the default launch speed if the jump test fails, unless the link
+			// crosses coordinate frames. A step without a surface also allows the fallback.
+			jump_step_ready = actor_try_jump_to_point(actor_index, surface ? &surface->jump_type_mask : NULL,
+				&target, !crosses_coordinate_frames);
+			if (jump_step_ready)
 			{
 				*movement_out = *g_real_math_forward3d;
 			}
@@ -1019,7 +1020,7 @@ void __stdcall actor_update_biped_movement(long actor_index, vector3f const *pat
 			else
 			{
 				actor_path_jump_pending(&actor->orders.jump, &travel_direction.xy, k_default_jump_speed);
-				jump_accepted = true;
+				jump_step_ready = true;
 			}
 			break;
 		}
@@ -1066,7 +1067,7 @@ void __stdcall actor_update_biped_movement(long actor_index, vector3f const *pat
 		}
 
 		/* Save the landing surface for actor_approach_perch before leaving the ground. */
-		if (jump_accepted && step->type == _path_step_perch && !actor->input.unit.is_airborne)
+		if (jump_step_ready && step->type == _path_step_perch && !actor->input.unit.is_airborne)
 		{
 			s_pathfinding_node const *node = &pathfinding->nodes[step->sector_index];
 			s_collision_test_result collision;

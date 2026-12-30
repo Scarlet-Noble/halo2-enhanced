@@ -47,6 +47,7 @@ enum e_push_buffer_primitive
 	_push_buffer_triangles = 2,
 	_push_buffer_quads = 3,
 	_push_buffer_triangle_strip = 4,
+	k_push_buffer_primitive_count,
 };
 
 /* A layout number followed by pairs of vertex attributes and formats. */
@@ -106,7 +107,9 @@ bool __fastcall render_device_configure(s_render_device_settings const *settings
    Creation failure returns false. */
 __declspec(noinline) bool render_device_show_blank_frame();
 
-/* Releases the targets, the transparent queue, the font bitmap, the caches and the device. */
+/* Releases the frame buffers, small targets, placeholder textures, transparent queue, font bitmap,
+   caches and device. If the timed effects exist, it clears them and marks the allocated screen
+   copy for release unless its release is already pending. */
 void render_device_dispose();
 
 /* Gets both back buffers and the depth buffer and returns true if all required surfaces and textures exist.
@@ -127,8 +130,9 @@ void render_map_end();
 /* Creates the pool that keeps each object's lighting from frame to frame. */
 void __fastcall object_render_state_pool_create(void);
 
-/* Starts the frame and updates the caches. Only a single full-screen view blends the gamma ramp
-   toward the fog setting. */
+/* Starts the frame and updates the caches and gamma ramp.
+   A positive fog weight blends the ramp toward the fog setting when the stored view
+   covers 640 by 480 pixels at the origin and there is at most one player view. */
 void __fastcall frame_apply_parameters(s_render_frame_parameters const *parameters);
 
 /* Draws the overlay and presents the frame. A nonzero bitmap_address requests a copy into
@@ -233,11 +237,13 @@ bool __fastcall texture_stage_bind_bitmap(short stage, s_bitmap_element *bitmap,
 bool __fastcall texture_stage_bind_tag_bitmap(long tag, short index, short stage, real level_bias);
 
 /* Tries to bind the indexed bitmap and returns true only if the request yields no texture.
-   The index wraps at the bitmap count. A missing tag or bitmap leaves the stage unchanged
-   and returns false. */
+   A nonnegative index wraps at the bitmap count. A negative remainder gives no bitmap.
+   A missing tag or bitmap leaves the stage unchanged and returns false. */
 bool __fastcall texture_stage_try_tag_bitmap(long tag, short stage, short index);
 
-/* Binds a bitmap of the requested type, wrapping the frame index by the bitmap count.
+/* Binds a bitmap of the requested type. Supply a nonnegative frame index.
+   The index wraps at the bitmap count. A negative remainder would leave no bitmap
+   for the type check.
    A missing tag, empty group or wrong type selects fallback_index in the default bitmap
    of that type, if available. */
 void __fastcall texture_stage_bind_typed_bitmap(
@@ -245,7 +251,9 @@ void __fastcall texture_stage_bind_typed_bitmap(
 
 /* Tries to bind a bitmap of the requested type and returns true only if the texture request
    yields no texture. In that case the stage stays unchanged.
-   Wraps the frame index and requests the texture before testing its type.
+   Supply a nonnegative frame index. The index wraps at the bitmap count.
+   A negative remainder would leave no bitmap for the texture request.
+   The request comes before the type check.
    Otherwise binds the bitmap or the default for that type if available, records its size
    when bound and returns false. */
 bool __fastcall texture_stage_try_typed_bitmap(
@@ -273,7 +281,10 @@ void __fastcall render_device_unbind_resources(void);
    that program and falls back to program 0 otherwise. */
 long __fastcall vertex_shader_get_variant(long mode, dword index, long tag);
 
-/* Loads the program of a vertex shader tag that suits a mode, and returns its input mask. */
+/* Loads the program of a vertex shader tag that suits a mode and returns its input mask.
+   Here and in the next two functions, each set bit identifies an input type the program needs.
+   The bit number is the type's number in the vertex layout. The program's input list determines
+   which device register receives it. */
 dword __fastcall vertex_shader_select_variant(long mode, dword index, long tag);
 
 /* Loads one of the global vertex shaders in the variant for a mode, and returns its input mask. */
@@ -295,8 +306,9 @@ void __fastcall vertex_stream_add(s_shader_cache *state, long buffer, long strid
 /* Adds the buffer at its byte offset with the layout selected by the stream's format. */
 void __fastcall vertex_stream_add_buffer(s_stream_description const *stream);
 
-/* Sends the changed streams, inputs and vertex program to the device. The streams of the next draw are
-   then added from the first one again. */
+/* Applies the vertex shader cache and starts the next draw at stream zero.
+   Rebuilding the inputs can clear the layout change flag before the device calls.
+   A layout change alone can therefore leave the device's stream bindings and program unchanged. */
 void __stdcall vertex_shader_apply(void *shader_cache);
 
 /* Applies the renderer's shader cache and starts the next draw at stream zero. */
@@ -338,10 +350,15 @@ void __fastcall shader_state_apply_vertex_attributes(s_render_reset_state *state
 /* Sends the shader state's changed vertex constants to the device. */
 void __fastcall shader_state_apply_vertex_constants(s_render_reset_state *state);
 
-/* Fills the shader's texture stages from the material and engine textures in the packed binding range. */
+/* Fills the shader's texture stages from the material and engine textures named by the pass's bindings.
+   The low nine bits of *range give the first index in texture_bindings.
+   The upper seven bits give the number of bindings to read. */
 void __fastcall shader_load_textures(s_render_reset_state *state, word const *range);
 
-/* Resets stale shader state and applies a pass with the tag's lighting settings or zeros.
+/* Resets stale shader state and applies one material pass with the tag's lighting settings or zeros.
+   group selects a level of detail in the material's shader. stage selects its list of passes
+   for an e_render_mode. pass_index selects a pass in that list. variant selects the pass's
+   settings and program.
    Scale controls texture detail. Placed models and effects without a screen size use
    k_shader_scale_for_full_detail. */
 void __fastcall shader_pass_set(long tag, long group, long stage, long pass_index, long variant, real scale);
@@ -399,7 +416,7 @@ void __fastcall render_queues_build(long layer_mode);
    of the light being drawn. First-person entries go only into their own lists. */
 void __stdcall visible_entries_queue_marked_parts(long group, dword selection_mask, long depth_group_index);
 
-/* Returns true when it gets the part's material, sort position, priority and any sort plane.
+/* Returns true when it gets the part's material, sort position, detail size scale and any sort plane.
    Missing geometry, a model without a selected section or a broken surface returns false. */
 bool __fastcall visible_part_get_sort_info(
 	short index, s_visible_part_sort_context *context, short part, short region_index);
@@ -438,9 +455,12 @@ s_transparent_queue_item *__fastcall transparent_queue_new_item(void);
 
 /* Queues a transparent geometry draw and returns true if the queue has room.
    Copies size bytes from data and uses position for sorting. The caller must keep size at or
-   below 36. The fill callback supplies count vertices at stride bytes each. The begin and end
-   callbacks are optional. Primitive and layout are an e_push_buffer_primitive and an e_vertex_layout.
-   Returns false if the queue is full. */
+   below 36. Primitive and layout are an e_push_buffer_primitive and an e_vertex_layout.
+   The optional begin and end callbacks each receive the copy of data.
+   Between them, fill receives the destination, the byte count and the copy of data.
+   It supplies count vertices at stride bytes each. The total must be a whole number
+   of 32-bit words. At 2043 words or more the draw skips fill but still calls begin
+   and end if supplied. A full queue returns false. */
 bool __fastcall transparent_queue_add_geometry(
 	long size, long begin, long fill, long end, long primitive, long layout, long stride, long count,
 	void const *data, point3f const *position);
@@ -463,6 +483,10 @@ bool __fastcall transparent_queue_draw_and_empty(void);
    that is no longer valid after the call. */
 void __fastcall render_model_draw_with_nodes(long tag, transform4x3f const *nodes);
 
+/* One value per distance class of ground detail, in near, middle and far order.
+   The draw distance, fade scale and fade bias tables all use the same class index. */
+typedef real t_placement_distance_table[3];
+
 /* A placement packs x and y into ten bits each and z into the remaining twelve.
    Size, turn and each component of the ground direction use four bits apiece. */
 #define k_placement_xy_mask 0x3ff
@@ -470,8 +494,8 @@ void __fastcall render_model_draw_with_nodes(long tag, transform4x3f const *node
 #define k_placement_z_shift 20
 #define k_placement_four_bit_scale (1.0f / 15.0f)
 
-/* The placement callbacks receive the queue's s_sort_record in sort_record.
-   s_sorted_draw_record_view names the shader fields they need. */
+/* The placement callbacks receive the queue's s_sort_record as bytes.
+   material_variant selects the pass variant and vertex_shader_variant selects its vertex program. */
 
 /* Draws the placed models one at a time, fading them with distance. */
 void __stdcall placement_draw_models(
@@ -504,10 +528,11 @@ void __stdcall sprite_draw(point3f const *point, real half_width, real half_heig
    The depth ramp maps the sprite's depth range to a value from 0 to 1 for comparison with the scene.
    Filtered sprites draw only when the ramp changes their depth. */
 bool __stdcall sprite_strip_draw(
-	long tag, s_sprite_strip_point const *points, long count, long bitmap, real cosine, real sine,
+	long tag, s_sprite_strip_point const *points, long count, long bitmap_index, real cosine, real sine,
 	bool segments, bool perspective, bool filtered);
 
-/* Queues a row of glowing sprites along the beam if the transparent queue has room. */
+/* Queues a light beam if the transparent queue has room.
+   The draw callback builds a row of glowing sprites for each nonempty group in the beam. */
 void __fastcall light_beam_queue_draw(
 	long object_index, long tag_index, point3f const *position, vector3f const *direction, vector3f const *up,
 	real scale, real opacity, vector3f const *color);

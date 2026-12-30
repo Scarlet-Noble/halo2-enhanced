@@ -1,11 +1,13 @@
 // @flags /O2 /Ob1 /Gr
 /* The session client is the match host's queue of requests to join. The host builds the game roster here.
+   A member is one machine, which can have several players.
    The session manager (session_states.h) sets up matchmaking, handles lost connections and moves players
    to another session, alone or with their party.
    To follow a join, start at c_session_state_joining::update in session_states.cpp.
    For a friend's session it first calls session_state_joining_update_lookup here to find the target.
    Once the destination is known, it calls session_state_joining_update_alone for a machine without
-   a party or session_state_joining_update_with_party for a whole party. Both are near the end. */
+   a party or session_state_joining_update_with_party for a whole party. Both are near the end.
+   online_connection_lost_leave_sessions and network_sessions_on_link_lost handle disconnects. */
 
 #include "network_session_description.h"
 #include "base_definitions.h"
@@ -90,8 +92,8 @@ void __stdcall session_client_remove_party(c_session_client *client, const s_ses
 // name and appearance with the level and rating from matchmaking, if a playlist (hopper) is selected.
 // The session stores its game variant as bytes. The team test reads only the low byte of rule_flags.
 // With teams, an assigned team is limited to the eight available teams. Without teams, default_team
-// replaces it. The caller passes the player's index in the session roster. The player's local user
-// slot goes in output->index. An unassigned team stays unassigned.
+// replaces it. The caller passes the session player record and uses its roster index as default_team.
+// The player's local user slot goes in output->index. An unassigned team stays unassigned.
 // @retail 0x6e910
 void session_player_table_build_entry(const s_network_session_player *player, const s_machine_address *machines,
 	const byte *rules, s_session_summary *summary, char default_team, s_session_player *output, long hopper_index)
@@ -101,13 +103,14 @@ void session_player_table_build_entry(const s_network_session_player *player, co
 	output->machine = machines[player->member_index];
 	output->index = (short)player->slot;
 	output->controller = player->controller_index;
-	// The session player begins with its online user ID (XUID). Its address also serves for the lookup by XUID below.
+	// The online user ID (XUID) spans user_id and user_flags at the start of the record.
+	// The lookup below takes the address of the first field as a long.
 	memcpy(&output->id, player, sizeof(output->id));
 	// The assigned properties fill the roster entry from name through hopper_rating.
 	memcpy(output->name, player->assigned_properties, sizeof(player->assigned_properties));
 	if (hopper_index != NONE)
 	{
-		long summary_index = session_summary_find_player(summary, (long)player);
+		long summary_index = session_summary_find_player(summary, (long)&player->user_id);
 		if (summary_index != NONE)
 		{
 			output->matchmaking_list_index = hopper_index;
@@ -355,11 +358,11 @@ void c_session_state_joining::session_state_joining_clean_up()
 
 /* Returns a random adjustment in milliseconds for a matchmaking timer.
    It uses the second, time-based seed. With the default limits the range is -5536 through 0. */
-static inline short session_random_range(short lower, short upper)
+static inline short session_random_range(short start, short end)
 {
 	dword *seed = &g_random_seeds->seed;
 	*seed = *seed * k_random_multiplier + k_random_increment;
-	return lower + (short)(((upper - lower) * (*seed >> 16)) >> 16);
+	return start + (short)(((end - start) * (*seed >> (long)k_random_result_shift)) >> (long)k_random_result_shift);
 }
 
 // Registers the matchmaking state with the manager and clears its search and hosting records.
@@ -539,7 +542,7 @@ void session_state_joining_start_party_transfer(c_session_state_joining *state_)
 	if (party->is_session_host())
 	{
 		long target_state = target->state;
-		if (!target_state)
+		if (target_state == _network_session_state_none)
 		{
 			state->join_result = _session_join_result_failed;
 		}
@@ -718,8 +721,8 @@ static inline bool session_dialog_is(c_ui_screen *screen, long dialog_id)
 #define k_dialog_all_controllers ((word)-1)
 
 // Closes all windows and both sessions when the online connection is lost and shows a dialog that every
-// controller can answer. In a solo campaign the player gets a quit prompt. Otherwise the dialog offers
-// network settings or sign-out.
+// controller can answer. In a solo campaign, acknowledging the notice quits the game.
+// Otherwise the dialog offers network settings or sign-out.
 // @retail 0x6d270
 void online_connection_lost_leave_sessions(void)
 {
@@ -926,7 +929,7 @@ bool __stdcall session_state_joining_connect(c_session_state_joining *state, boo
 	c_network_game_session *joining = state->owner->joining_session;
 	long count = 0;
 	network_session_close(joining);
-	// One XUID in each row. A session player begins with its XUID.
+	// Each row holds the first two fields of a session player, user_id and user_flags, as one XUID.
 	__declspec(align(8)) dword identities[MAXIMUM_PLAYERS_PER_SESSION][sizeof(XUID) / sizeof(dword)];
 	memset(identities, 0, sizeof(identities));
 	if (all_players)
@@ -994,8 +997,8 @@ void session_state_joining_update_alone(c_session_state_joining *self)
 	}
 }
 
-// Reserves places for all party players at the leader's destination, before the others connect.
-// Only the party's host does so.
+// Asks the leader's destination to hold places for all party players before the other machines connect.
+// Only the party host sends this request. Starting the request moves the party to the connection step.
 // @retail 0x6f940
 void session_state_joining_reserve_for_party(c_session_state_joining *self)
 {
@@ -1060,6 +1063,7 @@ void session_state_joining_transfer_party(c_session_state_joining *self)
 				{
 					if ((party->player_mask & (1 << i)) && party->players[i].member_index == local)
 					{
+						// The XUID includes the flags that follow user_id.
 						memcpy(state->users + state->user_count * (long)sizeof(XUID), &party->players[i], sizeof(XUID));
 						state->user_count++;
 					}

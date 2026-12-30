@@ -1,6 +1,8 @@
 // @flags /O2 /arch:SSE /Gr
 /* In Juggernaut, a player takes the role by killing a juggernaut and scores by killing players without it.
-   The host fills a vacant role at random and sends the player mask to distributed clients.
+   The host tries to choose a juggernaut at random when nobody holds the role.
+   After a juggernaut's suicide it draws immediately and excludes the victim.
+   The host sends the player mask to distributed clients.
    Start at c_juggernaut_engine::on_player_kill for scoring and c_juggernaut_engine::update for replacements. */
 
 #include "simulation_types.h"
@@ -480,7 +482,9 @@ long c_juggernaut_engine::get_player_status_message(long player_datum_index, byt
 	return result;
 }
 
-// Fills in the state that the first simulation update is compared with: the shared defaults and an empty player mask.
+// Sets the shared defaults and clears the player mask for comparison with the first simulation update.
+// The caller must supply space for a full s_juggernaut_globals_update.
+// The parameter points to the shared settings at the start of that record.
 // @retail 0x192870
 void c_juggernaut_engine::initialize_mode_state(long, s_engine_settings *mode_update)
 {

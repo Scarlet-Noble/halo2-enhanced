@@ -1,5 +1,7 @@
-/* Values that the original's start-up code stores, for the PC version. The files that define these variables leave them
-   out, so without this header the PC version would run with zeros. view_limits.cpp includes it, once in the program. */
+/* Sets the PC version's startup values for variables that the original initializes at startup.
+   The files that define the variables omit these assignments. Without them the affected values
+   stay zero. This header defines the objects that make the assignments, so only view_limits.cpp
+   includes it. */
 
 #ifndef PORT_STARTUP_VALUES_H
 #define PORT_STARTUP_VALUES_H
@@ -92,7 +94,8 @@ struct c_detail_distance_initializer
 };
 static c_detail_distance_initializer initialize_detail_distances;
 
-/* The response of a projectile to a material that has none, nor any of its parents: it detonates.
+/* Sets the fallback response for a projectile that hits a material for which neither the material
+   nor any of its parents supplies a response. The projectile detonates.
    The three effect references have an effect group and no tag index. Everything else is zero. */
 struct c_default_response_initializer
 {
@@ -109,7 +112,7 @@ struct c_default_response_initializer
 };
 static c_default_response_initializer initialize_default_response;
 
-/* All four requests for online files start with the flag set. */
+/* Sets the initialized flag on all four requests for online files at startup. */
 extern s_pending_request g_network_configuration_online_file, g_matchmaking_hopper_request;
 extern s_pending_request g_bungienet_user_settings_request, g_online_daily_message_request;
 struct c_online_files_initializer

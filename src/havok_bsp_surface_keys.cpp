@@ -72,7 +72,8 @@ struct c_havok_empty_shape : c_shape_user_base
 	virtual real reach(long);
 	virtual void cast_ray(byte *, long, long);
 	virtual void collect_hit(long ray, long body, long collector) { c_havok_empty_shape::get_bounds(ray, body, collector); }
-	// The queries that shapes share end with collect_hit. The original's table has this empty function after them.
+	// Ignores all three arguments and does nothing. The original's virtual function table
+	// puts this function after collect_hit, the last query that shapes share.
 	virtual void ignore_three_arguments(long a, long b, long c) { c_havok_empty_shape::get_bounds(a, b, c); }
 };
 
@@ -140,7 +141,8 @@ bool s_collision_model_lookup::initialize(long object_handle)
 	return result;
 }
 
-// Returns the collision BSP at a position of s_collision_model_walk. The lowest byte, the node, is not needed for that.
+// Returns the collision BSP selected by the region, permutation and BSP bytes of the key
+// from s_collision_model_walk. The low byte selects the node transform and is unused here.
 // @retail 0x1efd80
 void *collision_model_object_resolve_bsp_key(s_collision_model_lookup *lookup, dword bsp_key)
 {
@@ -597,10 +599,11 @@ long havok_bsp_find_next_scenery(long index)
 	return index;
 }
 
-/* Advances through structure surfaces, whole instances with surfaces, then scenery permutations.
-   Only the last structure surface is checked for the exclusion flag. Tree queries can expand instances
-   small enough for individual surface keys. This walk skips the activity test. NONE ends the walk and
-   cannot start it. */
+/* Returns the key after an existing structure surface, whole instance or scenery permutation.
+   The walk visits these groups in order and skips instances without surfaces. Only the last
+   structure surface is checked for the exclusion flag. Tree queries can expand small enough
+   instances into individual surface keys. Do not pass those keys to this function.
+   This walk skips the activity test. NONE ends the walk and cannot start it. */
 // @retail 0x1ef6d0
 dword c_havok_level_surface_collection::next_key(dword key) const
 {

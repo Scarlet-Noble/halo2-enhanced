@@ -9,6 +9,7 @@
    A region is a part of a model. Its nodes give the positions and orientations of its moving pieces.
    draw_all_views also resets the frame memory pool. Other helpers handle vectors and texture addresses. */
 
+#include "angles.h"
 #include "depth_ramp.h"
 #include "pixel_shader_words.h"
 #include "bitmap_pixels.h"
@@ -61,6 +62,7 @@
 #include "local_player_lookup.h"
 #include "shader_external_vector.h"
 #include "object_camera.h"
+#include "scenario_named_objects.h"
 #include "fullscreen_passes.h"
 #include "hs_game_evaluators.h"
 #include "cutscene_state.h"
@@ -94,7 +96,6 @@
 #include "port_differences.h"
 
 #define k_real_epsilon 0.0001f
-#define k_radians_per_degree 0.017453292f
 #define k_default_ambient_intensity 0.09f
 #define k_default_primary_intensity 0.12f
 #define k_default_secondary_intensity 0.09f
@@ -235,7 +236,7 @@ void render_context_initialize(s_shader_input_context *context)
 	negative->j = 0.0f - direction->j;
 	negative->k = 0.0f - direction->k;
 	light->shadow_direction = light->primary_direction;
-	context->lighting.unknown50 = NONE;
+	context->lighting.unused_lighting_value = NONE;
 }
 
 // The frame camera supplies the drawing projection. The visibility camera can have a shorter far distance.
@@ -326,12 +327,18 @@ dword g_render_object_camera_view_initialized;
 struct s_object_camera_view
 {
 	long object_index;
-	byte unknown04[0x28 - 4];
+	char name[k_scenario_object_name_length];
+	long marker_name; /* The attachment point on the object that supplies the view. */
 	real field_of_view_degrees;
-	byte unknown2c[4];
+	bool missing_marker;
+	bool multiple_markers;
+	byte padding[2];
 };
 CHECK_SIZE(s_object_camera_view, sizeof(g_object_camera));
+CHECK_OFFSET(s_object_camera_view, marker_name, 0x24);
 CHECK_OFFSET(s_object_camera_view, field_of_view_degrees, 0x28);
+CHECK_OFFSET(s_object_camera_view, missing_marker, 0x2c);
+CHECK_OFFSET(s_object_camera_view, multiple_markers, 0x2d);
 
 // Requests the object camera view and returns true if a player view has a valid object camera transform.
 // Copies the screen to an available target unless the object camera replaces the player view. Only the first valid
@@ -380,16 +387,18 @@ bool render_object_camera_view(s_render_frame_view const *source)
 
 // Returns the world position of a node that a section of the object model is attached to, or null.
 // @retail 0x23600
-point3f *object_section_get_node_position(long tag, byte const *indices, long region_index, long object_index, long node_index)
+point3f *object_section_get_node_position(
+	long render_model_index, byte const *section_indices, long region_index, long object_index, long node_index)
 {
 	point3f *result = NULL;
-	if (tag != NONE)
+	if (render_model_index != NONE)
 	{
-		s_render_model_tag_view *definition = (s_render_model_tag_view *)g_tag_instances[tag & k_tag_index_mask].bytes;
-		s_model_section_record *section = &definition->sections[indices[region_index]];
+		s_render_model_tag_view *definition = (s_render_model_tag_view *)g_tag_instances[render_model_index & k_tag_index_mask].bytes;
+		s_model_section_record *section = &definition->sections[section_indices[region_index]];
 		if (geometry_cache_block_acquire(&section->block, k_geometry_block_read_and_wait))
 		{
 			s_object_common_datum *object = OBJECT_DATUM_AT(object_index);
+			// The section extends the common draw geometry with a map from section nodes to object nodes.
 			byte *nodes = ((s_render_model_section_geometry *)section->geometry)->nodes;
 			transform4x3f *matrices = (transform4x3f *)((byte *)object + object->node_matrices_offset);
 			result = &matrices[nodes[node_index]].position;
@@ -492,6 +501,7 @@ void light_samples_update(void)
 			matrix3x3 rotation;
 			axis_rotation_from_sine_cosine(&sample->axis, sinf(sample->angle), cosf(sample->angle), &rotation);
 			real result[k_light_sample_coefficient_count];
+			// The rotation argument holds the three axes of the matrix as nine consecutive reals.
 			spherical_harmonics_rotate(result, (real const *)&rotation, sample->red, (int)k_spherical_harmonics_order);
 			memcpy(sample->red, result, sizeof(result));
 			spherical_harmonics_rotate(result, (real const *)&rotation, sample->green, (int)k_spherical_harmonics_order);
@@ -565,6 +575,7 @@ void draw_all_views(long mode, long count, long players, long layout, s_render_f
 	parameters.mode = mode;
 	parameters.time = g_render_time;
 	frame_apply_parameters(&parameters);
+	// The window manager stores the index as four bytes.
 	*(long *)g_window_manager.render_window_index = NONE;
 	for (long i = 0; i < count; i++)
 	{
@@ -1079,8 +1090,9 @@ void light_transfer_set_shader_constants(
 	D3DDevice_SetVertexShaderConstant(k_light_coefficients_register, data, vectors);
 }
 
-// The triangle sampler uses the four-column layout written by light_transfer_apply_coefficients.
-// Each vertex weight adjusts all three channels of the base color.
+// The triangle sampler assumes ten groups of 16 reals per node. Each group has four
+// weight columns. The writer, light_transfer_apply_coefficients, takes the group and
+// column counts from the model. Each vertex weight adjusts all three color channels.
 struct s_light_transfer_group
 {
 	color3f base;
@@ -1427,7 +1439,7 @@ bool __stdcall screen_transition_vertex(long mode, real const *bounds, real cons
 			attribute[3] = 0.0f;
 			break;
 		}
-		/* Falls through to zoom when zoom_strength is nonzero, else returns false.
+		/* Falls through to the ordinary texture coordinates. Without zoom, only mode 1 succeeds.
 		   Texture coordinate modes 1 through 4 use the full zoom, three quarters, half and one quarter. */
 	case _screen_quad_first_texture:
 	case _screen_quad_fourth_texture:
@@ -1478,6 +1490,7 @@ enum
 	k_combiner_green_mask = 0xff00,
 	k_combiner_blue_mask = 0xff,
 	k_combiner_alpha_shift = 24,
+	k_combiner_input_g_shift = 8, /* Final alpha input above the flags in the EFG word. */
 	k_combiner_second_dot_product = 0x1000, /* Dot product of C and D. */
 	k_combiner_subtract_half = 0x80 /* Subtracts one half from an input. */
 };
@@ -1836,8 +1849,10 @@ bool __stdcall exposure_curve_apply_begin(void *context)
 }
 
 // Sets up the blur pass and returns true to draw it if blur or distortion is on.
-// The pass blends four samples of the copy on the alternate target into the primary target.
-// Each sample uses a different zoom. Returns false when both effects are off.
+// All four texture stages read the copy on the alternate target at different zooms.
+// The first two shader stages average one pair of samples each. The third averages those results.
+// The blender adds that average to the primary target's color multiplied by the blend color.
+// Returns false when both effects are off.
 // @retail 0x29370 standard
 bool __stdcall screen_transition_blur_begin(long context)
 {
@@ -2563,7 +2578,8 @@ void __stdcall render_target_copy(long texture, long target)
 }
 
 // Copies the camera rectangle of the current screen target to another.
-// Sets stipple opacity to 1 unless it differs from 1 by less than 0.0001.
+// The stipple mask selects which pixels to draw. Sets its opacity to 1, drawing every pixel,
+// unless the opacity already differs from 1 by less than 0.0001.
 // With multiple set, the shader averages the first two samples and the last two, then averages those
 // results for both color and alpha. Otherwise it copies one sample.
 // @retail 0x352e0
@@ -3265,8 +3281,10 @@ void __stdcall screen_transition_draw_scrolling_strips(long tag, real alpha)
 __declspec(noinline) double __stdcall real_whole_part_below(real value);
 
 
-// The ramp keeps the signed difference from the start depth in the two temporary registers.
-// These words supply the four combiner inputs for correcting the fractional and whole parts.
+// The ramp subtracts the start depth from the scene depth in two parts.
+// If the fractional difference is negative, the shader borrows one step from
+// the whole part and adds one to the fraction. These words select the inputs
+// that make both corrections in the two temporary registers.
 #define k_depth_ramp_fraction_inputs 0xcc202d20
 #define k_depth_ramp_whole_inputs 0xdd202df1
 #define k_depth_ramp_sprite_bias_inputs 0xdd201120
@@ -3328,15 +3346,16 @@ PRIVATE __forceinline void set_filter_blending(bool additive)
 // Modes 0 to 3 select sprites, layered fog, fog sheets and weather. For sprites, configuration of NONE
 // selects an extra texture. An empty or unusable range returns false. On success, depth_out, if supplied,
 // receives the adjusted start distance clamped to the camera's near plane.
+// The other modes interpret configuration as s_fog_state, s_fog_sheet_ramp or s_weather_layer_ramp.
 // @retail 0x3a5c0
 bool __stdcall depth_ramp_set_pixel_shader(byte const *configuration, real low, real high, long mode,
 	bool center, bool shift, bool clip, bool skip_state, real *depth_out)
 {
 	/* Normalize the depth bounds against the far plane and select mode-specific limits. */
 	// The declaration order and single exit match the original's code.
-	bool small = false;
-	byte allow_small = false;
-	bool allow_negative = false;
+	bool magnified_depth_range = false;
+	byte allows_depth_magnification = false;
+	bool allows_negative_start = false;
 	real maximum = 1.0f;
 	real offset = 0.0f;
 	real inverse_distance = 1.0f / g_frame_storage.camera.far_distance;
@@ -3346,32 +3365,32 @@ bool __stdcall depth_ramp_set_pixel_shader(byte const *configuration, real low, 
 	{
 	case _depth_ramp_sprites:
 		maximum = k_depth_ramp_sprite_slope_limit;
-		allow_small = true;
-		allow_negative = true;
+		allows_depth_magnification = true;
+		allows_negative_start = true;
 		break;
 	case _depth_ramp_layered_fog:
 		maximum = k_depth_ramp_fog_slope_limit;
-		allow_small = false;
-		allow_negative = true;
+		allows_depth_magnification = false;
+		allows_negative_start = true;
 		break;
 	case _depth_ramp_fog_sheets:
 		maximum = k_depth_ramp_sheet_slope_limit;
-		allow_small = true;
-		allow_negative = false;
+		allows_depth_magnification = true;
+		allows_negative_start = false;
 		break;
 	case _depth_ramp_weather:
 		maximum = k_depth_ramp_weather_slope_limit;
-		allow_small = false;
-		allow_negative = false;
+		allows_depth_magnification = false;
+		allows_negative_start = false;
 		break;
 	}
 	bool result = false;
 	// Magnify short ranges near the camera before rounding the endpoints.
-	if (high * k_depth_ramp_near_scale <= 1.0f && allow_small)
+	if (high * k_depth_ramp_near_scale <= 1.0f && allows_depth_magnification)
 	{
 		low *= k_depth_ramp_near_scale;
 		high *= k_depth_ramp_near_scale;
-		small = true;
+		magnified_depth_range = true;
 	}
 	low = (real)(long)floor(low * k_depth_ramp_units) * (1.0f / k_depth_ramp_units);
 	high = (real)(long)floor(high * k_depth_ramp_units) * (1.0f / k_depth_ramp_units);
@@ -3385,7 +3404,7 @@ bool __stdcall depth_ramp_set_pixel_shader(byte const *configuration, real low, 
 			inverse_span = maximum;
 			// A narrow ramp in the magnified range fails. Otherwise center preserves the midpoint,
 			// shift preserves the far end and clip permits widening from the near end.
-			if (small)
+			if (magnified_depth_range)
 				goto failure;
 			if (center)
 				low = (low + high) * 0.5f - width * 0.5f;
@@ -3398,7 +3417,7 @@ bool __stdcall depth_ramp_set_pixel_shader(byte const *configuration, real low, 
 		// Sprites and layered fog can start partly faded at zero depth.
 		if (low < 0.0f)
 		{
-			if (allow_negative)
+			if (allows_negative_start)
 			{
 				real unclamped_offset = 0.0f - slope * low;
 				if (unclamped_offset < 0.0f)
@@ -3451,8 +3470,8 @@ bool __stdcall depth_ramp_set_pixel_shader(byte const *configuration, real low, 
 		long fixed = (long)floor(low * k_depth_ramp_units);
 		long whole = fixed >> k_depth_ramp_fraction_bits;
 		long fraction = fixed & k_depth_ramp_fraction_mask;
-		long input = small ? _combiner_second_vertex_color : _combiner_vertex_color;
-		long alpha_input = small ? _combiner_vertex_color : (_combiner_texture0 | k_combiner_alpha);
+		long input = magnified_depth_range ? _combiner_second_vertex_color : _combiner_vertex_color;
+		long alpha_input = magnified_depth_range ? _combiner_vertex_color : (_combiner_texture0 | k_combiner_alpha);
 		if (whole > k_depth_ramp_byte_maximum)
 			fraction = whole = k_depth_ramp_byte_maximum;
 		memset(&g_render_pixel_shader_definition, 0, sizeof(g_render_pixel_shader_definition));
@@ -3499,7 +3518,13 @@ bool __stdcall depth_ramp_set_pixel_shader(byte const *configuration, real low, 
 		   high bit to choose between the calculated fade and the starting offset.
 		   In the magnified range, stages 6 and 7 also test the original depth's high
 		   byte. A depth beyond that range adds one to the fade.
-		   The final stage takes alpha from the extra texture or uses 1. */
+		   The final stage takes alpha from the extra texture or uses 1.
+		   The extra texture's alpha first gets multiplied by the vertex alpha.
+		   PSConstant0[4] starts the calculation of the whole difference.
+		   PSConstant1[6] supplies the adjusted starting offset.
+		   PSConstant1[7] supplies the factors for the whole and fractional parts.
+		   PSFinalCombinerInputsABCD selects the fade or the starting offset
+		   and adds the correction for depths beyond the magnified range. */
 		if (mode == _depth_ramp_sprites)
 		{
 			bool extra_texture = configuration == (byte const *)NONE;
@@ -3546,7 +3571,8 @@ bool __stdcall depth_ramp_set_pixel_shader(byte const *configuration, real low, 
 			long upper = FILTER_QUANTIZED_BYTE(slope * k_depth_ramp_slope_scale / (real)(1 << exponent), true);
 			long lower = FILTER_QUANTIZED_BYTE(slope * 0.5f, true);
 			g_render_pixel_shader_definition.PSConstant1[7] = ((dword)upper << k_combiner_alpha_shift) | lower;
-			g_render_pixel_shader_definition.PSRGBInputs[7] = PS_COMBINERINPUTS(0, 0, small ? _combiner_one : 0, _combiner_one);
+			g_render_pixel_shader_definition.PSRGBInputs[7] =
+				PS_COMBINERINPUTS(0, 0, magnified_depth_range ? _combiner_one : 0, _combiner_one);
 			g_render_pixel_shader_definition.PSRGBOutputs[7] =
 				COMBINER_SUM_TO(_combiner_second_vertex_color) | k_combiner_choose_product;
 			g_render_pixel_shader_definition.PSAlphaInputs[7] =
@@ -3558,7 +3584,7 @@ bool __stdcall depth_ramp_set_pixel_shader(byte const *configuration, real low, 
 				PS_COMBINERINPUTS(_combiner_vertex_color, _combiner_temporary1 | k_combiner_alpha,
 					_combiner_constant0 | k_combiner_alpha, _combiner_second_vertex_color);
 			g_render_pixel_shader_definition.PSFinalCombinerInputsEFG =
-				(extra_texture ? (_combiner_texture1 | k_combiner_alpha) : _combiner_one) << 8;
+				(extra_texture ? (_combiner_texture1 | k_combiner_alpha) : _combiner_one) << k_combiner_input_g_shift;
 		}
 		else if (mode == _depth_ramp_layered_fog)
 		{
@@ -3567,15 +3593,18 @@ bool __stdcall depth_ramp_set_pixel_shader(byte const *configuration, real low, 
 			// Stages 4 through 6 finish the depth fade. Stage 6 also scales the distance
 			// layer's color and opacity by the fraction left after the flat fog.
 			// Stage 7 adds the two contributions to opacity. The final stage adds their colors.
-			color4f first, second;
-			first.alpha = FILTER_PIN(((s_fog_state const *)configuration)->first_layer_amount);
-			first.red = FILTER_PIN(((s_fog_state const *)configuration)->first_layer_color.red * ((s_fog_state const *)configuration)->first_layer_amount);
-			first.green = FILTER_PIN(((s_fog_state const *)configuration)->first_layer_color.green * ((s_fog_state const *)configuration)->first_layer_amount);
-			first.blue = FILTER_PIN(((s_fog_state const *)configuration)->first_layer_color.blue * ((s_fog_state const *)configuration)->first_layer_amount);
-			second.alpha = FILTER_PIN(((s_fog_state const *)configuration)->flat_amount);
-			second.red = FILTER_PIN(((s_fog_state const *)configuration)->flat_color.red);
-			second.green = FILTER_PIN(((s_fog_state const *)configuration)->flat_color.green);
-			second.blue = FILTER_PIN(((s_fog_state const *)configuration)->flat_color.blue);
+			color4f distance_layer, flat_fog;
+			distance_layer.alpha = FILTER_PIN(((s_fog_state const *)configuration)->first_layer_amount);
+			distance_layer.red = FILTER_PIN(((s_fog_state const *)configuration)->first_layer_color.red *
+				((s_fog_state const *)configuration)->first_layer_amount);
+			distance_layer.green = FILTER_PIN(((s_fog_state const *)configuration)->first_layer_color.green *
+				((s_fog_state const *)configuration)->first_layer_amount);
+			distance_layer.blue = FILTER_PIN(((s_fog_state const *)configuration)->first_layer_color.blue *
+				((s_fog_state const *)configuration)->first_layer_amount);
+			flat_fog.alpha = FILTER_PIN(((s_fog_state const *)configuration)->flat_amount);
+			flat_fog.red = FILTER_PIN(((s_fog_state const *)configuration)->flat_color.red);
+			flat_fog.green = FILTER_PIN(((s_fog_state const *)configuration)->flat_color.green);
+			flat_fog.blue = FILTER_PIN(((s_fog_state const *)configuration)->flat_color.blue);
 			if (!skip_state)
 			{
 				set_filter_blending(false);
@@ -3595,7 +3624,7 @@ bool __stdcall depth_ramp_set_pixel_shader(byte const *configuration, real low, 
 				PS_COMBINERINPUTS(_combiner_temporary1 | k_combiner_alpha, _combiner_one,
 					_combiner_constant1 | k_combiner_alpha, _combiner_one);
 			g_render_pixel_shader_definition.PSAlphaOutputs[5] = filter_output_shift(exponent, 4);
-			g_render_pixel_shader_definition.PSConstant0[6] = pack_color4f(&first);
+			g_render_pixel_shader_definition.PSConstant0[6] = pack_color4f(&distance_layer);
 			long upper = FILTER_QUANTIZED_BYTE(slope * k_depth_ramp_slope_scale / (real)(1 << exponent), false);
 			long lower = FILTER_QUANTIZED_BYTE(slope * 0.5f, false);
 			g_render_pixel_shader_definition.PSConstant1[6] = ((dword)upper << k_combiner_alpha_shift) | lower;
@@ -3608,12 +3637,12 @@ bool __stdcall depth_ramp_set_pixel_shader(byte const *configuration, real low, 
 				PS_COMBINERINPUTS(_combiner_temporary1 | k_combiner_alpha, _combiner_constant1 | k_combiner_alpha,
 					_combiner_temporary0, _combiner_constant1);
 			g_render_pixel_shader_definition.PSAlphaOutputs[6] = filter_output_first_shift(exponent);
-			g_render_pixel_shader_definition.PSConstant0[7] = pack_color4f(&second);
+			g_render_pixel_shader_definition.PSConstant0[7] = pack_color4f(&flat_fog);
 			g_render_pixel_shader_definition.PSAlphaInputs[7] =
 				PS_COMBINERINPUTS(_combiner_constant0 | k_combiner_alpha, _combiner_vertex_color | k_combiner_alpha,
 					_combiner_temporary1 | k_combiner_alpha, _combiner_second_vertex_color);
 			g_render_pixel_shader_definition.PSAlphaOutputs[7] = COMBINER_SUM_TO(_combiner_temporary0);
-			g_render_pixel_shader_definition.PSFinalCombinerConstant0 = pack_color4f(&second);
+			g_render_pixel_shader_definition.PSFinalCombinerConstant0 = pack_color4f(&flat_fog);
 			g_render_pixel_shader_definition.PSFinalCombinerInputsABCD =
 				PS_COMBINERINPUTS(_combiner_constant0, _combiner_vertex_color | k_combiner_alpha,
 					0, _combiner_product_ef);
@@ -3630,7 +3659,7 @@ bool __stdcall depth_ramp_set_pixel_shader(byte const *configuration, real low, 
 				device_state_write_cached(D3DRS_ZBIAS, 0);
 			}
 			g_render_pixel_shader_definition.PSTextureModes = k_texture_modes_first_two;
-			g_render_pixel_shader_definition.PSConstant0[4] = small ? k_depth_ramp_near_sheet_channels : 0;
+			g_render_pixel_shader_definition.PSConstant0[4] = magnified_depth_range ? k_depth_ramp_near_sheet_channels : 0;
 			g_render_pixel_shader_definition.PSRGBInputs[4] =
 				(int)PS_COMBINERINPUTS(_combiner_temporary1 | k_combiner_alpha, _combiner_one,
 					_combiner_temporary1 | k_combiner_alpha, 0) | (exponent > 3 ? (int)_combiner_one : 0);
@@ -3748,7 +3777,7 @@ bool __stdcall depth_ramp_set_pixel_shader(byte const *configuration, real low, 
 		if (depth_out)
 		{
 			real depth = g_frame_storage.camera.far_distance * low;
-			if (small)
+			if (magnified_depth_range)
 				depth *= k_depth_ramp_near_inverse_scale;
 			if (g_frame_storage.camera.near_distance >= depth)
 			{
@@ -3901,7 +3930,11 @@ bool __stdcall fog_layers_begin(void *context)
 	color3f const &second_color = settings->second_layer_color;
 	color3f const &flat_color = settings->flat_color;
 	color4f colors[3];
-	// Layer priority decides which fog shows through the other.
+	// Layer priority decides which fog shows through the other. Each color's alpha holds
+	// the amount of the other layer that can hide it. At priority 1 the first layer wins.
+	// Stage 0 applies the depth lookup to the colors and these weights. Stage 1 reduces
+	// each color by the other layer's weight and adds the colors. It also finds each
+	// layer's opacity. Stage 2 multiplies the two fractions of the scene still visible.
 	colors[0].alpha = FILTER_PIN((1.0f - mix) * second_scale);
 	colors[0].red = FILTER_PIN(first_color.red * first_scale);
 	colors[0].green = FILTER_PIN(first_color.green * first_scale);
@@ -4159,7 +4192,8 @@ extern long g_render_world_view_count, g_render_view_stack_top, g_geometry_cache
 // Sets the state of a view, puts its frame on the view stack and draws the world and the player's interface.
 // The visibility camera and the drawing camera use the same clip rectangle.
 // A null frame_camera uses the visibility camera for drawing too.
-// Object camera views skip bloom, lens flares, depth blur and the HUD.
+// The object camera flag skips bloom, lens flares and depth blur.
+// The HUD requires a local user. render_object_camera_view clears that user.
 // While a movie plays, only the movie is drawn.
 // @retail 0x2ba10
 void render_world_view(s_camera_storage const *visibility_camera, long cluster, long view_index,

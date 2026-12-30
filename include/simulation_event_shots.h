@@ -23,8 +23,8 @@ enum
 struct s_projectile_impact_payload
 {
 	long definition_index;
-	real first_scale; /* Effect scale from impact angle or damage, 0 to 1. Defaults to 1. */
-	real second_scale; /* Remaining target vitality, 0 to 1. Defaults to 0. */
+	real effect_scale; /* Effect scale from impact angle or damage, 0 to 1. Defaults to 1. */
+	real remaining_target_vitality; /* Remaining target vitality, 0 to 1. Defaults to 0. */
 	vector3f direction;
 	vector3f position; /* world point of impact */
 	vector3f normal;
@@ -84,6 +84,6 @@ void __fastcall simulation_event_send_weapon_fire(
    an entity use the world impact format, which omits the node and the choice of effect. */
 void __fastcall simulation_event_send_projectile_impact(
 	long projectile_index, vector3f const *direction, s_collision_test_result const *collision, bool use_attached_effect,
-	real first_effect_scale, real second_effect_scale);
+	real effect_scale, real remaining_target_vitality);
 
 #endif

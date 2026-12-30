@@ -195,10 +195,11 @@ public:
 
 	HAVOK_REFERENCED_NEW(k_havok_motion_tag)
 
-	/* Advance the pose by the step duration in seconds. */
+	/* Advance the pose by the step duration in seconds. Fixed bodies stay in place. */
 	virtual void integrate(s_havok_motion_step const *step) = 0;
 
-	/* Apply forces, gravity and damping over the supplied interval in seconds. */
+	/* Apply forces, gravity and damping to a dynamic body over the supplied interval in seconds.
+	   Keyframed and fixed bodies ignore this call. */
 	virtual void apply_accumulated(float const *step, __m128 const *gravity) = 0;
 
 	/* Write the body's solver record and return the next free record.
@@ -224,7 +225,8 @@ public:
 	virtual void set_mass(float mass);
 	virtual void havok_motion_set_inverse_mass(float new_inverse_mass);
 
-	/* Each inertia query writes three padded columns. inertia returns the matrix in body coordinates. */
+	/* Write the body's inertia matrix into out as three padded columns.
+	   inertia uses the body's axes. inertia_in_world_space uses the world axes. */
 	virtual void inertia(__m128 *out) const = 0;
 	virtual void inertia_in_world_space(__m128 *out) const = 0;
 
@@ -257,9 +259,10 @@ public:
 	virtual void apply_impulse_at(__m128 const &impulse, __m128 const &point) = 0;
 	virtual void push_angular_change(__m128 const &impulse) = 0;
 
-	/* Accumulate forces and torques until the next velocity update.
+	/* Accumulate forces and torques on a dynamic body until the next velocity update.
 	   push_at adds a force and its torque about the center of mass from the world point of application.
-	   add_force and add_torque add the two contributions separately. */
+	   add_force and add_torque add the two contributions separately.
+	   Keyframed and fixed bodies ignore all three calls. */
 	virtual void push_at(__m128 const &added_force, __m128 const &point) = 0;
 	virtual void add_force(__m128 const &added_force) = 0;
 	virtual void add_torque(__m128 const &added_torque) = 0;

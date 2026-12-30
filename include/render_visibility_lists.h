@@ -100,7 +100,7 @@ void __fastcall visible_geometry_mark_subparts(
 bool __fastcall visible_geometry_part_is_visible(dword const *mask, short index, long part_index);
 
 /* Sets vertex decompression from the model's bounds and section flags. A part that skips the lightmap forces
-   compressed positions. Clears the constants if the entry has no model or bounds. */
+   compressed positions. If the entry has no model or bounds, the shader uses unit scales and zero offsets. */
 void __fastcall visible_geometry_set_vertex_bounds(s_visible_geometry_entry const *source, word const *part_type);
 
 /* Returns the baked lighting source. With a render model tag, instance is the object's lightmap entry.
@@ -138,7 +138,9 @@ bool __fastcall render_model_sections_are_loaded(long tag, byte const *section_i
    the levels from the object's variant. Without a variant or with several models it sets every level to zero. */
 void __fastcall object_get_variant_sort_levels(long object_index, s_object_render_batch *batch, long model_count);
 
-/* Selects sections, matrices and lighting for models that can share a detail level.
+/* Prepares sections, matrices and lighting for the object's drawable models.
+   The first model can use a different detail level from the one initially requested.
+   Later models must use the initially requested level.
    Skips models without usable sections or render memory. screen_size is the scaled diameter
    of the bounding sphere projected onto the screen, in pixels. Sky models use transformed nodes. */
 void __fastcall object_render_batch_prepare(

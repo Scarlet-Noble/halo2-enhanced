@@ -73,7 +73,8 @@ void unit_leave_seat_by_mode(long unit_index, short mode);
 
 /* Loads the units of the list into free, compatible seats on the vehicle and its variant children and
    returns the number of accepted entries. A rider with a parent requests immediate exit before each attempt.
-   Both load and unload use the scenario filter range from unit_seat_is_allowed, or NONE for all seats. */
+   Both load and unload take a range of scenario seat filters. The low 16 bits give the first filter
+   index and the high 16 bits give the count. NONE allows all seats. See unit_seat_is_allowed. */
 short vehicle_load_units_from_list(long vehicle_index, long filter_range, long list_index);
 
 /* Request normal exits and return the number accepted. */
@@ -92,9 +93,12 @@ void vehicle_set_player_entry_allowed(long unit_index, bool allowed);
    attacking vehicle's team for this test. Damage without a unit owner still gets through. */
 void unit_set_only_hurt_by_player_team(long unit_index, bool only_player_team);
 
-/* Start a scripted animation from the graph and return true if playback starts. The unit stays active
-   and can blend from its old pose. With an attached object other than NONE, the unit leaves its parent
-   and moves and turns relative to that object. A failed start can still end the previous scripted animation. */
+/* Start a scripted animation from the graph and return true if playback starts.
+   The graph lists the clips the unit can play. The base channel plays the whole-body pose.
+   Its set names the action, such as idle or scripted playback. An overlay plays on top of that pose.
+   The unit stays active and can blend from its old pose. With an attached object other than NONE,
+   the unit leaves its parent and moves and turns relative to that object.
+   A failed start can still end the previous scripted animation. */
 bool unit_start_scripted_animation(long unit_index, long animation_graph_index, long animation_name, bool interpolate,
 	long attached_object_index, bool loop);
 

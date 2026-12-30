@@ -42,8 +42,10 @@ void __stdcall simulation_world_rebuild_players(void *world_address);
    machine_address receives an s_machine_address and player_count receives a long. */
 void __stdcall player_slots_list_local_players(void *player_entries, void *machine_address, void *player_count);
 
-/* Matches loaded players to active s_session_player entries. Local players get first choice by
-   identity, then by controller, then in any order. Any player can take a remaining entry. */
+/* Assigns users and controllers to loaded players. It matches them to active s_session_player
+   entries from player_slots_list_local_players. Local players get first choice by identity,
+   then by controller, then in any order. Any player can take a remaining entry.
+   The function finds free user and controller slots for unmatched local players. */
 void __stdcall players_rebind_to_controllers(void *local_machine_address, void *player_options);
 
 void __stdcall bink_close_decoder(void *movie);
@@ -55,7 +57,8 @@ __declspec(noinline) void __stdcall sound_playback_stop(long sound_index, long r
 void sound_driver_stop_all_channels(void);
 void looping_sounds_delete_all(void);
 
-/* Clears is_active_for_tag on the active looping sound for each tag before a load or at map end.
+/* Clears the selection that lets scripts address a looping sound by tag before a load or at map end.
+   Several instances can play the same sound. Clearing is_active_for_tag leaves playback alone.
    The flags argument is unused. */
 void __stdcall object_looping_sounds_before_load(dword flags);
 

@@ -233,7 +233,7 @@ bool c_session_state_pre_game::update()
 	return result;
 }
 
-// Returning to the lobby clears the local countdown timer and leaves any remaining match.
+// Clears the local countdown timer and leaves any remaining match on entry to the lobby.
 // @retail 0x6e310
 void c_session_state_pre_game::enter(long previous_state, long data_size, long data)
 {
@@ -303,7 +303,7 @@ void c_session_state_start_game::enter(long previous_state, long data_size, long
 	has_attempted_handoff = 0;
 }
 
-// Handles the end of the game and changes of map. Returns true when this machine starts leaving
+// Handles the end of the game and changes of map and returns true when this machine starts leaving
 // an unused match, handles a halted simulation or switches the party to post-game mode.
 // On a normal finish the host sets the party's mode to post-game.
 // If the simulation halts, the host sets the party's mode to lobby and peers begin leaving the party.
@@ -378,7 +378,9 @@ return_update_result:
 	return result;
 }
 
-// Launches the party's game and saves its ID. On failure the host returns to the lobby and peers leave.
+// Launches the party's game and saves its ID on success.
+// If the launch fails on this machine, it returns the party to the lobby if it is the host.
+// Otherwise it leaves the party.
 // @retail 0x6eb90
 void c_session_state_in_game::enter(long previous_state, long data_size, long data)
 {
@@ -394,7 +396,7 @@ void c_session_state_in_game::enter(long previous_state, long data_size, long da
 	session_state_launch_game(party);
 }
 
-// Leaving this state halts only the simulation that still carries the saved game ID.
+// Halts the simulation on exit only if the game is still running and has the saved game ID.
 // @retail 0x6ebe0
 void c_session_state_in_game::leave(long next_state)
 {
@@ -405,11 +407,11 @@ void c_session_state_in_game::leave(long next_state)
 	}
 }
 
-// Handles the end of the match and returns true when this machine leaves the match,
-// sets its mode to post-game or requests the post-match state.
+// Handles the end of the match and returns true if it sets post-game mode, requests post-match
+// or leaves because the simulation halts or the match is in neither in-game nor post-game mode.
 // A normal finish keeps the match together for post-match. If the simulation halts,
 // this machine leaves the match. The party host returns to the lobby and the other machines leave the party.
-// This machine also leaves if the match is in neither in-game nor post-game mode.
+// A disconnect can make leave_ended_sessions leave both sessions without a true result.
 // @retail 0x729a0
 bool c_session_state_in_match::update()
 {
@@ -629,10 +631,12 @@ void c_session_state_matchmaking::leave(long next_state)
 }
 #pragma inline_depth(255)
 
-// Keeps the party together after a match and returns true when this machine starts leaving the match.
+// Keeps the party together after a match and returns true if a change of match or party mode
+// makes this machine leave the match.
 // While the match is in post-game mode and the party is waiting or starting the match,
 // the party host keeps the match as the party's join destination.
 // It updates the destination when the match host or session details change.
+// A disconnect can make leave_ended_sessions leave both sessions without a true result.
 // @retail 0x72b50
 bool c_session_state_post_match::update()
 {

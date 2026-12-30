@@ -242,9 +242,10 @@ void havok_component_apply_collision_damage(long component_index)
 				world_collision_count++;
 			}
 		}
-		/* If the movable object with the strongest impulse is the faster of the two, its damage owner
-		   becomes this object's too. Damage from an object that no actor or player controls is credited
-		   to that owner. Both speeds include that of a recent impact. */
+		/* Copy the damage owner of the movable object with the strongest qualifying impulse
+		   if that object moves faster. Both speeds include the bonus from a recent impact.
+		   When assigning credit for a unit, object_get_damage_owner checks its driver first,
+		   then whether an actor or player controls the unit. Otherwise it uses the stored owner. */
 		if (strongest_other_object_index != NONE)
 		{
 			if (havok_object_get(strongest_other_object_index)->havok_component_index != NONE)
@@ -308,12 +309,12 @@ void havok_component_apply_collision_damage(long component_index)
 			{
 				point3f position = component->contacts.data[contact_index].position;
 				// A successful transfer credits the striker for speed damage.
-				bool use_owner = strongest_other_object_index != NONE &&
+				bool use_striker_owner = strongest_other_object_index != NONE &&
 					havok_collision_apply_transferred_damage(&component->contacts.data[object_contact_index].position,
 						havok_component_object_index_get(component), speed, strongest_other_object_index, object_impulse, world_impulse);
 
 				havok_collision_apply_speed_damage(havok_component_object_index_get(component), &position,
-					world_impulse, object_impulse, speed, use_owner, strongest_other_object_index);
+					world_impulse, object_impulse, speed, use_striker_owner, strongest_other_object_index);
 			}
 		}
 		// Each saved hit starts with the damage event that can shatter its surface.

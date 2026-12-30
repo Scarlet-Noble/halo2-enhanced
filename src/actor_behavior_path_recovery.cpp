@@ -143,7 +143,7 @@ bool __stdcall actor_recovery_try_direction(long actor_index, vector3f const *di
 		point3f ahead;
 		point3f end;
 		vector3f delta;
-		long node_index;
+		long sector_index;
 		s_path_node_position location;
 
 		actor_recovery_get_probe_point(&origin, direction, probe_distance, &ahead);
@@ -155,7 +155,7 @@ bool __stdcall actor_recovery_try_direction(long actor_index, vector3f const *di
 		}
 		// The probe returns the sector index or NONE. It writes the ground point to location
 		// on a hit and copies end there on a miss.
-		node_index = path_probe_ground_along_axis(g_real_math_up3d, &end, &location, &collision.result);
+		sector_index = path_probe_ground_along_axis(g_real_math_up3d, &end, &location, &collision.result);
 		// Measure rise from the actor's height or the last probe, and drop from the fixed origin.
 		if (!(height + k_maximum_probe_rise > collision.result.point.z) ||
 			!(k_maximum_probe_drop > origin.z - collision.result.point.z))
@@ -164,9 +164,9 @@ bool __stdcall actor_recovery_try_direction(long actor_index, vector3f const *di
 		}
 
 		// Allow extra travel past the first usable sector outside the search.
-		if (node_index != NONE && (!path || path_find_search_node(path, node_index) == NONE))
+		if (sector_index != NONE && (!path || path_find_search_node(path, sector_index) == NONE))
 		{
-			s_pathfinding_node *node = &pathfinding->nodes[node_index];
+			s_pathfinding_node *node = &pathfinding->nodes[sector_index];
 
 			if ((node->flags & k_pathfinding_sector_walkable_flag) &&
 				(!(node->flags & k_pathfinding_sector_breakable_flag) ||
@@ -210,11 +210,11 @@ bool __stdcall actor_recovery_try_nearest_prop(long actor_index, s_path_search_s
 	}
 	if (closest_prop_ref_index != NONE)
 	{
-		s_prop_state_view *prop = prop_node_state(prop_node_get(closest_prop_ref_index));
+		s_prop_state_view *observation = prop_node_state(prop_node_get(closest_prop_ref_index));
 		vector3f direction;
 
 		// Use only the horizontal displacement toward the prop.
-		vector2d_from_points2d((point2f const *)&actor->position, (point2f const *)&prop->position, &direction.xy);
+		vector2d_from_points2d((point2f const *)&actor->position, (point2f const *)&observation->position, &direction.xy);
 		direction.k = 0.0f;
 		if (vector3f_normalize_get_length(&direction) == 0.0f)
 		{
@@ -333,7 +333,8 @@ bool __stdcall actor_behavior_path_recovery_move(long actor_index, s_slot *slot)
 		long owner_index;
 		s_firing_position_request request;
 
-		// A non-isolated search clears the count even if it picks no winner.
+		// Start the count at one so a search with no candidates leaves the actor isolated.
+		// A search that rules out isolation clears the count even if it picks no winner.
 		actor->isolated_search_count = 1;
 		buffer = ai_scratch_buffer_get();
 		has_valid_search_path = false;

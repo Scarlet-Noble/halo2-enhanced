@@ -78,7 +78,7 @@ struct s_camera_mode_state
 	} state;
 	long unknown50;
 	byte unknown54;
-	byte blocks_look;  /* the player's look input has no effect */
+	byte blocks_look;  /* The game skips applying yaw and pitch changes. Pitch input still affects recentering. */
 	byte blocks_input; /* player_control_build_action drops all input but the confirm button */
 	byte unknown57;
 	word seat_phase; /* an e_camera_seat_phase */
@@ -128,7 +128,7 @@ void __fastcall camera_reset_player_view(long local_index);
 
 /* Returns true if this local player uses the spectator camera.
    The camera observer receives commands from every kind of camera. */
-bool __fastcall camera_is_observer(long local_index);
+bool __fastcall camera_is_spectator(long local_index);
 
 /* Returns an e_camera_view_type. A transition to first person returns _camera_view_other until it ends.
    The spectator and the director without scripting also return _camera_view_other. */

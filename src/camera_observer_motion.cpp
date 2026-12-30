@@ -247,7 +247,7 @@ PRIVATE inline void camera_observer_build_basis(vector3f const *forward, vector3
 __declspec(noinline) vector3f *axes_get_rotation_between(vector3f const *first_forward, vector3f const *first_up,
 	vector3f const *second_forward, vector3f const *second_up, vector3f *out);
 
-// Computes the rotation from one forward and up pair to another as an axis scaled by its angle.
+// Returns out with the rotation from one forward and up pair to another as an axis scaled by its angle.
 // @retail 0x170c00
 vector3f *axes_get_rotation_between(vector3f const *first_forward, vector3f const *first_up,
 	vector3f const *second_forward, vector3f const *second_up, vector3f *out)
@@ -527,22 +527,22 @@ PRIVATE __forceinline void visibility_list_mark_used(dword *valid, long index)
 
 /* Adds a window to the head of a cluster's list.
    The original calls this helper even when a window starts a new list. */
-__declspec(noinline) void short_list_table_push(s_visibility_window_lists *table, short list_index, short value);
+__declspec(noinline) void short_list_table_push(s_visibility_window_lists *table, short cluster_index, short window_number);
 
-// Puts a value at the head of one list in a table of short lists.
+// Puts the window first in the list of views into this cluster.
 // @retail 0x173b00
-void short_list_table_push(s_visibility_window_lists *table, short list_index, short value)
+void short_list_table_push(s_visibility_window_lists *table, short cluster_index, short window_number)
 {
-	if (!visibility_list_is_used(table->valid, list_index))
+	if (!visibility_list_is_used(table->valid, cluster_index))
 	{
-		table->next[value] = NONE;
-		table->heads[list_index] = value;
-		visibility_list_mark_used(table->valid, list_index);
+		table->next[window_number] = NONE;
+		table->heads[cluster_index] = window_number;
+		visibility_list_mark_used(table->valid, cluster_index);
 	}
 	else
 	{
-		table->next[value] = table->heads[list_index];
-		table->heads[list_index] = value;
+		table->next[window_number] = table->heads[cluster_index];
+		table->heads[cluster_index] = window_number;
 	}
 }
 
@@ -556,13 +556,13 @@ struct s_visibility_window_queue
 // Queues a window for the search to follow through the open portals of its cluster.
 // The queue wraps around at the end of its array.
 // @retail 0x173b60
-void visibility_window_queue_push(s_visibility_window_queue *buffer, short value)
+void visibility_window_queue_push(s_visibility_window_queue *buffer, short window_number)
 {
 	long index = buffer->tail++;
 
 	if (buffer->tail == k_visibility_window_limit)
 		buffer->tail = 0;
-	buffer->values[index] = value;
+	buffer->values[index] = window_number;
 }
 
 /* ---- the local players ---- */
@@ -750,8 +750,9 @@ struct s_frustum_camera_view;
 #include "array_sort.h"
 #include "value_limits.h"
 
-// Lists as many clusters as fit that may be seen from a cluster, by the visibility bits stored with the level,
-// each with the whole view volume of the camera.
+// Lists the clusters that the level's visibility bits mark as visible from the given cluster, up to the collection
+// limit. A view volume is the space the camera sees through a window. Here each cluster gets the whole camera view. The
+// portal search below builds smaller volumes from the rectangles around its windows.
 // @retail 0x1733e0
 void visibility_find_potential_clusters(long cluster_index, s_visible_cluster_collection *collection,
 	s_planar_camera const *camera)
@@ -964,9 +965,11 @@ void visibility_windows_merge(s_visibility_window_lists *lists, s_visibility_win
 #define k_standard_aspect 1.3333334f
 #define k_camera_minimum_projection_depth 0.0001f
 
-/* Computes the vertical field of view from the field of view and the aspect, and turns the forward and up
-   vectors by the screen offset, about the world's up and then about the view's right. deviation becomes how
-   far this moves the forward vector, measured on the plane one unit in front of the view. */
+/* Computes the vertical field of view from the horizontal field of view and the aspect ratio.
+   Turns the forward and up vectors by the screen offset, first about the up axis of the current
+   coordinate system and then about the view's right axis. When the camera follows an object,
+   these rotations come before the conversion to world coordinates. deviation measures how far
+   the forward vector moves on the plane one unit in front of the view. */
 // @retail 0x171d90
 void camera_view_update_projection(s_view_setup *view)
 {
@@ -1017,7 +1020,9 @@ void camera_view_build_from_axes(s_view_setup *view, point3f const *position, ve
 	camera_view_update_projection(view);
 }
 
-/* From where a view sees a portal (s_portal_projection::state). At the plane of a portal both sides count. */
+/* The side from which a camera sees a portal (s_portal_projection::state).
+   At the plane, both sides count if the camera is inside the portal or clipping leaves
+   at least one vertex. Otherwise the camera sees neither side. */
 enum e_portal_view_side
 {
 	_portal_not_seen = 0,
@@ -1035,7 +1040,9 @@ enum { k_portal_test_point_limit = 128 };
 struct s_portal_view_context
 {
 	s_structure_bsp_tag const *structure;
-	s_bsp3d const *bsp; /* The level's partition tree stores portal planes as normal and distance. */
+	/* The level's partition tree stores each plane as normal and distance, in the same order
+	   as n and d in the plane3f used by plane_distance_to_point. */
+	s_bsp3d const *bsp;
 	s_planar_camera const *camera;
 };
 
@@ -1048,15 +1055,15 @@ struct s_portal_view_context
 bool portal_contains_view_origin(s_portal_view_context const *context, s_structure_portal const *portal)
 {
 	point2f points[k_portal_test_point_limit];
-	plane3f const *plane = (plane3f const *)&context->bsp->planes[portal->plane_index];
-	short axis = vector3f_get_dominant_axis(&plane->n);
-	bool use_positive_side = (byte)(plane->n.n[axis] > 0.0f ? 1 : 0) != 0;
+	s_bsp3d_plane const *plane = &context->bsp->planes[portal->plane_index];
+	short axis = vector3f_get_dominant_axis(&plane->normal);
+	bool use_positive_side = (byte)(plane->normal.n[axis] > 0.0f ? 1 : 0) != 0;
 	s_planar_camera const *camera = context->camera;
-	real distance = 0.0f - plane_distance_to_point(plane, &camera->matrix.position);
+	real distance = 0.0f - plane_distance_to_point((plane3f const *)plane, &camera->matrix.position);
 	point3f projected;
-	projected.x = plane->n.i * distance + camera->matrix.position.x;
-	projected.y = distance * plane->n.j + camera->matrix.position.y;
-	projected.z = plane->n.k * distance + camera->matrix.position.z;
+	projected.x = plane->normal.i * distance + camera->matrix.position.x;
+	projected.y = distance * plane->normal.j + camera->matrix.position.y;
+	projected.z = plane->normal.k * distance + camera->matrix.position.z;
 	point2f point;
 	point.x = projected.n[g_projection_axis_order_table[axis * 2 + use_positive_side][0]];
 	point.y = projected.n[g_projection_axis_order_table[axis * 2 + use_positive_side][1]];
@@ -1079,9 +1086,9 @@ bool portal_contains_view_origin(s_portal_view_context const *context, s_structu
 long portal_get_view_side(s_portal_view_context const *context, s_structure_portal const *portal, long point_count,
 	bool *inside)
 {
-	plane3f const *plane = (plane3f const *)&context->bsp->planes[portal->plane_index];
+	s_bsp3d_plane const *plane = &context->bsp->planes[portal->plane_index];
 	s_planar_camera const *camera = context->camera;
-	real distance = plane_distance_to_point(plane, &camera->matrix.position);
+	real distance = plane_distance_to_point((plane3f const *)plane, &camera->matrix.position);
 	long result;
 	if (fabs(distance) > k_portal_touch_distance)
 	{
@@ -1504,8 +1511,8 @@ void camera_shorten_distance_for_walls(point3f const *point, real *distance, vec
 {
 	real center_fraction = 1.0f;
 
-	/* Inside fog, the camera ignores fog planes. The unsigned byte preserves
-	   the no-fog value 0xff and the high bit that marks a plane. */
+	/* Ignore fog planes if the point the camera follows is inside fog.
+	   The unsigned byte preserves the no-fog value 0xff and the high bit that marks a plane. */
 	s_location location;
 	location_find_for_position(&location, point);
 	bool exclude_fog_planes = false;
@@ -1590,8 +1597,10 @@ void camera_shorten_distance_for_walls(point3f const *point, real *distance, vec
 		}
 	}
 	real fraction;
-	/* If an outer trace has a smaller clear fraction than the center, halvings estimate the obstacle's edge. Its
-	   position sets the blend between the two original fractions. */
+	/* If an outer trace has a smaller clear fraction than the center, halve the interval between
+	   them to estimate the obstacle's edge. Its position sets the blend between the two original
+	   fractions. lower is the end toward the center and upper the end toward the outer probe.
+	   These are signed offsets, so upper starts at either 1 or -1. */
 	if (best_offset)
 	{
 		real lower = 0.0f;

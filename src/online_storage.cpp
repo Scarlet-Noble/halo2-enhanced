@@ -1,7 +1,9 @@
 // @flags /O2 /Gr
 /* The pending message queues use online storage tasks to transfer files between the service and memory or a
-   local directory. Game results use a separate upload that keeps the compressed data in memory while trying
-   servers. For that upload, start at online_result_upload_start and online_result_upload_update. */
+   local directory. Start at online_storage_download_to_file, the first of four transfer functions.
+   online_file_task_finished reports how each transfer ends.
+   Game results use a separate upload that keeps the compressed data in memory while trying servers.
+   For that upload, start at online_result_upload_start and online_result_upload_update. */
 
 #include "http_upload_state.h"
 #include "upload_storage.h"
@@ -312,8 +314,9 @@ static __forceinline long storage_error(HRESULT error)
 	}
 }
 
-// Starts the task that downloads a file from online storage to a directory; returns an
-// e_online_storage_status.
+// Starts a download from online storage to a local directory and returns an e_online_storage_status.
+// In all four transfer functions, _online_storage_done means the task started. The queue waits
+// for online_file_task_finished to report how the transfer ended.
 // @retail 0xb4810
 long online_storage_download_to_file(long owner_kind, long controller, struct _XUID owner, wchar_t const *filename,
 	char const *directory, long *task_out)

@@ -12,10 +12,12 @@
    in its revival pose and check whether a flinch knocks a weapon loose. Also here are the events and the end of an
    animation, first-person weapon animations and the switch between a biped's physics modes.
    unit_action_on_animation_event handles blows. unit_action_on_animation_end chooses what plays next.
-   A biped is a unit that moves on foot. Its root node sets the position and orientation of the whole pose.
+   A unit is a biped or a vehicle. A biped moves on foot. Its root node sets the position and orientation
+   of the whole pose.
 
    A unit's animations are named by a mode, such as crouched, flying or the label of its seat, and by an action
    within the mode. An animation marks moments with events. The primary event is that of a blow or a release.
+   A marker is a named location on a model, such as the spot where a hand holds a grenade.
    A tag is a definition stored in the map. A weapon tag supplies settings such as the reload style. */
 
 #include "collision_flags.h"
@@ -216,15 +218,15 @@ enum
 #define k_smash_up_weight 1.5f
 #define k_melee_forward_speed_fraction 0.9f
 
-// Describes a unit's entry in g_object_headers. In s_object_header_datum, unknown00 is the
-// identifier and unknown04 holds the cluster index and allocation size. A reference in
+// Describes a unit's entry in g_object_headers. The two byte arrays hold the identifier,
+// cluster index and allocation size from s_object_header_datum. A reference in
 // unit_action_attach_to_seat binds directly to the unit pointer here.
 struct s_unit_action_header
 {
-	byte unknown00[2];
+	byte identifier_bytes[2];
 	byte flags;
 	byte type;
-	byte unknown04[4];
+	byte cluster_and_size_bytes[4];
 	s_unit_record *unit;
 };
 
@@ -319,8 +321,10 @@ void unit_action_on_animation_event(long unit_index, long animation_name, long p
 	}
 }
 
-// Finishes the action whose animation has ended and chooses the next mode and animation. An overlay, which
-// plays on top of the base animation, passes NULL for both names.
+// Handles the end of an animation and chooses what plays next. If the base animation is a seat
+// entry, its mode selects the action to finish, even when an overlay ends. Otherwise the name
+// of the ending animation selects the action. An overlay plays on top of the base animation
+// and passes NULL for both names.
 // @retail 0xe6b00
 void unit_action_on_animation_end(long unit_index, long animation_name, long *mode_name, long *action_name)
 {
@@ -482,8 +486,8 @@ void unit_action_on_animation_end(long unit_index, long animation_name, long *mo
 		long weapon_index = unit_action_hand_weapon_get(UNIT_RECORD_AT(unit_index), _unit_hand_primary);
 
 		if (weapon_index != NONE &&
-			((s_weapon_definition const *)g_tag_instances[((s_unit_action_header *)objects->data)
-				[weapon_index & k_object_pool_index_mask].unit->definition_index & k_tag_index_mask].bytes)->reload_style ==
+			((s_weapon_definition const *)g_tag_instances[((s_object_header_datum *)objects->data)
+				[weapon_index & k_object_pool_index_mask].object->definition_index & k_tag_index_mask].bytes)->reload_style ==
 				_reload_style_second_barrel_overheat)
 		{
 			unit_request_by_type(unit_index, _unit_request_overheated);
@@ -495,8 +499,8 @@ void unit_action_on_animation_end(long unit_index, long animation_name, long *mo
 		long weapon_index = unit_action_hand_weapon_get(UNIT_RECORD_AT(unit_index), _unit_hand_offhand);
 
 		if (weapon_index != NONE &&
-			((s_weapon_definition const *)g_tag_instances[((s_unit_action_header *)objects->data)
-				[weapon_index & k_object_pool_index_mask].unit->definition_index & k_tag_index_mask].bytes)->reload_style ==
+			((s_weapon_definition const *)g_tag_instances[((s_object_header_datum *)objects->data)
+				[weapon_index & k_object_pool_index_mask].object->definition_index & k_tag_index_mask].bytes)->reload_style ==
 				_reload_style_second_barrel_overheat)
 		{
 			unit_request_by_type(unit_index, _unit_request_offhand_overheated);
@@ -522,9 +526,10 @@ void unit_action_reset(long unit_index)
 	actions->pose_mode = _unit_pose_none;
 }
 
-// Tells whether the unit has the requested animation in its current mode, as an overlay or as a base animation.
-// With use_default_mode supplied, it also checks the default mode while the unit is still in the mode it has
-// after a script, and tells the caller if the animation was found there.
+// Returns true if the unit has the requested overlay or base animation in its current mode
+// or finds it in the optional search of the default mode.
+// Supplying use_default_mode permits that search while the unit is in the mode it has after a script.
+// The function sets the flag to true only when that search finds the animation.
 // @retail 0xe7020
 bool unit_action_animation_has_requested(long unit_index, bool *use_default_mode, long animation_name)
 {
@@ -971,6 +976,7 @@ void __stdcall unit_action_release_grenade(long unit_index, bool interrupted, po
 						left = *up;
 					cross3f(&forward, &left, &throw_up);
 					vector3f_normalize_get_length(&throw_up);
+					// The vector helper treats the three coordinates of each point as components.
 					vector3f_add_scaled((vector3f const *)&origin, &forward, settings->grenade_forward_offset, (vector3f *)&position);
 					vector3f_add_scaled((vector3f const *)&position, &left, settings->grenade_left_offset, (vector3f *)&position);
 					vector3f_add_scaled((vector3f const *)&position, &throw_up, settings->grenade_up_offset, (vector3f *)&position);
@@ -1187,7 +1193,8 @@ done:
 /* Advances the throw and returns true while the grenade or its animation still needs an update.
    Creates the grenade on tick two. Releases it on the first later tick at or past the animation
    event, or on tick three if there is no event. After release or failed creation, a later update
-   returns false once neither throw animation is playing. */
+   returns false once neither throw name matches an action overlay or the requested base animation.
+   A paused animation still counts. */
 // @retail 0xe8380
 bool __stdcall unit_action_throw_grenade_update(long unit_index, long request_type)
 {
@@ -1305,7 +1312,7 @@ void __stdcall unit_action_reset_weapon_animations(long unit_index, bool primary
 		if (TEST_FIELD_BIT(seat->flags.controls_weapon) && !TEST_FIELD_BIT(seat->flags.can_steer) && weapon_index != NONE)
 		{
 			s_weapon_definition const *weapon_definition = (s_weapon_definition const *)
-				g_tag_instances[UNIT_RECORD_AT(weapon_index)->definition_index & k_tag_index_mask].bytes;
+				g_tag_instances[OBJECT_DATUM_AT(weapon_index)->definition_index & k_tag_index_mask].bytes;
 
 			weapon_class = weapon_definition->animation_weapon_class;
 			weapon_type = weapon_definition->animation_weapon_type;
@@ -1356,7 +1363,7 @@ void __stdcall unit_action_draw_weapon(long unit_index, long animation_mode, boo
 		if (weapon_index != NONE)
 		{
 			s_weapon_definition const *weapon_definition = (s_weapon_definition const *)
-				g_tag_instances[UNIT_RECORD_AT(weapon_index)->definition_index & k_tag_index_mask].bytes;
+				g_tag_instances[OBJECT_DATUM_AT(weapon_index)->definition_index & k_tag_index_mask].bytes;
 			long weapon_class = weapon_definition->animation_weapon_class;
 
 			// A rider may keep the seat animation when the weapon has no matching set.
@@ -1568,7 +1575,7 @@ bool __stdcall unit_action_drop_weapon(long unit_index, s_unit_request *request)
 		long other_weapon_index = unit_action_pool_hand_weapon_get(other_hand_pool, unit_index, primary != false);
 
 		if (other_weapon_index != NONE &&
-			UNIT_RECORD_AT(weapon_index)->definition_index == UNIT_RECORD_AT(other_weapon_index)->definition_index)
+			OBJECT_DATUM_AT(weapon_index)->definition_index == OBJECT_DATUM_AT(other_weapon_index)->definition_index)
 		{
 			weapon_merge_ammunition(other_weapon_index, weapon_index);
 		}
@@ -1589,7 +1596,7 @@ bool __stdcall unit_action_drop_weapon(long unit_index, s_unit_request *request)
 			long user_index = player_get_user_index(unit_get_player_index(unit_index));
 
 			if (user_index != NONE)
-				hud_message_expire_item_count(user_index, UNIT_RECORD_AT(weapon_index)->definition_index);
+				hud_message_expire_item_count(user_index, OBJECT_DATUM_AT(weapon_index)->definition_index);
 		}
 		dropped = true;
 	}
@@ -1821,12 +1828,14 @@ bool __stdcall unit_action_begin_closing(long unit_index, s_unit_request *reques
 	return unit_action_open_or_close(unit_index, request, _animation_close);
 }
 
+// Turn an unattached unit to a horizontal heading or cancel the blend from its previous pose.
 // The impulse and facing handlers call these helpers out of line to match the original's code.
 __declspec(noinline) void unit_action_set_horizontal_facing(long unit_index, point2f const *facing);
 __declspec(noinline) void object_cancel_pose_blend(long unit_index);
 
 // Requests a single animation, called an impulse, and returns true if it starts or is already
-// playing as the base animation. Switches to the default mode if needed.
+// playing as the base animation. If the search finds it only in the default mode, the unit
+// tries to switch to that mode. It requests the animation even if the switch fails.
 // An unattached unit can turn to the requested heading.
 // @retail 0xe9690
 bool __stdcall unit_action_play_impulse(long unit_index, s_unit_request *request)
@@ -1865,6 +1874,8 @@ bool __stdcall unit_action_play_impulse(long unit_index, s_unit_request *request
 	return result;
 }
 
+// Requests an animation and returns true if it starts or is already playing as the base animation.
+// A base animation can turn an unattached unit toward the supplied heading or its aim.
 // The melee fallbacks call unit_action_play_facing_animation out of line to match the original's code.
 __declspec(noinline) bool unit_action_play_facing_animation(long unit_index, long animation_name, bool keep_blend,
 	vector3f const *facing, c_animation_channel **channel_out);
@@ -2194,7 +2205,7 @@ bool __stdcall unit_action_start_melee_strike(long unit_index, long mode, long t
 			result = true;
 		}
 
-		// Only a timed strike or a lunge becomes an active attack.
+		// A strike or recovery needs a clip for timing. A lunge uses its own timer.
 		if (result)
 		{
 			actions->active[0] |= k_unit_request_melee_attack_flag;
@@ -3031,7 +3042,9 @@ void __stdcall unit_action_finish_forced_dismount(long unit_index, long request_
 	}
 }
 
-// Returns true while the ejection animation plays. When it stops, ejects the rider and returns false.
+// Returns true while an action overlay or the requested base animation has the ejection name.
+// The name still counts if the base animation plays idle instead. Once the name disappears,
+// ejects the rider and returns false.
 // @retail 0xeb5a0
 bool __stdcall unit_action_vehicle_ejection_update(long unit_index, long request_type)
 {
@@ -3127,7 +3140,7 @@ struct s_unit_request_move
 	point3f point;
 	point2f facing;
 	bool immediate;
-	byte unknown19[sizeof(s_unit_request) - (offsetof(s_unit_request, vertical.immediate) + sizeof(byte))];
+	byte unused_request_tail[sizeof(s_unit_request) - (offsetof(s_unit_request, vertical.immediate) + sizeof(byte))];
 };
 CHECK_SIZE(s_unit_request_move, sizeof(s_unit_request));
 CHECK_OFFSET(s_unit_request_move, point, offsetof(s_unit_request, vertical.point));
@@ -3255,7 +3268,7 @@ struct s_unit_request_cover_pose
 	point3f point;
 	vector3f facing;
 	short mode;
-	byte unknown1e[2];
+	byte unused_request_tail[2];
 };
 CHECK_SIZE(s_unit_request_cover_pose, sizeof(s_unit_request));
 CHECK_OFFSET(s_unit_request_cover_pose, point, offsetof(s_unit_request, cover_pose.point));
@@ -3421,7 +3434,7 @@ bool __stdcall unit_action_play_named_pose(long unit_index, s_unit_request *requ
 	object_get_world_position(unit_index, &point);
 	unit_action_seat_facing_get(UNIT_RECORD_AT(unit_index), &facing);
 
-	long mode_name = request->named_pose.state_name;
+	long mode_name = request->named_pose.animation_mode_name;
 	long pose_mode = request->named_pose.mode;
 
 	return unit_action_start_positioned_pose(unit_index, mode_name, pose_mode, _animation_enter, &point, &facing);
@@ -4052,6 +4065,7 @@ void __stdcall unit_action_jump_preparation_finished(long unit_index, long reque
 		biped_apply_takeoff_velocity(unit_index);
 }
 
+// Convert a point from local to world coordinates or from world to local coordinates.
 // These declarations let the console compiler inline the transforms before their definitions.
 PRIVATE __forceinline point3f *unit_action_transform_point(transform4x3f const *matrix, point3f const *point, point3f *out);
 PRIVATE __forceinline point3f *unit_action_untransform_point(transform4x3f const *matrix, point3f const *point, point3f *out);
@@ -4067,7 +4081,7 @@ PRIVATE __forceinline void unit_action_frame_build(transform4x3f *out, point3f c
 	out->position = *position;
 }
 
-// Converts local coordinates to a point in the world. The caller has already applied the matrix scale.
+// Converts local coordinates to a world point in out and returns out. The caller has already applied the matrix scale.
 PRIVATE __forceinline point3f *unit_action_point_to_world(transform4x3f const *matrix, real local_x, real local_y, real local_z, point3f *out)
 {
 	out->x = matrix->up.i * local_z + matrix->left.i * local_y + matrix->forward.i * local_x + matrix->position.x;
@@ -4281,9 +4295,9 @@ bool __stdcall unit_action_squad_spawn_update(long unit_index, long request_type
 }
 
 /* Schedules the weapon check in unit_action_resolve_weapon_loss and always returns true.
-   The unit tries two flinch animations. The check falls on the animation event or one third
-   of the way through the clip if it has no event. If neither animation starts, the check
-   runs on the next update. */
+   The unit tries the flinch action in flinch mode first. If that fails, it tries default mode.
+   The check falls on the animation event or one third of the way through the clip if it has
+   no event. If both attempts fail, the check runs on the next update. */
 // @retail 0xed800
 bool __stdcall unit_action_start_flinch(long unit_index, s_unit_request *request)
 {
@@ -4331,8 +4345,8 @@ bool __stdcall unit_action_resolve_weapon_loss(long unit_index, long request_typ
 
 		if (weapon_index != NONE &&
 			// The byte that holds is_melee_weapon is read alone to match the original's code.
-			!(((s_weapon_definition const *)g_tag_instances[((s_unit_action_header *)objects->data)
-				[weapon_index & k_object_pool_index_mask].unit->definition_index & k_tag_index_mask].bytes)
+			!(((s_weapon_definition const *)g_tag_instances[((s_object_header_datum *)objects->data)
+				[weapon_index & k_object_pool_index_mask].object->definition_index & k_tag_index_mask].bytes)
 				->flag_bytes[k_weapon_flags_high_byte] & k_melee_weapon_high_byte_mask))
 		{
 			long actor_index = unit->actor_index;
@@ -4397,8 +4411,8 @@ void __stdcall unit_action_place_deployed_weapon(long unit_index)
 	if (weapon_index != NONE)
 	{
 		s_weapon_definition const *weapon_definition = (s_weapon_definition const *)
-			g_tag_instances[((s_unit_action_header *)objects->data)
-				[weapon_index & k_object_pool_index_mask].unit->definition_index & k_tag_index_mask].bytes;
+			g_tag_instances[((s_object_header_datum *)objects->data)
+				[weapon_index & k_object_pool_index_mask].object->definition_index & k_tag_index_mask].bytes;
 
 		if (weapon_definition->deployed_definition_index != NONE)
 		{
@@ -4571,9 +4585,8 @@ void unit_action_face_aim(long unit_index)
 		unit_action_set_horizontal_facing(unit_index, &facing);
 }
 
-/* Converts a local point to world coordinates. The inverse helper below converts a world point
-   to local coordinates. These are inline forms of transform4x3f_apply_point and matrix4x3_unapply_point.
-   At zero scale the forward transform returns the frame origin and the inverse returns the zero point. */
+/* Converts a local point to world coordinates in out and returns out.
+   This inline form of transform4x3f_apply_point maps a point to the frame origin at zero scale. */
 PRIVATE __forceinline point3f *unit_action_transform_point(transform4x3f const *matrix, point3f const *point, point3f *out)
 {
 	real x = point->x;
@@ -4592,6 +4605,8 @@ PRIVATE __forceinline point3f *unit_action_transform_point(transform4x3f const *
 	return out;
 }
 
+/* Converts a world point to local coordinates in out and returns out.
+   This inline form of matrix4x3_unapply_point writes the zero point at zero scale. */
 PRIVATE __forceinline point3f *unit_action_untransform_point(transform4x3f const *matrix, point3f const *point, point3f *out)
 {
 	if (matrix->scale != 0.0f)

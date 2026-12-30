@@ -2,7 +2,8 @@
 /* King of the Hill scores players inside a boundary drawn from map markers.
    Territories awards points for holding marked areas after capture. Both modes use these
    rules to update scores, show who controls each objective and send changes to clients.
-   Both modes adjust spawn scores near objectives. A territory counts for its holder and teammates.
+   Both modes adjust spawn scores near objectives. A territory affects spawn scores for its
+   holder and teammates. Only the holder earns the individual point.
    The hill outline is a spline, a loop of curves sampled at 32 points for scoring and drawing.
    In hill_game_engine.cpp, c_hill_game_engine::update calls hill_update_scores below.
    In this file, c_territories_game_engine::update handles captures and scoring for Territories. */
@@ -1447,6 +1448,8 @@ void c_territories_game_engine::build_mode_update(dword *flags, long state_size,
 // Places a flag with the holder's colors and emblem at the territory marker.
 // Returns the flag's object index or NONE if the marker is missing or creation fails.
 // The territory number identifies this flag in the list of objectives.
+// Both flag operations pass the appearance bytes in s_player_datum as an s_player_appearance
+// so the color lookup can read the four palette indices.
 // @retail 0x2c0980
 long territory_create_item(long player_index, long territory)
 {

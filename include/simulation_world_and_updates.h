@@ -1,4 +1,6 @@
 /* The simulation world tracks the machines in a game, their connections and who hosts.
+   The authority is the host. It sends tick updates to synchronous clients and changes to
+   individual entities to distributed clients. Each view tracks one remote machine.
    The watcher follows changes to session membership. Each tick the world combines player
    and actor controls with changes to the players and machines. It also rates each player's
    connection for the scoreboard.
@@ -67,13 +69,13 @@ bool __fastcall simulation_connection_get_quality(s_player_connection_statistics
 /* Gets the e_connection_stage for the joining screen, or none without a simulation. */
 long __fastcall simulation_get_connection_stage(void);
 
-/* Sets up a player's slot in the world and selects a control mode from the game mode and whether the player
+/* Sets up a player's slot in the world and selects a control mode from the simulation mode and whether the player
    is local. Resets a local player's camera if players control the cameras. */
 void __fastcall simulation_world_add_player(c_simulation_world_state *world, long player_index);
 
 /* Assigns a unit to an actor slot and resets the slot's controls, even if occupied. Returns the slot. NONE
    requests the first free slot and returns NONE when all 16 are taken. */
-long __fastcall simulation_world_add_actor(long actor_index, c_simulation_world_state *world, long unit_index);
+long __fastcall simulation_world_add_actor(long actor_slot_index, c_simulation_world_state *world, long unit_index);
 
 /* Returns true if it stores the next matching view in out and advances past it.
    At the end it returns false and leaves out alone. */
@@ -93,9 +95,9 @@ bool __fastcall simulation_is_running(void);
 bool __fastcall simulation_is_waiting_to_run(void);
 
 /* Stores an actor's controls, one s_unit_control_input from state, and stamps them with the game tick. Only the
-   authority does so. actor_index is a control slot from 0 to 15. Empty slots are skipped. */
+   authority does so. actor_slot_index is a control slot from 0 to 15. Empty slots are skipped. */
 void __fastcall simulation_world_set_actor_control(
-	c_simulation_world_state *world, long actor_index, const dword *state);
+	c_simulation_world_state *world, long actor_slot_index, const dword *state);
 
 /* Frees the player slot and removes its bit from the player mask of each established client view. */
 void __fastcall simulation_world_remove_player(c_simulation_world_state *world, long player_index);
@@ -129,8 +131,9 @@ bool __fastcall simulation_machine_is_ready(const s_machine_address *address);
 /* Returns true only if the simulation is initialized and has halted. */
 bool __fastcall simulation_is_halted();
 
-/* Changes the connection state. Leaving running stops catch-up and ticks. A failed join releases any
-   join buffer and increments the failure count. */
+/* Changes the connection state. Any destination other than _world_connection_running stops
+   ticks, including catch-up ticks during a join. A failed join releases any join buffer
+   and increments the failure count. */
 void __fastcall world_set_connection_state(c_simulation_world_state *world, long connection_state);
 
 /* Suspends the world of a host that is leaving the session. A running host enters the suspending state for one
@@ -172,9 +175,10 @@ bool __fastcall simulation_update_write_to_buffer(long capacity, byte *destinati
    The buffer holds size bytes. A leading debug marker or an invalid update returns false. */
 bool __fastcall simulation_update_read_from_buffer(void *block, byte *source, long size);
 
-/* Hands over the actions of this machine's players. A synchronous client sends them to the authority once
-   synchronized. Other machines give them to the players' simulation controllers. Each bit of mask selects the
-   action at the same local user slot, 0 to 3. */
+/* Hands over the actions of this machine's players. A synchronous client must already have
+   a view of the authority. It sends actions only once that view is synchronized.
+   Other machines give the actions to the players' simulation controllers.
+   Each bit of mask selects the action at the same local user slot, 0 to 3. */
 void __fastcall simulation_world_submit_local_actions(
 	c_simulation_world_state *world, s_player_action *actions, dword mask);
 

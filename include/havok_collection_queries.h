@@ -1,5 +1,7 @@
-/* Declares collision queries that work without a stored agent. Each query filters the collection's
-   children by key and chooses a collision test for each accepted child and the other shape.
+/* Declares collision queries between a shape collection and another shape.
+   A collection agent keeps track of which children are paired with the other shape between
+   updates. These queries work without an agent. Each query filters the collection's children
+   by key and chooses a collision test for each accepted child and the other shape.
    This header also defines the input header and constants that the two reversed casts share. */
 
 #ifndef HAVOK_COLLECTION_QUERIES_H
@@ -32,8 +34,10 @@ void __cdecl havok_collection_query_closest_points(
 	s_havok_collection_query_side const *collection_body, s_havok_collection_query_side const *other_body,
 	s_havok_collection_query_input const *input, void *collector);
 
-/* Casts every accepted child against the other body. The optional start_collector receives closest
-   points at the start of the path. */
+/* Tests each accepted child for collisions as the collection moves along a straight path.
+   The input must contain the full cast settings and displacement. The collection reads the
+   dispatcher and filter at the start of the input and passes the whole input to each cast.
+   The optional start_collector receives closest points at the start of the path. */
 void __cdecl havok_collection_query_linear_cast(
 	s_havok_collection_query_side const *collection_body, s_havok_collection_query_side const *other_body,
 	s_havok_collection_query_input const *input, void *collector, void *start_collector);

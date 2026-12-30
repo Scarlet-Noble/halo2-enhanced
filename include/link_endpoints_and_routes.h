@@ -57,9 +57,9 @@ bool __fastcall network_link_add_route(
    The loop skips that replacement, so some connections can stay open. */
 void __fastcall network_link_close_connections(c_packet_link *link);
 
-/* Updates the connections in route order and closes one whose machine cannot be reached. A connection that closes
-   can bring the last route into its slot. The loop skips that connection's update and can clear its
-   host_unreachable flag without closing it. */
+/* Updates connections in route order and closes each one it visits if its route reports an unreachable host
+   and the connection is still open. Closing a connection can move the last route into its slot.
+   The loop skips the replacement's update and can clear its host_unreachable flag without closing it. */
 void __fastcall network_link_update_connections(c_packet_link *link);
 
 /* Sends the gateway's packet without a connection. The packet can contain several messages.
@@ -80,9 +80,9 @@ void __fastcall network_link_send_connection_packet(
 	c_packet_link *link, long connection_index, s_bitstream const *stream, long voice_size,
 	void const *voice, long *size_out);
 
-/* Receives waiting packets and passes on those that have a valid address and format.
-   A packet from a valid address restarts the search at endpoint zero, even if its format is invalid.
-   A full pass without a packet from a valid address ends the receive loop. */
+/* Receives nonempty packets and passes on those that have a valid address and format.
+   A nonempty packet from a valid address restarts the search at endpoint zero, even if its format is invalid.
+   A full pass without such a packet ends the receive loop. */
 void __fastcall network_link_receive(c_packet_link *link);
 
 /* Returns true if the address is the IPv4 loopback address, 127.0.0.1. */

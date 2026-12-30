@@ -460,8 +460,8 @@ void c_menu_background_channel::dispose()
 	state = NONE;
 }
 
-// Shows, hides or fades the main menu background according to the screen with focus, then updates its widgets.
-// Loads the background first if the main menu has none.
+// Shows, hides or fades the background according to the screen with focus in the shared menu window.
+// Loads the background first if the main menu has none. Then updates the background's widgets.
 // @retail 0x234ccd
 void c_menu_background_channel::update()
 {
@@ -652,8 +652,8 @@ void c_screen_history_channel::dispose()
 	preserves_history = false;
 }
 
-// Sets the next screen and saves the current screen and its focus in the history unless the request
-// skips or clears history.
+// Queues the next screen and saves a request to reopen the current screen with its focus restored.
+// A request that skips or clears history saves nothing. A request that clears history also drops all earlier entries.
 // @retail 0x2354aa
 void c_screen_history_channel::set_next(c_ui_screen *screen, s_screen_parameters *new_request)
 {
@@ -686,7 +686,7 @@ void c_screen_history_channel::go_back()
 
 // Goes back count screens, treating counts below one as one. The saved loader queues the destination itself
 // (screen_queue_in_window), marked so that the screen it replaces is not saved again. If the history has too few
-// entries, the current screen closes, but only if closes_when_history_empty is set.
+// entries, the window discards them all. It closes the current screen only if closes_when_history_empty is set.
 // @retail 0x23553f
 void c_screen_history_channel::go_back_by(short count)
 {

@@ -1,8 +1,10 @@
 // @flags /O2 /arch:SSE /Gr
 /* Multiplayer scoring uses the victim's damage history to credit kills, assists and betrayals.
    Start at game_engine_score_unit_death. The scores stand in one table, s_statborg, with a row for each player
-   and each team. They carry across rounds, and the host replicates them: it sends every row that has changed to
-   the other machines. Taking the address of an argument keeps its stack slot for later reads. */
+   and each team. A kill streak ends at death or at the end of a round. A kill chain counts successive
+   kills at most four seconds apart. Scores carry across rounds. The host sends a row to the other machines when any of its
+   nine shared columns changes. Player streaks and the last kill time stay local.
+   Taking the address of an argument keeps its stack slot for later reads. */
 
 #include "game_loop.h"
 #include "game_time.h"
@@ -209,11 +211,11 @@ void __stdcall game_engine_score_unit_death(s_statborg *score_table, long object
 	s_unit_record *unit = (s_unit_record *)OBJECT_DATUM_AT(object_index);
 
 	// An enemy named in the report has exclusive claim to the kill.
-	short reported_slot = NONE;
+	short reported_damage_source_index = NONE;
 	bool consider_other_attackers = true;
 	if (reported_player != NONE && game_is_team_hostile((short)victim_team, (short)reported_team))
 		consider_other_attackers = false;
-	short credited_slot = NONE;
+	short credited_damage_source_index = NONE;
 	real most_damage = -FLT_MAX;
 	s_unit_damage_source *record;
 	short i;
@@ -226,7 +228,7 @@ void __stdcall game_engine_score_unit_death(s_statborg *score_table, long object
 		if (player_index == NONE)
 			continue;
 		if (player_index == reported_player)
-			reported_slot = i;
+			reported_damage_source_index = i;
 		else
 		{
 			if (!consider_other_attackers)
@@ -238,22 +240,22 @@ void __stdcall game_engine_score_unit_death(s_statborg *score_table, long object
 		// The unsigned cutoff excludes all normal hit times during the first six seconds.
 		if ((dword)record->time > (dword)credit_cutoff && record->amount > most_damage)
 		{
-			credited_slot = i;
+			credited_damage_source_index = i;
 			most_damage = record->amount;
 		}
 	}
 
 	// Only a valid damage source can set the threshold for assists.
-	if (credited_slot == NONE)
-		credited_slot = reported_slot;
+	if (credited_damage_source_index == NONE)
+		credited_damage_source_index = reported_damage_source_index;
 	bool kill_uncredited = false;
 	real assist_threshold = 0.0f;
 	long assist_count = 0;
 	long betrayal_assist_count = 0;
-	if (credited_slot != NONE)
+	if (credited_damage_source_index != NONE)
 	{
-		s_unit_damage_source const *selected_record = &unit->damage_sources[credited_slot];
-		damage_code = unit->damage_codes[credited_slot];
+		s_unit_damage_source const *selected_record = &unit->damage_sources[credited_damage_source_index];
+		damage_code = unit->damage_codes[credited_damage_source_index];
 		if (datum_get_inlined(g_player_records, selected_record->player_index))
 		{
 			killer = selected_record->player_index;
@@ -375,7 +377,8 @@ void __stdcall game_engine_score_unit_death(s_statborg *score_table, long object
 }
 
 // Adds delta, as a signed short, to one column of a player's row and keeps it within the score limits.
-// The game results get the new total in their own table under counter, or nothing if counter is NONE.
+// If counter is not NONE and game results are enabled and unlocked, the results table records
+// the new total under counter, subject to its own limits.
 // Team variants can apply the same change to the player's team.
 // @retail 0x1e9ce0
 void game_engine_add_player_statistic(long player_index, long counter, s_statborg *statistics,

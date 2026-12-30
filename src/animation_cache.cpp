@@ -59,7 +59,8 @@ dword g_animation_cache_memory;
 long g_animation_cache_memory_size;
 long g_animation_cache_page_count;
 
-// A load and the block it fills share a handle.
+// A load and the block it fills share a pool handle. The load's handle field
+// holds the separate handle of the asynchronous file read.
 s_record_pool *g_animation_cache_loads;
 s_record_pool *g_animation_cache_requests;
 /* The system time in milliseconds from which a full request array is noted again, k_requests_full_interval_ms after the
@@ -538,8 +539,9 @@ static __forceinline byte *request_datum_iterator_next(s_data_datum_iterator *it
 }
 
 /* Starts queued animation reads, urgent requests first.
-   Advance reads pause when tasks_added exceeds its limit. This count includes the tasks pending
-   at the last recount and every task submitted since, even those that have finished.
+   Skip both passes if tasks_added exceeds its limit on entry. Neither pass checks it again.
+   This count includes the tasks pending at the last recount and every task submitted since,
+   even those that have finished.
    Unfinished loads and each request removed share the load limit, even if the resource already has a block.
    Requests that cannot get a block stay in the queue. */
 // @retail 0x1239d0

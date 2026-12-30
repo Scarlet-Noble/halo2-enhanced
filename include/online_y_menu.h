@@ -53,7 +53,8 @@ public:
 	virtual long get_item_count();
 	virtual void *get_items(long *count);
 
-	/* Select a friend or open the keyboard for a new friend request on the empty row. */
+	/* Open a message from the selected friend or, if none qualifies, the friend's actions.
+	   Skip clan invitations. The empty row opens the keyboard for a new friend request. */
 	void handle_item(s_controller_reference **controller, long *datum_index);
 
 	/* the gamertag typed into the virtual keyboard */
@@ -81,7 +82,8 @@ public:
 	virtual long get_item_count() { return NUMBEROF(items); }
 	virtual void *get_items(long *count);
 
-	/* Select a member. The empty row offers an invitation or clan creation when allowed. */
+	/* Open a message from the selected clan member or, if none qualifies, the member's actions.
+	   Skip friend requests. The empty row offers an invitation or clan creation when allowed. */
 	void handle_item(s_controller_reference **controller, long *reference_index);
 
 	/* the gamertag typed into the virtual keyboard */
@@ -178,6 +180,8 @@ class c_y_menu_recent_players_screen : public c_y_menu_tab_screen
 public:
 	c_y_menu_recent_players_screen(long channel, long window_slot, word user_flags);
 
+	/* Close the menu and return true for B, Y and Back.
+	   Pass other events, including X, to the base screen and return its result. */
 	virtual bool handle_event(s_widget_event *event);
 	/* Initialize the tab and its child widgets. The original shares this code with the friends tab. */
 	virtual void load(void *parameters) { c_ui_widget::initialize(); }

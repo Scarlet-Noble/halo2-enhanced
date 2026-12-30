@@ -1,15 +1,16 @@
 /* Records the first betrayer, checks whether the victim's prompt is active and handles
    removal on the host. A teammate who assists in the kill can be recorded before the killer.
-   player_lifecycle.cpp sends a client's request to the host. The host removes the whole
-   machine. player_betrayal_limits.cpp keeps the scores behind the prompt. */
+   player_lifecycle.cpp sends a client's request to the host. A successful boot removes
+   the whole machine. player_betrayal_limits.cpp keeps the scores behind the prompt. */
 
 #ifndef PLAYER_BETRAYAL_PROMPT_H
 #define PLAYER_BETRAYAL_PROMPT_H
 
 #include "base_definitions.h"
 
-/* Keeps the teammate who betrayed a player, for the prompt, and tells the clients. Only the first one
-   counts until the player lives again. */
+/* Records the first teammate who betrayed the victim for the prompt. Later calls leave that choice
+   in place until the victim respawns. The distributed host marks the change for the next update
+   to clients if it owns the victim's simulation entity. */
 void __fastcall game_engine_record_betrayer(long player_index, long betrayer_player_index);
 
 /* Returns true while the betrayal prompt is active and only then writes the betrayer's index.

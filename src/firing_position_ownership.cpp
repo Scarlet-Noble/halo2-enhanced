@@ -130,16 +130,16 @@ s_firing_position_definition_view *firing_position_resolve_reference(s_reference
 
 	if (!REFERENCE_EQUAL(reference, g_firing_position_none))
 	{
-		word zone_index = reference.block_or_type;
+		word zone_or_set = reference.block_or_type;
 
-		if (zone_index & k_dynamic_firing_position_flag)
+		if (zone_or_set & k_dynamic_firing_position_flag)
 		{
 			result = dynamic_firing_points_get_entry(reference);
 		}
 		else
 		{
 			long index = reference.entry_index;
-			s_scenario_firing_zone *zone = &g_scenario->candidate_zones[zone_index];
+			s_scenario_firing_zone *zone = &g_scenario->candidate_zones[zone_or_set];
 			if (index >= 0 && index < zone->count)
 				result = &zone->positions[index];
 		}
@@ -242,8 +242,9 @@ PRIVATE inline void reference_table_replace(hash_table *table, void *key, void c
 		memcpy(node->data, owner_index, table->data_size);
 }
 
-// Keeps the previous owner's claim clear before actor_claim_firing_position looks up the table
-// entry to replace its owner. The barrier preserves the order of a store and a load.
+// Prevents the compiler from moving a memory read or write across the barrier.
+// In actor_claim_firing_position the write that clears the previous owner's claim must
+// precede the table lookup that replaces the owner.
 // Written this way to match the original's code.
 extern "C" void _ReadWriteBarrier(void);
 #pragma intrinsic(_ReadWriteBarrier)

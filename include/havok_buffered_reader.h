@@ -30,7 +30,7 @@ public:
 	c_havok_buffered_reader(c_havok_stream_reader *source_, long size_);
 	virtual ~c_havok_buffered_reader();
 
-	/* True while bytes remain in the buffer or the source is readable. */
+	/* Returns a status whose value is true while the buffer has unread bytes or the source is readable. */
 	virtual s_havok_stream_status status();
 
 	/* Returns the number of bytes copied, possibly short if a refill fails. A valid mark at zero
@@ -52,7 +52,7 @@ public:
 	/* Returns 0 on rewind or 1 if the mark is absent. Only a refill checks the limit. */
 	virtual long rewind_mark();
 
-	/* Returns true if the reader has a source and that source supports seeking. */
+	/* Returns a status whose value is true if the reader has a source and that source supports seeking. */
 	virtual s_havok_stream_status seek_supported();
 
 	/* Seeks the source and returns 0 on success or 1 on failure.

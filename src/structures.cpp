@@ -232,16 +232,18 @@ bool structure_get_lightmap_triangle(s_collision_test_result const *collision, s
 			long part_index;
 			long part_offset;
 			CONSOLE_ONLY(point3f vertices[k_triangle_vertex_count];)
-			bool valid = true;
+			bool can_test_triangle = true;
 
 			// Look up the triangle's part, load its vertices and test whether they contain the hit point.
 			// The part count and array form the prefix expected by the part lookup.
 			geometry_part_list_find_index(reference->first_index, (s_geometry_part_list const *)section, &zero_out, &part_index, &part_offset);
 			for (long vertex = 0; vertex < k_triangle_vertex_count; vertex++)
 			{
-				valid = valid && structure_section_get_vertex(section, indices[vertex], &vertices[vertex] PORT_ALSO(&any_vertex));
+				can_test_triangle = can_test_triangle &&
+					structure_section_get_vertex(section, indices[vertex], &vertices[vertex] PORT_ALSO(&any_vertex));
 			}
-			if (valid && point_is_on_triangle(&point, &vertices[0], &vertices[1], &vertices[2], &triangle->u, &triangle->v))
+			if (can_test_triangle &&
+				point_is_on_triangle(&point, &vertices[0], &vertices[1], &vertices[2], &triangle->u, &triangle->v))
 			{
 				// A failed part lookup leaves part_offset unset even on a triangle hit, as in the original.
 				triangle->first_index = part_offset;
@@ -263,9 +265,11 @@ bool structure_get_lightmap_triangle(s_collision_test_result const *collision, s
 struct s_vertex_position_bounds;
 
 // Returns true if it finds a triangle on the object's render model that contains the hit point.
-// The permutation is the version of the hit region that the object currently shows. Search its section
-// at the lightmap detail level for a triangle on the same node and plane as the hit.
-// When node transforms are available, move the hit point into model space to test the vertices.
+// The permutation is the version of the hit region that the object currently shows.
+// Search its section at the lightmap detail level. The model node that moves with the hit part
+// of the object selects a list of triangles. Each triangle's BSP node supplies a plane to compare
+// with the hit plane. When node transforms are available, move the hit point into model space
+// to test the vertices.
 // @retail 0x14a8e0
 bool __stdcall render_model_get_lightmap_triangle(s_collision_test_result const *collision,
 	long model_index, s_structure_lightmap_triangle *triangle)
@@ -459,7 +463,7 @@ bool lightmap_trace_triangle(bool include_objects, point3f const *point, vector3
 		if (search_level_geometry)
 			result = structure_get_lightmap_triangle((s_collision_test_result *)collision, triangle);
 
-		// A two-sided surface allows two retries, each starting a little farther along the line.
+		// Each advance needs a new two-sided hit without a triangle. The whole search allows two advances.
 		if (!result && (((s_collision_test_result *)collision)->bsp_surface_flags[0] & k_surface_two_sided_flag) &&
 			++attempts < k_lightmap_trace_limit)
 		{

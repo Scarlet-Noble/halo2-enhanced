@@ -13,9 +13,9 @@ long __fastcall unit_dialogue_get_definition(long unit_index);
 long __fastcall unit_dialogue_get_name(long unit_index);
 
 /* Returns true if the unit's dialogue entry has a sound and its cooldown has expired.
-   The cooldown is the time before the sound may play again. sound_tag_index is required. Initialize it
-   to NONE or any other nonzero value to receive the tag even on cooldown, or NONE if missing.
-   An initial zero suppresses the write. */
+   The cooldown is the time before the sound may play again. sound_tag_index must point to a long.
+   Initialize *sound_tag_index to NONE or any other nonzero value to receive the sound tag index
+   even on cooldown, or NONE if missing. An initial zero suppresses the write. */
 bool __fastcall unit_dialogue_find_sound(long unit_index, short entry_index, long *sound_tag_index);
 
 /* Gives the unit the dialogue definition of the model variant with the given name, or else the model's
@@ -38,7 +38,8 @@ bool __fastcall unit_dialogue_can_start(
    If the line waited in the vocalization queue it has a record there, and the queue learns of the interruption. */
 void __fastcall unit_dialogue_stop(long unit_index);
 
-/* Replace the current line without comparing priorities and queue playback for the next update.
+/* Replaces the current line without comparing priorities. The next update starts any pending sound.
+   A unit can also adopt a sound that is already playing.
    Check unit_dialogue_can_start first for interruption rules. Dead units accept only priority 15. */
 void __fastcall unit_dialogue_start(long unit_index, s_unit_dialogue_request const *request);
 

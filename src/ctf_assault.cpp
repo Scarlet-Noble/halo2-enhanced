@@ -737,6 +737,7 @@ static inline bool ctf_game_has_teams()
 	return result;
 }
 
+// Returns true for a team in the playing_teams mask when teams are enabled.
 static inline bool ctf_team_is_active(long team)
 {
 	bool result = false;
@@ -754,7 +755,7 @@ static inline point3f *marker_position(long marker_index)
 	return &entry->position;
 }
 
-long ctf_get_spawn_marker(long team);
+long ctf_get_spawn_marker(long slot);
 long ctf_create_objective(point3f const *point);
 void ctf_slot_spawn_objective(long slot);
 bool ctf_reconcile_objective_slots();
@@ -1274,17 +1275,17 @@ bool c_game_engine_markers::player_has_bonus(long player_index, long bonus_type)
 
 // Returns the marker where the item of a team, or the neutral one, starts, or NONE.
 // @retail 0x2421d0
-long ctf_get_spawn_marker(long team)
+long ctf_get_spawn_marker(long slot)
 {
 	long result = NONE;
 
-	if (team == _objective_slot_neutral)
+	if (slot == _objective_slot_neutral)
 	{
 		result = g_ctf_objective_table->neutral_spawn_marker_index;
 	}
-	else if (team >= 0 && team < k_variant_team_limit)
+	else if (slot >= 0 && slot < k_variant_team_limit)
 	{
-		long base_index = game_engine_find_team_designator(team);
+		long base_index = game_engine_find_team_designator(slot);
 
 		if (base_index != NONE)
 			result = g_ctf_objective_table->spawn_markers[base_index];
@@ -1613,9 +1614,10 @@ void ctf_return_objective_home(long object_index, bool skips_detonation)
 	}
 }
 
-/* Returns a goal marker less than one unit from the carrier where the team can capture a flag or plant
-   a bomb, or NONE. Flags go to a friendly goal and bombs to an enemy goal. In single-defender Assault
-   only the defender's goals count. The point copy reads the bits of x, y and z as words 0, 1 and 2.
+/* Returns a goal marker less than one unit from the carrier that qualifies by team, or NONE.
+   Flags go to a friendly goal and bombs to an enemy goal. In single-defender Assault only the
+   defender's goals count. The caller checks whether the carrier's own flag must be home to score.
+   The point copy reads the bits of x, y and z as words 0, 1 and 2.
    The separate function and the volatile read match the original's code. */
 PRIVATE __forceinline long ctf_search_team_goals(s_slot_table *table, s_ctf_goal_query const &query, long team)
 {
@@ -1664,7 +1666,8 @@ PRIVATE __forceinline long ctf_search_team_goals(s_slot_table *table, s_ctf_goal
 	return result;
 }
 
-// Returns a nearby marker where the team can capture a flag or plant a bomb, or NONE.
+// Returns a nearby goal marker for the team's flag capture or bomb plant, or NONE.
+// The caller still checks the home-flag rule before allowing a capture.
 // @retail 0x242ef0
 long ctf_find_nearby_goal(s_ctf_goal_query query, long team)
 {
@@ -1779,7 +1782,9 @@ void c_game_engine_markers::on_authority_transfer()
 	ctf_validate_objective_state();
 }
 
-// Fills a client's update with the state at the start of a game.
+// Initializes a client's update with the starting match settings and no active timers or bomb planters.
+// The caller must supply a full s_ctf_globals_update through the pointer to its shared settings.
+// This function ignores state_size.
 // @retail 0x243390
 void c_game_engine_markers::initialize_mode_state(long state_size, s_engine_settings *update_address)
 {
@@ -1796,7 +1801,7 @@ void c_game_engine_markers::initialize_mode_state(long state_size, s_engine_sett
 	update->unused_byte_80 = 0;
 }
 
-// Gives a flag or bomb the color of its team.
+// Colors a flag or bomb by its slot. The neutral slot goes straight to the same color lookup.
 // @retail 0x243a20
 void ctf_apply_team_color(long object_index)
 {
@@ -1804,17 +1809,18 @@ void ctf_apply_team_color(long object_index)
 
 	if (object->slot != NONE)
 	{
-		long team = object->slot;
-		color3f color = team_get_color((short)team);
+		long slot = object->slot;
+		color3f color = team_get_color((short)slot);
 
 		// The color setter takes red, green and blue as the three coordinates of a point.
 		object_change_color_store(object_index, 0, (point3f const *)&color);
 	}
 }
 
-// Tells whether a slot has an item under the rules. Only teams with players count. With one defending
-// team, that team's flag or the other teams' bombs are in play. With a neutral item only the neutral slot
-// is in play. Otherwise each team has an item.
+// Returns true if the rules call for an item in this slot, even if the item is missing.
+// Only teams with players count. With one defending team, that team's flag or the other teams'
+// bombs are in play. With a neutral item only the neutral slot is in play.
+// Otherwise each team has an item.
 // @retail 0x243a80
 bool ctf_slot_is_active(long slot)
 {
@@ -2688,6 +2694,7 @@ PRIVATE inline bool ctf_team_is_enemy(short team, short other_team)
 // Draws the local player's HUD markers for goals, flags or bombs and teammates.
 // Carriers and teammates in their vehicle see scoring goals. Friendly carriers show the item on their marker.
 // Other teams' flags and the local team's bomb otherwise get markers regardless of the objective marker mode.
+// A planted bomb counts as away from home without a carrier, just like a dropped bomb.
 // @retail 0x2419c0
 void c_game_engine_markers::draw_player_hud(long local_user_index)
 {
@@ -2722,7 +2729,7 @@ void c_game_engine_markers::draw_player_hud(long local_user_index)
 		{
 			bool neutral_is_at_home = !(bool)g_ctf_objective_table->flag_bits[_objective_slot_neutral].is_away_from_home;
 			bool neutral_is_carried = neutral_entry->carrier_player_index != NONE;
-			bool neutral_is_dropped = !neutral_is_at_home && !neutral_is_carried;
+			bool neutral_is_uncarried_away = !neutral_is_at_home && !neutral_is_carried;
 			bool neutral_carrier_is_friend = false;
 			bool neutral_is_armed = false;
 			s_color_bits neutral_color;
@@ -2736,7 +2743,7 @@ void c_game_engine_markers::draw_player_hud(long local_user_index)
 			{
 				if (ctf_options()->engine_index == _match_engine_assault)
 				{
-					if (neutral_is_at_home || neutral_is_dropped)
+					if (neutral_is_at_home || neutral_is_uncarried_away)
 						shows_neutral = g_current_game->objective_marker_mode != _objective_marker_none;
 					else if (neutral_is_carried && !neutral_carrier_is_friend)
 					{
@@ -2751,7 +2758,7 @@ void c_game_engine_markers::draw_player_hud(long local_user_index)
 						}
 					}
 				}
-				else if (neutral_is_at_home || neutral_is_dropped)
+				else if (neutral_is_at_home || neutral_is_uncarried_away)
 					shows_neutral = g_current_game->objective_marker_mode != _objective_marker_none;
 				else if (neutral_is_carried && !neutral_carrier_is_friend)
 				{
@@ -2813,7 +2820,7 @@ void c_game_engine_markers::draw_player_hud(long local_user_index)
 			{
 				bool is_at_home = !(bool)g_ctf_objective_table->flag_bits[team_index].is_away_from_home;
 				bool is_carried = entry->carrier_player_index != NONE;
-				bool is_dropped = !is_at_home && !is_carried;
+				bool is_uncarried_away = !is_at_home && !is_carried;
 				bool carrier_is_friend = false;
 				bool is_armed = false;
 				color3f team_color = team_get_color((short)team_index);
@@ -2839,7 +2846,7 @@ void c_game_engine_markers::draw_player_hud(long local_user_index)
 								shows_item = true;
 								break;
 							case _assault_marker_dropped:
-								shows_item = is_dropped;
+								shows_item = is_uncarried_away;
 								break;
 							case _assault_marker_armed:
 								shows_item = is_armed;
@@ -2854,7 +2861,7 @@ void c_game_engine_markers::draw_player_hud(long local_user_index)
 						switch (g_current_game->objective_marker_mode)
 						{
 						case _ctf_marker_dropped_only:
-							if (is_dropped)
+							if (is_uncarried_away)
 								shows_item = true;
 							break;
 						case _ctf_marker_always:

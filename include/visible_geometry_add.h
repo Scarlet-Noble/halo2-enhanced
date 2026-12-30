@@ -12,8 +12,10 @@ struct s_shader_input_context;
    unavailable data or a full list. Unavailable data can still leave a depth group and a replacement
    material recorded.
    A cluster is a region of the level. An instance places a copy of shared geometry in the level.
-   A tag of NONE selects level geometry. For a cluster, section_index is its level index and
-   cluster_mask_or_position is its position in query->context->clusters.
+   For an object, render_model_tag_index identifies the render model that supplies its sections.
+   NONE selects level geometry.
+   For a cluster, section_index is its level index and cluster_mask_or_position is its
+   position in query->context->clusters.
    An instance sets _visible_entry_is_instance_bit, uses section_index zero and supplies its index
    in instance_or_lightmap. A model uses that argument for its scenery lightmap.
    Objects and instances set _visible_entry_has_cluster_mask_bit. Their cluster_mask_or_position
@@ -24,14 +26,16 @@ struct s_shader_input_context;
    otherwise. It multiplies the selected value by 256, truncates it and clamps it to 0 through 255.
    A negative strength gives zero.
    group is the depth group index or NONE. A depth group keeps transparent surfaces together in the
-   draw order. A material override in a group normally uses position and radius for its screen bounds.
+   draw order. For a material override in a group, position must point to a valid point.
+   The renderer copies that point into the group even when the bounds are forced.
+   Normally it projects the sphere given by position and radius to find the screen bounds.
    The caller or the renderer can force the bounds to cover everything or nothing. Unbounded bounds
    take precedence over empty bounds. A full override table leaves the entry with its own material. */
 short __fastcall visible_geometry_add(
-	long section_index, dword flags, long tag, dword transform_table_handle, long matrix_count,
-	short instance_or_lightmap, long region_index, s_shader_input_context *object_shader_inputs,
-	short cluster_mask_or_position, byte opacity, void *instance_transform,
-	long override_material_index, real projected_diameter, long group, long group_type,
+	long section_index, dword flags, long render_model_tag_index, dword transform_table_handle,
+	long matrix_count, short instance_or_lightmap, long region_index,
+	s_shader_input_context *object_shader_inputs, short cluster_mask_or_position, byte opacity,
+	void *instance_transform, long override_material_index, real projected_diameter, long group, long group_type,
 	bool has_unbounded_bounds, bool has_empty_bounds, bool is_camouflage_pass, real camouflage_strength,
 	real overlay_opacity, real depth, word sort_level, point3f const *position, real radius);
 

@@ -90,7 +90,8 @@ enum e_lobby_status
 	_lobby_status_playlist_access_level_too_low
 };
 
-/* The matchmaking screen shows a search step while the search runs and its outcome when it ends. */
+/* The matchmaking screen uses these stages for the search steps, success and cancellation.
+   Failures give _matchmaking_stage_none. The lobby reports them separately. */
 enum e_matchmaking_stage
 {
 	_matchmaking_stage_none = 0,
@@ -129,7 +130,9 @@ enum e_session_join_result
 	_session_join_failed
 };
 
-/* A delay restarts the timer. The leader can skip ahead only as far as the last three seconds. */
+/* A player who delays the start resets the countdown to ten seconds. A player who shortens it
+   can skip ahead only as far as the last three seconds. When a machine still needs the map,
+   the host adds one second each time the timer reaches zero. */
 enum
 {
 	k_countdown_restart_seconds = 10,
@@ -177,8 +180,10 @@ bool __fastcall session_party_can_add_player(void);
 /* Returns an e_lobby_privacy. Unknown settings appear closed. Without a live party the lobby appears open. */
 long __fastcall session_lobby_get_privacy(void);
 
-/* Tells whether a player can join a friend. This requires networking and is blocked while a game starts, during
-   another join and from the start of matchmaking through play. Players can join again from the results screen. */
+/* Returns true if networking is running and the session state lets the menu offer a join with a friend.
+   The menu blocks the offer while a game starts, during another join and from the start of matchmaking
+   through play. It allows the offer again on the results screen. The session manager also checks party
+   leadership and rejects a join during a party game even though this test passes. */
 bool __fastcall session_lobby_can_join_friend(void);
 
 /* Returns the e_session_menu_state for the session manager, or _session_menu_none with networking off. */
@@ -233,11 +238,14 @@ bool __fastcall session_hopper_has_teams(void);
 bool __fastcall session_party_can_boot_player(void);
 
 /* Returns true if the leader requests removal of a remote player and everyone else on that machine.
+   Supply a slot index from 0 through 15. The removal request uses the full index even though
+   the preliminary tests use only its low 16 bits.
    The request can succeed even if the machine stays in the party. */
 bool __fastcall session_party_boot_player(long player_index);
 
 /* Returns true if this machine transfers party leadership to another player's machine or asks the host to do so.
-   NONE selects the first remote player. */
+   NONE selects the first remote player. Otherwise supply a slot index from 0 through 15.
+   The transfer request uses the full index even though the preliminary tests use only its low 16 bits. */
 bool __fastcall session_party_transfer_leadership(long player_index);
 
 /* Opens the browser's search for up to 32 sessions, online or over System Link, the local network. */
@@ -249,7 +257,8 @@ void __fastcall session_search_menu_close(void);
 /* Starts or stops the browser's search. Stopping frees the results but keeps the browser registered for a restart. */
 void __fastcall session_search_menu_set_running(bool start);
 
-/* Returns the next result slot in use after start, or NONE at the end. NONE as start begins at slot zero. */
+/* Returns the next used, listed result slot after start, or NONE at the end.
+   NONE as start begins at slot zero. */
 long __fastcall session_search_menu_next(long start);
 
 /* True for a used, listed slot in an open search, even before the host replies. */
@@ -317,8 +326,9 @@ bool __stdcall session_lobby_set_variant(s_game_variant *variant);
    The result of clearing the variant does not affect the return value. */
 bool __fastcall session_lobby_set_difficulty(short difficulty);
 
-/* Restores the map and the variant of the last custom game, each on its own. The fallbacks are the first
-   multiplayer map and the default Slayer variant. */
+/* Tries to restore the saved map and variant for a custom game, each on its own.
+   Campaign play can also set the saved map ID. The fallbacks are the first multiplayer map
+   and the default Slayer variant. */
 void __fastcall session_lobby_restore_custom_game(void);
 
 /* Clears the local campaign choices and requests a playlist reset. Only the leader clears the session's variant. */
@@ -387,7 +397,8 @@ void __fastcall session_lobby_reset_tracking(void);
    follows the scenario. */
 void __fastcall session_lobby_update_presence(void);
 
-/* Sends the party back to the pregame lobby if this machine leads it. */
+/* Requests a return to the pregame lobby if this machine leads the party.
+   A remote host still has to apply the request. */
 void __fastcall session_party_return_to_lobby(void);
 
 /* Sets up the lobby for a new e_lobby_game. The first available player name becomes both machine and session name.

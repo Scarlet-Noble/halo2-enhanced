@@ -196,11 +196,15 @@ public:
 void __stdcall c_animation_channel_advance(c_animation_channel *channel, real frame, s_animation_state *state,
 	animation_event_callback callback, long user);
 
-/* Fill the decoder input, waiting for the clip data if needed. An empty animation ID leaves data alone. */
+/* Fill the decoder input, waiting for the clip data if needed.
+   The channel must have a valid graph tag even if its animation ID is empty.
+   An empty animation ID leaves data alone. */
 void __fastcall c_animation_channel_data_get(c_animation_channel const *channel, s_animation_data *data);
 
-/* Decode a node's position at a whole frame, dropping the fraction. position_index is the number
-   of set bits before this node in s_animation_data::get_animated_position_flags(). */
+/* Decode a node's position at a whole frame, dropping the fraction.
+   The caller must check that the node has an animated position with has_animated_position().
+   position_index is the number of set bits before this node in
+   s_animation_data::get_animated_position_flags(). */
 void __fastcall c_animation_channel_node_position_get(
 	c_animation_channel const *channel, point3f *position, real frame, short position_index);
 

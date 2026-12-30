@@ -2,6 +2,7 @@
 /* These menus let players edit profiles, controller settings and game variants, start campaigns,
    choose playlists and teams, manage squads and use the Y menu for friends, clans and messages.
    The screens share widgets for images, emblems and player models. Online sign-in also runs its connection probe here.
+   The probe measures connection quality (QoS) for the session's bandwidth estimate.
    c_campaign_loading_screen::update_tree waits for the map and the end of the menu music before starting play.
    Begin with c_profile_variant_menu::handle_item for the settings, with the constructor of c_campaign_options_list for
    the campaign and with y_menu_player_update_actions for what a player can do about another.
@@ -2043,6 +2044,7 @@ public:
 	c_potential_squad_leader_player_list list;
 };
 
+// Builds and initializes the screen with the list of possible squad leaders.
 // @retail 0x2b85d9
 void c_squad_leader_screen::load(void *parameters)
 {
@@ -3842,12 +3844,14 @@ void c_squad_privacy_setting_list::handle_item(s_controller_reference **controll
 	}
 }
 
+// Returns the fixed number of row widgets. The list has three even when it omits invite-only access.
 // @retail 0x2b51ea
 long c_squad_privacy_setting_list::get_item_count()
 {
 	return k_lobby_privacy_count;
 }
 
+// Returns the rows shared by the profile and game variant actions menus.
 // @retail 0x2ba65f
 void *c_actions_list::get_item_data()
 {
@@ -5613,8 +5617,10 @@ long online_get_nat_type(void);
 
 extern long g_online_logon_qos_probe;
 
-/* Hands the result of the sign-in probe to the session and releases the probe. The session uses it to update its
-   bandwidth estimate and record the NAT type. The probe is released even when it has no result. */
+/* Hands the sign-in probe's result to the session and releases the probe.
+   The session updates its bandwidth estimate and records the type of network address
+   translation (NAT) between the console and the internet. The probe is released even
+   when it has no result. */
 // @retail 0x2bb0e9
 void online_logon_finish_qos_probe(void)
 {
@@ -5777,7 +5783,7 @@ void model_widget_set_tint_color(c_ui_model_view *widget, long color_index, poin
 // Polls sign-in and the connection probe and returns true if the caller should wait or the probe has finished.
 // The caller waits only when the result is true and completion is false.
 // Successful sign-in starts a probe lookup. A failed lookup leaves the next call free to retry.
-// A finished probe sets completion, releases its handle and still returns true.
+// A finished probe sets completion, releases its handle and still returns true, even without a result.
 // A failed sign-in returns false.
 // @retail 0x2bb04e
 bool online_logon_update_qos_probe(long task_index, bool *completion)
@@ -5787,9 +5793,9 @@ bool online_logon_update_qos_probe(long task_index, bool *completion)
 	if (g_online_logon_qos_probe != NONE)
 	{
 		result = true;
-		bool found = qos_is_complete(g_online_logon_qos_probe);
+		bool probe_complete = qos_is_complete(g_online_logon_qos_probe);
 		// The original keeps this answer on the stack.
-		bool const &kept = found;
+		bool const &kept = probe_complete;
 		if (kept)
 			*completion = true;
 	}
@@ -6117,8 +6123,9 @@ PRIVATE void y_menu_player_update_actions(c_y_menu_player_selected_list *list)
 	list->has_built_actions = true;
 }
 
-// Fills in the actions once they can be known. The menu builds the list once the friends task has its first results or
-// has finished, provided the lower channels are clear for this window.
+// Builds the selected player's action list once the friends task has its first results or has finished.
+// The list waits while a screen is open or queued in front of it in the same window.
+// Those screens have lower channel numbers.
 // @retail 0x2b557a
 void c_y_menu_player_selected_list::update_tree()
 {
@@ -6141,8 +6148,9 @@ c_ui_screen *__stdcall profile_select_screen_load(s_screen_parameters *parameter
 
 struct s_bitmap_view;
 
-/* The shader tag stores its predicted resource block here. The layout check for
-   s_shader_resource_view::predicted_resources is in hs_game_evaluators.cpp. */
+/* The emblem requests the same block as hs_evaluate_shader_resources.
+   Only hs_game_evaluators.cpp defines and checks s_shader_resource_view::predicted_resources,
+   so the widget locates the block in the shader tag's bytes. */
 enum { k_shader_predicted_resources_offset = 0x2c };
 
 // Requests the emblem's bitmap and the resources its shader expects to need before drawing.
@@ -6246,7 +6254,7 @@ void c_emblem_widget::render(long screen_rect_address)
 		s_float_rect rectangle;
 		widget_project_bounds(this, &rectangle, (short_rectangle2d const *)screen_rect_address);
 		shader_state_invalidate();
-		s_new_hud_globals *state = (s_new_hud_globals *)g_new_hud_state;
+		s_new_hud_globals *state = g_new_hud_state;
 		state->player_index = NONE;
 		new_hud_set_player_colors((s_player_appearance const *)appearance);
 		s_widget_quad quad;

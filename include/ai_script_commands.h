@@ -82,6 +82,7 @@ struct s_ai_squad_iterator
 	long next_squad_index; /* a single squad, then NONE. Groups use group_iterator instead. */
 };
 
+/* Returns the kind of selection encoded in the two high bits of an AI index. */
 inline long ai_index_get_type(long ai_index)
 {
 	return (dword)ai_index >> k_ai_index_type_shift;
@@ -184,7 +185,8 @@ void ai_set_blindness(long ai_index, bool is_blind);
    Only a squad selection qualifies. */
 void ai_reveal_object_to_squad(long ai_index, long object_index);
 
-/* Allow the actor to approach a target and adjust spacing at close range. */
+/* Enable or disable the behavior that lets each selected actor approach a target
+   and adjust its spacing at close range. */
 void ai_set_close_approach(long ai_index, bool allow_approach);
 
 /* Return the unit count for population_mode. A single actor must have a unit and counts once in any mode.
@@ -207,7 +209,8 @@ void ai_load_vehicle(long ai_index, long vehicle_index, long filter_range, bool 
 /* Ask selected riders in matching seats to leave. NONE matches all seats. */
 void ai_exit_vehicles(long ai_index, long filter_range);
 
-/* Sets whether selected squads stay active outside active clusters. Requires active AI. */
+/* Sets whether selected squads stay active outside active clusters. A cluster is a region
+   of the level that the game can activate separately. This command requires active AI. */
 void ai_squads_set_always_active(long ai_index, bool always_active);
 
 /* Change pursuit for each selected actor. For a nonswarm actor, a change also updates the unit's
@@ -218,7 +221,8 @@ void ai_set_aggressive_pursuit(long ai_index, bool enable);
    Leaving the list clears the flag. */
 void ai_set_unassigned_actor_flag(long unit_index, bool enabled);
 
-/* Return the low 16 bits of the sum across selected squads, or zero for individual selections. */
+/* Return the low 16 bits of the sum of the selected squads' spawn counts.
+   Individual selections return zero. */
 short ai_get_spawn_count(long ai_index);
 
 /* Return the vehicle to which the actor's unit is directly attached, or NONE if there is no such vehicle.
@@ -227,7 +231,7 @@ short ai_get_spawn_count(long ai_index);
 long ai_find_current_transport(long ai_index);
 
 /* Block or reopen the first matching vehicle seat and return true if one is found.
-   Search for the label on the vehicle and its attachments. */
+   Search for the label on the vehicle and on vehicles attached by the model variant. */
 bool ai_set_seat_reserved(long vehicle_index, long seat_label, bool block_seat);
 
 /* Block or reopen all seats on each vehicle in the collected list and return true unless vehicle_index is NONE.
@@ -238,10 +242,11 @@ bool ai_set_all_seats_reserved(long vehicle_index, bool block_seats);
 short ai_get_maximum_alertness(long ai_index);
 
 /* Play the sound on the actor's unit with sound_scale clamped to [0, 1]. Return its duration in
-   seconds times scale, or zero if playback fails. Make the script wait that long, or if script_index
-   is NONE extend the actor's firing delay if it is shorter. */
+   seconds times wait_scale, or zero if playback fails. The script waits for the scaled duration
+   rounded to ticks. A negative tick count never expires. If script_index is NONE, extend the
+   actor's firing delay only if it is shorter than the scaled duration in ticks. */
 real ai_play_sound_and_wait(
-	long actor_index, long script_index, long label, long sound_index, real scale, real sound_scale);
+	long actor_index, long script_index, long label, long sound_index, real wait_scale, real sound_scale);
 
 /* Return true if the selection resolves to one actor and its peeking unit accepts the request
    to return to the cover pose that matches its peek. */
@@ -264,11 +269,14 @@ bool joint_command_script_start_pair(short script_index, long first_ai_index, lo
 bool joint_command_script_start_trio(
 	short script_index, long first_ai_index, long second_ai_index, long third_ai_index);
 
-/* Make the actor in this scene role lead the current joint script, if the role exists. */
+/* Make the actor in the named scene role lead the current joint script.
+   An unknown role leaves the leader unchanged. If the role exists but its
+   participant's script is gone, the joint script ends. */
 void joint_command_script_select_role(long role_name);
 
-/* Return true if any selected actor is running this command script.
-   Supply the script definition index, distinct from each running copy in g_command_scripts. */
+/* Return true if any selected actor has this command script as its active script.
+   The script can be active before its thread runs. Supply the script definition
+   index, distinct from the index of each copy in g_command_scripts. */
 bool ai_is_command_script_running(long ai_index, long script_definition_index);
 
 /* Return true if any selected actor has the script in its queue, including the active script. */
@@ -285,8 +293,8 @@ void command_script_approach_object(long object_index, real stop_distance, real 
    The actor looks and aims at the player once it finds one in range. */
 void command_script_approach_nearest_player(real stop_distance, real acquisition_radius, real follow_radius);
 
-/* Kills the units and swarms of the selected actors, silently if requested. Their actors are released,
-   except the one that is being updated. */
+/* Request death for the selected actors' units and swarms, silently if requested.
+   Release each actor immediately except the one being updated. */
 void __fastcall ai_kill_selected_actors(long ai_index, bool silent);
 
 /* Spawns the squads an AI index names, or one actor at a starting location, and records the selection.
@@ -354,7 +362,8 @@ long __fastcall actor_find_player_to_watch(long actor_index);
 /* Returns true if the named flock belongs to the loaded level section and creation succeeds. */
 bool __fastcall flock_create_by_name(long name);
 
-/* Returns true if any player unit's bounds center is strictly closer than distance to a selected actor. */
+/* Returns true if the center of any player unit's bounds is closer to a selected actor
+   than the absolute value of distance. A distance exactly equal to the limit does not count. */
 bool __fastcall ai_has_player_in_range(long ai_index, real distance);
 
 /* Sends the actor of the current command script to the nearest point of the set in the reference. The

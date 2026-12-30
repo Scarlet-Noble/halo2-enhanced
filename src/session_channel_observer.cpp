@@ -10,8 +10,8 @@
    A channel has three limits: its budget in bits per second, its burst in bytes awaiting acknowledgement and
    its packet rate. A probe or trial raises a limit that holds traffic back. A faster packet rate can
    require a larger budget, and a larger budget can require a larger burst. A trial passes if delivery
-   improves at an acceptable delay. An unconstrained cycle ends the trial without judging it or
-   restoring the old limits.
+   improves at an acceptable delay. If the channel still has an unconstrained cycle on record
+   at the next probe round, the observer ends the trial without judging it or restoring the old limits.
    The quality of service (QoS) probe is something else, a single measurement of a new connection
    (network_qos.h). A callback is what the simulation attaches to a connection, active on the machine
    that runs the simulation. */
@@ -931,6 +931,7 @@ void network_observer_update_connection(s_network_observer *observer, long chann
 			long refresh = g_video_refresh_rate;
 			if (refresh <= 0)
 				refresh = k_default_video_refresh_rate;
+			// The vertical blank count advances once per screen refresh.
 			// The cast reads the counter's 64-bit value member. Taking the address of the count
 			// matches the original's code here and in the other functions that read it.
 			CHANNEL_MEMBER(__int64, channel, send_clock_vblank_count) =
@@ -1513,7 +1514,7 @@ void network_observer_channel_back_off(s_network_observer *observer, long index)
 }
 
 // Records whether the peer received the packet and backs off when too many recent packets were lost.
-// The low bit marks the newest loss. A backoff clears the loss window.
+// The low bit represents the newest packet. A set bit means loss. A backoff clears the loss window.
 // @retail 0x797b0
 void network_observer_channel_record_outcome(s_network_observer *observer, long index, bool received)
 {
@@ -2039,7 +2040,7 @@ void network_observer_channel_undo_probe(s_network_observer *observer, long inde
 
 // Moves a channel to its next stage of probing, once per probe round. A channel that stays constrained long
 // enough moves from idle to ready. The next trial must improve delivery without excessive delay to succeed.
-// A cycle without a constraint ends probing.
+// Probing ends if the most recent completed cycle has no recorded constraint when the probe round begins.
 // @retail 0x7a330
 void network_observer_channel_update_probe(s_network_observer *observer, long index)
 {
@@ -2381,9 +2382,11 @@ static inline bool observer_match_get(c_network_game_session **session)
 
 // Runs the bandwidth measurement and the trials of higher limits on all channels, once per update.
 // A channel whose simulation callback comes, goes or changes its active flag starts measuring again.
-// The delay of every trial is checked at each update. Only a probe round, at the configured interval, judges
-// trials and starts new ones, highest priority first. A measurement cycle is something else: it collects the
-// traffic counts that the trials are judged by, and it can end between two probe rounds.
+// Each update checks for excessive delay while the channel still has saved limits to restore.
+// This check continues even after a trial succeeds or probing stops.
+// At each probe round the observer judges trials and starts new ones, highest priority first.
+// Probe rounds run at the configured interval. A measurement cycle collects the traffic counts
+// used to judge trials. It can end between two probe rounds.
 // @retail 0x78ac0
 void network_observer_control_bandwidth(s_network_observer *observer)
 {
@@ -2536,9 +2539,9 @@ s_network_observer::s_network_observer()
 	memset(owners, 0, sizeof(owners));
 }
 
-// Returns the packet rate that a channel's share of the shared budget can pay for, by the rule of
-// network_observer_packet_rate_for_budget but always with the callback payload size. An inactive callback
-// limits the rate to one packet every two frames.
+// Returns the first configured packet rate the channel's share can cover, or the last rate if it covers none.
+// This follows network_observer_packet_rate_for_budget and always uses the callback payload size.
+// An inactive callback limits the rate to one packet every two frames.
 static __forceinline real observer_budget_rate(s_network_observer *observer, long budget, bool cap_at_half_rate)
 {
 	real frame_rate = network_frame_rate();

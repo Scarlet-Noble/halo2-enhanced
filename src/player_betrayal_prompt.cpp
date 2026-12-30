@@ -1,8 +1,8 @@
 // @flags /O2 /arch:SSE /Gr
 /* Records the first betrayer, checks whether the victim's prompt is active and handles
    removal on the host. A teammate who assists in the kill can be recorded before the killer.
-   player_lifecycle.cpp sends a client's request to the host. The host removes the whole
-   machine. player_betrayal_limits.cpp keeps the scores behind the prompt. */
+   player_lifecycle.cpp sends a client's request to the host. A successful boot removes
+   the whole machine. player_betrayal_limits.cpp keeps the scores behind the prompt. */
 
 #include "base_definitions.h"
 #include "player_update_fields.h"
@@ -31,8 +31,9 @@ static inline s_player_datum *game_engine_player_get(long player_index)
 	return (s_player_datum *)(g_player_records->data + (player_index & k_player_slot_mask) * sizeof(s_player_datum));
 }
 
-// Keeps the teammate who betrayed a player, for the prompt, and tells the clients. Only the first one counts
-// until the player lives again.
+// Records the first teammate who betrayed the victim for the prompt. Later calls leave that choice
+// in place until the victim respawns. The distributed host marks the change for the next update
+// to clients if it owns the victim's simulation entity.
 // @retail 0x162bf0
 void game_engine_record_betrayer(long player_index, long betrayer_player_index)
 {
@@ -96,8 +97,9 @@ done:
 	return result;
 }
 
-// Requests that a player be booted from the session. The announcement comes before the lookup of
-// the player's machine. Only the host can carry out the boot, which removes the whole machine.
+// Requests that a player be booted from the session. Only the host can remove the whole machine.
+// The announcement comes before the machine lookup, so it can occur even if the lookup fails.
+// A host handoff, host transition or session disband can also prevent removal.
 // @retail 0x162d00
 void game_engine_boot_player(long player_index)
 {

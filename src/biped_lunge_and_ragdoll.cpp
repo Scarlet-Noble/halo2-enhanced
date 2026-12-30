@@ -334,7 +334,8 @@ void biped_lunge_step(
 				state->direction = *facing;
 		}
 
-		// Track the horizontal gap between the closest bodies along the direction already chosen.
+		// Set the endpoint along the chosen direction using the requested distance and a lead for target motion.
+		// For a melee target the distance is the horizontal gap between the nearest points on the bodies.
 		// A lunge capped at its distance limit keeps its original endpoint.
 		if (state->active)
 		{
@@ -585,7 +586,8 @@ PRIVATE __forceinline long movement_counter_increment(byte ticks)
 	return next;
 }
 
-// Tells whether a direction is less than 60 degrees from straight up. A steeper surface gives no support.
+// Tells whether a direction is less than 60 degrees from straight up. This test applies to the biped's
+// up axis on a platform and to the ground normal. A new contact must be within 45 degrees of vertical.
 PRIVATE inline bool direction_faces_up(vector3f const *direction)
 {
 	vector3f const *up = g_real_math_up3d;
@@ -629,9 +631,9 @@ void biped_ragdoll_update_support(s_biped_ragdoll_state *state, dword *output, b
 			if (state->grounded_ticks)
 			{
 				real projection = dot3f(&matrix.forward, &matrix.up);
-				vector3f projected_up;
-				vector3f_scale(&matrix.up, projection, &projected_up);
-				vector3d_from_points3d(&projected_up.xyz, &matrix.forward.xyz, &matrix.forward);
+				vector3f forward_along_up;
+				vector3f_scale(&matrix.up, projection, &forward_along_up);
+				vector3d_from_points3d(&forward_along_up.xyz, &matrix.forward.xyz, &matrix.forward);
 				if (vector3f_normalize_get_length(&matrix.up) == 0.0f)
 					matrix.up = *g_real_math_up3d;
 				if (vector3f_normalize_get_length(&matrix.forward) != 0.0f)
@@ -845,9 +847,9 @@ static inline bool movement_point_sample(s_havok_component *component,
 
 // Converts s_biped_movement_input into the fallen biped's velocity in s_biped_physics_move. Also switches to a
 // later collision sphere when it has room, which rebuilds the physics component.
-// Ground friction, animation steering and the settling test run before the platform velocity change and the
-// reserved 40 percent of surface velocity are restored at the end. input is cast at each use: with a typed local
-// the original compiler makes other code.
+// After ground friction, animation steering and the settling test, add the change in platform velocity
+// and restore the 40 percent of surface velocity set aside at the start.
+// Each use casts input because a typed local changes the code the original compiler generates.
 // @retail 0x1ec690
 inline void biped_ragdoll_update_motion(byte const *input, s_biped_ragdoll_state *state, byte *output)
 {

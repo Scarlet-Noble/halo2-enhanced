@@ -2,7 +2,8 @@
 /* The simulation watcher (g_simulation_session_tracker) follows the machines and players of the network session
    for the simulation world. It turns changes in the session into player updates, makes and releases views
    of remote machines and lets the world take the role of host or client that the session gives it.
-   Each view tracks one connection. An authority view follows the host. The watcher also tells the joining screen
+   Each view tracks one connection. A channel is the network observer's link to a session member.
+   An authority view follows the host. The watcher also tells the joining screen
    how far this machine has got, and finds the machines and players again after a game state is loaded.
    Start at simulation_watcher_update, at the end. */
 
@@ -273,7 +274,7 @@ bool simulation_watcher_get_players(s_simulation_world_owner *watcher, long *mac
 	return result;
 }
 
-/* Returns the slot of the machine with this address in the watcher's list, or NONE. */
+/* Returns the last slot with this address in the watcher's list, or NONE. */
 // @retail 0x83b80
 long simulation_watcher_find_machine(const s_simulation_world_owner *watcher, const s_machine_address *address)
 {
@@ -632,7 +633,7 @@ bool simulation_watcher_update_authority_view(s_simulation_world_owner *watcher)
 				if (entry[offsetof(s_network_session_member_state, has_channel)])
 					channel = *(long *)(entry + (long)offsetof(s_network_session_member_state, channel_index));
 			}
-			simulation_watcher_create_view(channel, watcher, member, (const XNADDR *)&session->members[member]);
+			simulation_watcher_create_view(channel, watcher, member, (const XNADDR *)&session->members[member].identity);
 		}
 		return true;
 	}
@@ -904,7 +905,7 @@ bool __stdcall simulation_watcher_update_client_views(s_simulation_world_owner *
 					if (entry->has_channel)
 						channel = entry->channel_index;
 				}
-				simulation_watcher_create_view(channel, watcher, i, (const XNADDR *)&session->members[i]);
+				simulation_watcher_create_view(channel, watcher, i, (const XNADDR *)&session->members[i].identity);
 			}
 		}
 		return true;

@@ -175,7 +175,8 @@ void s_player_slot_profile::sign_in_live()
 	}
 }
 
-/* Ends a failed or cancelled logon. Restarts voice and passes false to the callback. */
+/* Ends the slot's pending sign-in after failure or cancellation. Restarts voice and passes false
+   to the callback if one is set. The shared logon can stay open. */
 // @retail 0x24ba33
 void s_player_slot_profile::sign_in_failed()
 {
@@ -188,7 +189,8 @@ void s_player_slot_profile::sign_in_failed()
 }
 
 /* Signs the slot out locally or requests removal of its online user. An open dialog blocks online sign-out.
-   Signing out the last active online slot while logged on signs everyone out if no other slot is active.
+   While logged on, signing out an online slot signs everyone out if at most one slot is signed in.
+   This count includes offline players.
    Otherwise, if removing the online user yields no task, the profile stays cleared, voice stays stopped
    and the callback is not called. */
 // @retail 0x24b779

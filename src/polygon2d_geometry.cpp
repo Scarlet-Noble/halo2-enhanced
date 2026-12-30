@@ -293,7 +293,9 @@ long polygon2d_build_convex_hull(long count, point2f const *points, point2f *hul
 	return hull_count;
 }
 
-/* Finds which points are the corners of the convex hull and returns their number, or zero for points on a line.
+/* Writes the indices of the points visited on the convex hull and returns their count.
+   Returns zero if the points span no area. The walk can return fewer than three indices
+   if it finds no point far enough away or returns to the start after one edge.
    Walks counterclockwise from the lowest point, favoring the leftmost within tolerance.
    Each step considers points more than 1/4096 unit away and takes the
    smallest left turn. Ties favor the start point, then the farther point. */
@@ -478,7 +480,8 @@ bool polygon2d_is_point_inside(point2f const *points, short count, point2f const
    and count are restored. A split leaving fewer than three points gives zero.
    Retained vertices carry their point_mask bits forward. Intersections set their bits and set clipped
    even if the duplicate check drops them. The mask has room for only 32 vertex bits.
-   Each new point is dropped if it matches the first or previous output point within epsilon.
+   A new point is dropped if it differs from the first or previous output point by less than
+   epsilon on both axes. With zero epsilon, even identical points stay.
    Restoring the original points does not restore the mask. */
 // @retail 0x23a6f0
 short polygon2d_clip_with_vertex_mask(point2f *output, short count, point2f const *points,

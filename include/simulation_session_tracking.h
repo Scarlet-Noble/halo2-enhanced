@@ -18,7 +18,7 @@ enum e_connection_stage
 	_connection_stage_disbanding,
 	_connection_stage_host_transition,
 	_connection_stage_election,
-	_connection_stage_in_session,          /* a peer of the host, whose world has not begun to join */
+	_connection_stage_in_session,          /* the peer has an established session but no connection stage from the world */
 	_connection_stage_joining_world,
 	_connection_stage_joining_session,
 	_connection_stage_leaving_join,
@@ -41,7 +41,7 @@ long __fastcall simulation_watcher_find_machine(
 	const s_simulation_world_owner *watcher, const s_machine_address *address);
 
 /* Marks players whose machines disappeared as having left. The host invalidates their world slots.
-   Saves the checked machine list and forces a fresh membership check. */
+   Saves the checked machine list and forces a fresh check of the session's players. */
 void __fastcall simulation_watcher_update_machines(s_simulation_world_owner *watcher);
 
 /* Starts the watcher over, without machines and players. */

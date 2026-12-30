@@ -136,9 +136,9 @@ long c_replication_event_channel::list_candidates(long observers, long max_count
 					}
 					else
 					{
-						// An event that no longer matters to this machine and is old enough gets a timeout of zero,
-						// unless it has one. The timeout is shared, so every recipient still waiting drops the
-						// event at its next check.
+						// An event that no longer matters to this machine and is old enough gets a timeout of zero
+						// unless it already has a timeout. All recipients share the timeout. Each drops the event
+						// at its next check unless a packet carrying it is still in flight for that recipient.
 						long started_at = node->time;
 						if (time_now() - started_at >= g_network_configuration.irrelevant_event_expiry_time &&
 							node->timeout == NONE)
@@ -281,7 +281,8 @@ PRIVATE __forceinline long replication_event_read_data(c_replication_event_chann
 }
 
 // Reads events into separate blocks until a clear bit ends the channel. Returns an e_replication_read_error.
-// The caller must release completed blocks even on error.
+// count_out gives the number of completed blocks even on error.
+// The caller must free any payloads those blocks still hold.
 // @retail 0x974c0
 long c_replication_event_channel::read_blocks(dword key, s_bitstream *stream, long max_blocks,
 	s_replication_receive_block *blocks, long *count_out)

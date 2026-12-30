@@ -19,8 +19,9 @@
 #define k_approach_speed_squared 2.25f
 #define k_approach_angle_radians 0.2617994f
 
-// Checks for a player less than 10 units away moving faster than 1.5 units per second at less than 15 degrees
-// from the direction to the object. Height is ignored. This can delay removal of abandoned items,
+// Returns true if a player less than 10 units away moves faster than 1.5 units per second
+// and less than 15 degrees off a direct approach to the object. The test ignores height
+// and vertical speed. An approaching player can delay removal of abandoned items,
 // but an ordinary weapon without ammunition gets no such protection.
 // @retail 0x161cd0
 bool object_has_approaching_player(long object_index)
@@ -59,7 +60,8 @@ bool object_has_approaching_player(long object_index)
 }
 
 /* Returns true if the item is below the height at which the level treats it as lost.
-   A carried item uses the carrier's head position. A loose item uses its own world position.
+   A carried item uses the carrier's head marker or the carrier's first node if the marker is missing.
+   A loose item uses its own world position.
    The first spawn settings entry gives this height, called the kill plane.
    A zero height disables the test. The item index check rejects zero and lets NONE through. */
 // @retail 0x162b90

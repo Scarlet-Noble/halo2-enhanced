@@ -185,7 +185,7 @@ bool actor_set_cover_pose_goal(s_firing_position_candidate_view const *pose, lon
 		}
 	}
 
-	// Claim the firing position once the approach succeeds.
+	// Claim the firing position when the actor accepts the approach goal.
 	if (actor_set_point_goal(actor_index, &approach_point, sector, NONE, false))
 	{
 		actor->is_cover_goal = true;
@@ -343,7 +343,8 @@ bool __stdcall actor_set_firing_position_goal(long actor_index, short goal_type,
 	return result;
 }
 
-/* Estimates travel to a stop and travel while accelerating to top speed and then stopping.
+/* Estimate the distance to stop now or after accelerating to top speed.
+   Both estimates use only the forward component of velocity.
    Flying bipeds and strafing vehicles use their own speed and acceleration limits.
    Others use fixed limits. Vehicles in other modes count as stationary. */
 // @retail 0x1f40b0
@@ -423,6 +424,7 @@ bool __stdcall actor_set_prop_goal(long actor_index, long prop_ref_index, real g
 	{
 		real separation = 0.0f;
 		// The observation lookup needs the full prop reference behind the node view.
+		// Using the same node lookup here and below preserves the inlining of prop_node_get.
 		s_actor_object_observation *state = prop_state_get_from_ref((s_prop_datum *)prop_node_get(prop_ref_index));
 		prop_update_path_location(prop_ref_index);
 		if (actor->is_flying)

@@ -7,8 +7,9 @@
    Hits enter at damage_apply_to_object and blasts at damage_apply_in_radius. object_advance_timers
    handles recharge, delayed destruction and pending deaths. object_heal and object_start_shield_overcharge
    restore health and charge shields. object_get_damage_owner finds who gets credit for a hit.
-   In a network game the host decides the outcome. A distributed client plays local effects
-   and receives damage reports and region changes from the host. */
+   In distributed play the host decides the outcome. A distributed client plays local effects
+   and receives damage reports and region changes from the host. In synchronous play each
+   machine works out the damage. */
 
 #include "collision_flags.h"
 #include "object_kinds.h"
@@ -32,6 +33,7 @@
 #include "globals.h"
 #include "data_array.h"
 #include "real_math_types.h"
+#include "random_fraction.h"
 #include "effects.h"
 #include "effect_instances.h"
 #include "object_tag_definitions.h"
@@ -99,7 +101,6 @@ enum
 	_seat_reveal_occupant_bit = 19,
 	k_reveal_occupant_damage_state = 3,
 	k_damage_pair_count = 2,
-	k_bits_per_dword = 32,
 	_damage_effect_object_marker = 2,
 	k_damage_effect_marker_count = 3,
 	k_player_shield_limit = 2,
@@ -114,7 +115,6 @@ enum
 	_allegiance_recharge = 3
 };
 
-#define k_damage_random_fraction (1.f / 65535.f)
 #define k_forced_death_base_damage 3.4028235e38f
 #define k_overcharged_shield 3.0f
 #define k_overcharge_gain 2.0f
@@ -434,7 +434,7 @@ void object_refresh_cluster_record(long object_index);
    havok_enforce_entity_limit consistent with the original's code. */
 void __stdcall damage_apply_constraint_changes(long object_index, short break_mask, short loosen_mask);
 void damage_apply_default_kill(long object_index, s_damage_owner const *owner, bool suppress_reaction, bool unscored,
-	bool kill_option_11);
+	bool team_change_kill);
 void __stdcall damage_destroy_region(s_damage_info *info, long object_index, s_damage_owner const *owner, long region_index,
 	s_damage_region_accumulator *accumulator);
 void __stdcall damage_destroy_region_permutation(long permutation_index, s_damage_info *info, long object_index,
@@ -507,7 +507,8 @@ real damage_get_armor_multiplier(long group_a, long group_b, long armor_a, long 
    they are given. Only a positive maximum starts full.
    The inline keyword is there to match the original's code. */
 // @retail 0xd5c90
-inline void object_set_vitality_limits(long object_index, real *body_vitality, real *shield_vitality)
+inline void object_set_vitality_limits(
+	long object_index, real *maximum_body_vitality, real *maximum_shield_vitality)
 {
 	s_damage_object *object = DAMAGE_OBJECT(object_index);
 	s_damage_info *info = (s_damage_info *)object_get_damage_info(object_index);
@@ -519,10 +520,10 @@ inline void object_set_vitality_limits(long object_index, real *body_vitality, r
 		maximum_body = info->maximum_body_vitality;
 		maximum_shield = info->maximum_shield_vitality;
 	}
-	if (body_vitality)
-		maximum_body = *body_vitality;
-	if (shield_vitality)
-		maximum_shield = *shield_vitality;
+	if (maximum_body_vitality)
+		maximum_body = *maximum_body_vitality;
+	if (maximum_shield_vitality)
+		maximum_shield = *maximum_shield_vitality;
 
 	object->maximum_body_vitality = maximum_body;
 	object->maximum_shield_vitality = maximum_shield;
@@ -697,9 +698,11 @@ void object_mark_shield_depleted(long object_index)
 	}
 }
 
-/* Marks body and shield depleted. Except on distributed clients, this destroys flagged regions and kills seated
-   bipeds in a dying vehicle. Destroyed regions can request deletion. stage_selected carries the hit's stage selection
-   into those regions. With notify_parent, the last rider's death can trigger the parent vehicle's deferred death. */
+/* Marks body and shield depleted. Except on distributed clients, this destroys flagged regions and
+   requests an outright kill for each seated biped in a dying vehicle. Protection against death can
+   prevent the kill. Destroyed regions can request deletion. stage_selected carries the hit's stage
+   selection into those regions. With notify_parent, the last rider's death can trigger the parent
+   vehicle's deferred death. */
 // @retail 0xd6800 standard
 void __stdcall object_mark_body_depleted(long object_index, s_damage_owner const *owner, bool notify_parent, bool stage_selected)
 {
@@ -742,7 +745,7 @@ void __stdcall object_mark_body_depleted(long object_index, s_damage_owner const
 		}
 	}
 
-	// A dying vehicle also kills its seated bipeds.
+	// Request an outright kill for each seated biped in the dying vehicle.
 	if (g_current_game->simulation_mode != _simulation_distributed_client && object->type == _object_kind_vehicle)
 	{
 		for (long child_index = object->first_child_object_index; child_index != NONE;)
@@ -1403,7 +1406,7 @@ void damage_choose_weighted_constraint(s_damage_info const *info, byte const *st
 			total = entry->weight + total;
 	}
 
-	real fraction = (real)random_next(&g_random_seeds->deterministic_seed) * k_damage_random_fraction;
+	real fraction = (real)random_next(&g_random_seeds->deterministic_seed) * (1.f / k_random_word_maximum_real);
 	real choice = fraction * total;
 	long count = info->joint_count;
 	real sum = 0.0f;
@@ -1466,11 +1469,11 @@ real damage_get_rider_multiplier(long rider_index, long vehicle_index, s_damage_
 
 /* Requests an outright kill with the default kill damage from the game globals unless the body is
    already depleted or the default kill damage is missing. The owner can be null. An unscored outright
-   kill also skips notifying the parent. The game sets kill_option_11 on some unscored kills but does
-   not test the resulting flag here. */
+   kill also skips notifying the parent. The game sets bit 11 for an unscored kill when a player
+   changes teams. This function does not test the resulting flag. Its effect is unknown. */
 // @retail 0xdbfb0
 void damage_apply_default_kill(long object_index, s_damage_owner const *owner, bool suppress_reaction, bool unscored,
-	bool kill_option_11)
+	bool team_change_kill)
 {
 	if (TEST_FIELD_BIT(DAMAGE_OBJECT(object_index)->damage_flags.body_depleted))
 		return;
@@ -1498,10 +1501,10 @@ void damage_apply_default_kill(long object_index, s_damage_owner const *owner, b
 		flags |= k_damage_unscored;
 	else
 		flags &= ~k_damage_unscored;
-	if (kill_option_11)
-		flags |= k_damage_kill_option_11;
+	if (team_change_kill)
+		flags |= k_damage_team_change_kill;
 	else
-		flags &= ~k_damage_kill_option_11;
+		flags &= ~k_damage_team_change_kill;
 	event.flags = flags;
 	damage_apply_to_object(&event, object_index, NONE, NONE, NONE, NULL);
 }
@@ -1564,11 +1567,12 @@ real damage_apply_body_resistance(long object_index, s_damage_region_accumulator
 	if (global_material_get(event->material_index.m_index))
 	{
 		// The short-index lookup returns bytes. Both armor groups come from the same material.
-		s_global_material *material_a = (s_global_material *)global_material_get(event->material_index.m_index);
-		s_global_material *material_b = (s_global_material *)global_material_get(event->material_index.m_index);
+		// The separate lookups preserve the original order of the calls.
+		s_global_material *material_for_armor_b = (s_global_material *)global_material_get(event->material_index.m_index);
+		s_global_material *material_for_armor_a = (s_global_material *)global_material_get(event->material_index.m_index);
 
 		result = damage_get_armor_multiplier(definition->damage_group, definition->damage_group_b,
-			material_b->armor_group, material_a->armor_group_b) * result;
+			material_for_armor_a->armor_group, material_for_armor_b->armor_group_b) * result;
 	}
 	return result;
 }
@@ -1597,7 +1601,7 @@ void __stdcall damage_destroy_region(s_damage_info *info, long object_index, s_d
 			continue;
 
 		if (permutation->skip_chance != 0.0f &&
-			permutation->skip_chance > (real)random_next(&g_random_seeds->deterministic_seed) * k_damage_random_fraction)
+			permutation->skip_chance > (real)random_next(&g_random_seeds->deterministic_seed) * (1.f / k_random_word_maximum_real))
 			continue;
 		if (1.0f > permutation->damage_threshold && (permutation->flags & k_damage_stage_at_most_threshold))
 			continue;
@@ -1899,7 +1903,7 @@ void damage_advance_region_level(s_damage_info *info, long object_index, s_damag
 				}
 
 				if (!(permutation->skip_chance != 0.0f &&
-					permutation->skip_chance > (real)random_next(&g_random_seeds->deterministic_seed) * k_damage_random_fraction))
+					permutation->skip_chance > (real)random_next(&g_random_seeds->deterministic_seed) * (1.f / k_random_word_maximum_real)))
 				{
 					if (destroy)
 					{
@@ -2227,7 +2231,7 @@ s_unit_event_handler *g_unit_request_exit_immediate_slot = (s_unit_event_handler
 
 /* Marks the stage destroyed, changes the model and applies its effects.
    The occupant of the named seat receives an exit request. Constraint changes go in the accumulator.
-   Clients hide objects marked for deletion until the host removes them. */
+   Distributed clients hide objects marked for deletion until the host removes them. */
 // @retail 0xda110
 void __stdcall damage_destroy_region_permutation(long permutation_index, s_damage_info *info, long object_index,
 	s_damage_owner const *owner,
@@ -2652,7 +2656,7 @@ void creature_on_lethal_damage(long object_index, dword flags, s_damage_report c
 			real minimum_time = tag->minimum_death_time;
 			real ticks = ((maximum_time - minimum_time) * ((real)((g_random_seeds->deterministic_seed =
 				g_random_seeds->deterministic_seed * k_object_random_multiplier +
-				k_object_random_increment) >> (long)k_object_random_shift) * k_damage_random_fraction) + minimum_time) *
+				k_object_random_increment) >> (long)k_object_random_shift) * (1.f / k_random_word_maximum_real)) + minimum_time) *
 				g_game_time_globals->ticks_per_second;
 			long countdown;
 			__asm
@@ -2732,7 +2736,7 @@ void damage_build_object_report(s_damage_event const *event, s_damage_region_acc
 }
 
 long unit_inventory_weapon_index(long unit_index, short equipped_slot_index);
-void weapon_drain_battery_on_hit(long weapon_index, long unit_index);
+void weapon_drain_battery_on_hit(long weapon_index, long victim_unit_index);
 void __stdcall object_apply_impulse(long object_index, long node_index, point3f const *point,
 	vector3f const *velocity_change, vector3f const *spin);
 void projectile_apply_impulse(long projectile_index, vector3f const *impulse);
@@ -2746,10 +2750,11 @@ void player_hint_on_enemy_kill(long player_index, long object_index, byte kind);
 void __stdcall unit_on_damaged(long unit_index, s_damage_report const *report);
 void simulation_event_send_damage_aftermath(long object_index, s_damage_report const *report);
 
-/* Records recent damage, applies impulses, scores deaths, triggers unit reactions and sends the report.
+/* Records recent damage, applies impulses, scores deaths and triggers unit reactions.
    Some melee kills drain the equipped weapon. The campaign melee recharge modifier
    gives an armed player one shield for another kind of melee kill, up to triple strength.
-   Destroys the object if the report requests deletion. */
+   Destroys the object if the report requests deletion. Passes the report to the network
+   code, which decides whether to send it. */
 // @retail 0xd9640
 void damage_apply_aftermath(s_damage_report const *report, long object_index)
 {
@@ -2896,7 +2901,7 @@ void damage_apply_aftermath(s_damage_report const *report, long object_index)
 		}
 	}
 
-	// Score the death once on the host and update the attacker's hints.
+	// Score the death and update the attacker's hints. Skip unscored deaths and distributed clients.
 	if (g_current_game->simulation_mode != _simulation_distributed_client && !(report->flags & k_damage_report_unscored) &&
 		((1 << object->type) & k_object_unit_mask) && (report->flags & k_damage_report_body_depleted))
 	{
@@ -2925,7 +2930,8 @@ enum
 	k_maximum_damage_targets = 32
 };
 
-/* Splits a fresh damage roll among model targets in range whose cones contain the blast origin.
+/* Damages regions through model markers when a blast or collision hits an object.
+   Splits a fresh damage roll among targets in range whose cones contain the event origin.
    Each target's share depends on distance falloff from its marker. The target radius reduces that distance.
    The forwarded_damage argument only passes through recursive calls for vulnerable variant children. */
 // @retail 0xd82e0
@@ -3065,7 +3071,7 @@ void player_shot_log_credit_hit(long player_index, short identifier, long other_
 
 enum
 {
-	k_maximum_damage_parents = 16
+	k_maximum_damage_objects_in_chain = 16
 };
 
 /* Applies a hit to an object and delivers a damage report for each object it visits.
@@ -3088,7 +3094,7 @@ void __stdcall damage_apply_to_object(s_damage_event *event, long object_index, 
 	s_damage_effect_definition *definition = &tag->definition;
 	real amount = damage_calculate_base_amount(event, (byte const *)&tag->definition, object_index, &is_campaign_enemy_attacker);
 	real damage = amount;
-	long objects[k_maximum_damage_parents];
+	long objects[k_maximum_damage_objects_in_chain];
 	long object_count = 0;
 	bool recorded_vitality = false;
 
@@ -3986,7 +3992,7 @@ bool object_advance_timers(long object_index)
 				}
 				else
 				{
-					// Clients wait for the host to end shield stun.
+					// Distributed clients wait for the host to end shield stun.
 					if (!game_is_distributed_client() && stun_ticks != k_permanent_shield_stun)
 					{
 						object->shield_stun_ticks = stun_ticks - 1;

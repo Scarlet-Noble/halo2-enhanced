@@ -1,6 +1,8 @@
 // @flags /O2 /GL-
 // Havok finds where two boxes touch for the closest-point query and the update of the pair's contact manifold.
-// It tries faces and edge pairs in order of decreasing separation and can add contacts on the facing sides.
+// It tries faces and edge pairs in order of decreasing separation. A gap gives a positive
+// separation and overlap gives a negative one. When all axes overlap, it tries the axis
+// with the least overlap first. It can then add contacts on the facing sides.
 // The manifold stores which faces, corners or edges remain in contact from one step to the next.
 // A feature pairs a corner with a face, or one edge with another. The face and edge routines
 // read the same candidate through the fields for their kind of contact.
@@ -267,7 +269,8 @@ void c_havok_box_contact_generator::havok_box_expand_contact_manifold(c_havok_bo
 }
 
 // Selects a corner and face or a pair of edges for contact, trying axes in order of decreasing separation.
-// Returns 2 for a new contact, 1 for a contact already in the manifold or 0 if no feature qualifies.
+// Returns 2 for a new contact or 1 for a contact already in the manifold.
+// After eight failed attempts it returns 0 without trying the remaining axes.
 // An existing contact leaves feature->separation unset. An existing edge pair also leaves
 // feature->normal unset.
 // @retail 0x307c40

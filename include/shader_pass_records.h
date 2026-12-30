@@ -54,8 +54,10 @@ enum { k_combiner_block_has_final_stage = 1 };
 	(((destination) >> k_shader_vertex_value_component_shift) & k_shader_vertex_value_component_mask)
 enum { k_shader_vertex_value_texture_shift = 13 };
 
-/* Bits 0 to 2 select a part of the pixel program, bits 3 to 5 the required switch value
-   and bits 6 to 9 the stage within that part. */
+/* A pixel constant destination selects a stage of the pixel program in bits 6 to 9.
+   In a fixed program this is the stage number. In a program built from parts, bits 0 to 2
+   select the part and the stage number counts from its start. Bits 3 to 5 give the required
+   switch value if the part has a switch. Stage 8 always means the final combiner. */
 #define k_shader_pixel_constant_part_mask 7
 #define k_shader_pixel_constant_switch_shift 3
 #define k_shader_pixel_constant_switch_mask 7
@@ -455,7 +457,7 @@ struct s_sorted_draw_record_view
 	word index; /* Source in the draw queue. */
 	word key; /* Low word of the material tag index. */
 	byte variant; /* Material variant within the pass. */
-	byte group;
+	byte group; /* Sort group for rigid geometry, skinned geometry, effects or placed quads. */
 	word subkey;
 	word format; /* Vertex shader variant. */
 	word unknown0a;

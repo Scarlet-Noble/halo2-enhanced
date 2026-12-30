@@ -801,7 +801,8 @@ short __stdcall damage_count_missing_markers(long object_index, long marker_name
    Turning also turns a local player's view with the unit. Either change resets motion. */
 void __stdcall hs_object_apply_cutscene_flag(long object_index, short cutscene_flag_index, bool move, bool turn);
 
-/* Return the new object index or NONE without a placement or when the name is in use.
+/* Create the named scenario object and return its index, or NONE if creation fails.
+   A missing placement gives NONE. An occupied name also gives NONE unless force is true.
    Forced creation releases the name and leaves the old object in the game. */
 long __stdcall object_create_by_scenario_name(short name_index, bool force);
 
@@ -814,9 +815,9 @@ void __stdcall object_region_change_damage_state(long object_index, long region_
    Check children even after a failure. */
 bool __stdcall object_request_resources(long object_index, bool skip_bitmaps);
 
-/* Select the visible permutation of a named model region.
-   A zero region name selects all regions. A zero permutation name clears the selection
-   in each affected region. */
+/* Select which version of a named model region the game shows.
+   Each version is called a permutation. A zero region name selects all regions.
+   A zero permutation name clears the selection in each affected region. */
 void __stdcall object_set_permutation_by_name(long object_index, long region_name, long permutation_name);
 
 /* Return true if the device starts the named position animation or an overlay of that name.
@@ -853,11 +854,11 @@ void command_script_look_at_player(bool enable);
    Round the wait to game ticks. Do nothing without a current command script. */
 void command_script_wait_seconds(real seconds);
 
-/* Start a scripted animation on the current actor's unit and wait for a multiple
+/* Start a scripted animation on the current actor's unit and request a wait for a multiple
    of the time left in the scripted base animation.
    An animation playing on top of the base animation contributes no time of its own.
    Interpolation blends from the current pose.
-   If the animation fails to start, the script continues at once. */
+   If the animation fails to start, the evaluator still yields with a wait of zero ticks. */
 void __stdcall command_script_play_animation(
 	long animation_graph_index, long animation_name, real scale, bool interpolate);
 

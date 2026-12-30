@@ -16,7 +16,7 @@ enum
 	k_path_search_maximum_nodes = 1024,
 	k_path_heap_root = 1,
 	k_path_saved_link_count = 3,
-	k_last_path_exclusion_mask = 32, /* beyond the bits of s_path_location, so it leaves out nothing */
+	k_last_path_exclusion_mask = 32, /* Bit 5 is above all saved link bits and the avoidance bit, so this mask excludes nothing. */
 	k_path_saved_link_size = 8
 };
 
@@ -182,8 +182,9 @@ void path_search_initialize(s_path_search_state *state, s_path_location const *l
 void __fastcall path_source_assign_origin(
 	s_path_source *source, s_path_node_position const *point, long sector_index);
 
-/* Sets the repeller, a point that routes keep away from. Inside its radius a segment costs up to 1 + weight
-   times its length. The last parameter also makes the repeller an obstacle to steer around. */
+/* Sets the repeller, a point that routes keep away from. Inside its radius the search multiplies
+   the segment length by up to 1 + weight before adding any link penalty.
+   Setting avoids_repeller also makes the repeller an obstacle to steer around. */
 void __fastcall path_source_configure_influence(
 	s_path_source *source, point3f const *point, real radius, long object_index, real weight,
 	bool avoids_repeller);

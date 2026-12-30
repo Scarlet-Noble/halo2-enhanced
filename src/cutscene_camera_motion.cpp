@@ -349,8 +349,9 @@ void camera_scripting_pan_to_point(short camera_point_index, short ticks)
 	}
 }
 
-// Cuts to the first point and pans to the second. Times are in thirtieths of a second and rates are
-// relative to peak speed. The camera duration counter stays at zero during the pan.
+// Cuts to the first point and pans to the second. The cut sets the camera duration counter to zero.
+// If the first point index is invalid, the pan uses the stored position and orientation and leaves
+// the counter unchanged. Times are in thirtieths of a second. Rates are relative to peak speed.
 // An invalid profile falls back to a constant speed for positive ticks.
 // With zero or negative ticks the fallback passes the duration to point mode at the second point.
 // @retail 0x16c5f0
@@ -386,6 +387,7 @@ void camera_scripting_pan_between_points(short camera_point_index, short target_
 	}
 }
 
+// Returns a tag's data for the animation resource lookup.
 static inline void *camera_tag_get(long tag_index)
 {
 	return g_tag_instances[tag_index & k_tag_index_mask].bytes;
@@ -521,7 +523,7 @@ bool camera_scripting_animation_matrix_get(transform4x3f *matrix, real *seconds_
 // Returns the cluster containing the point, or NONE outside the level.
 static __forceinline long camera_cluster_from_point(point3f *point)
 {
-	long leaf_index = bsp3d_find_leaf(g_structure_bsp3d, 0, point);
+	long leaf_index = bsp3d_find_leaf(g_structure_bsp3d, 0 /* root */, point);
 	long result;
 
 	if (leaf_index != NONE)
@@ -562,7 +564,7 @@ long camera_scripting_cluster_get(void)
 
 			if (camera_scripting_animation_matrix_get(&matrix, &seconds))
 			{
-				result = structure_leaf_cluster_get(bsp3d_find_leaf(g_structure_bsp3d, 0, &matrix.position));
+				result = structure_leaf_cluster_get(bsp3d_find_leaf(g_structure_bsp3d, 0 /* root */, &matrix.position));
 			}
 		}
 		break;
@@ -576,7 +578,7 @@ long camera_scripting_cluster_get(void)
 				vector3f forward;
 
 				camera_get_first_person_view(object_index, &position, &forward);
-				result = structure_leaf_cluster_get(bsp3d_find_leaf(g_structure_bsp3d, 0, &position));
+				result = structure_leaf_cluster_get(bsp3d_find_leaf(g_structure_bsp3d, 0 /* root */, &position));
 			}
 		}
 		break;
@@ -584,6 +586,7 @@ long camera_scripting_cluster_get(void)
 	return result;
 }
 
+// Converts game ticks to seconds at the current tick rate.
 PRIVATE inline real game_ticks_to_seconds(long ticks)
 {
 	real seconds = (real)ticks * g_game_time_globals->seconds_per_tick;
@@ -591,11 +594,13 @@ PRIVATE inline real game_ticks_to_seconds(long ticks)
 	return seconds;
 }
 
-// Builds the observer command for the scripted view. A missing point object, first-person unit or
-// named animation leaves the view unset. Point transitions divide the blend time by game speed, using
-// zero time at zero speed. Only a playing cutscene can override the default field of view.
+// Builds the observer command for the scripted view. If a point still follows an object and that
+// object is missing, the command leaves the view unset. The same applies to a missing first-person
+// unit or named animation. Point transitions divide the blend time by game speed and use zero time
+// at zero speed. Only a playing cutscene can override the default field of view.
 // @retail 0x16c840
-void __stdcall camera_scripting_on_director_update(long unused_camera_state, long unused, s_observer_command *command)
+void __stdcall camera_scripting_on_director_update(
+	long unused_camera_state, long unused_camera_input, s_observer_command *command)
 {
 	real time_scale = g_game_time_globals->scale;
 	s_camera_scripting_storage *camera;

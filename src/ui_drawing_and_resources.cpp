@@ -100,9 +100,9 @@ void ui_preload_bitmap_group(long tag_index)
 	}
 }
 
-// Plays one of the menu sounds. A sound is divided into pitch ranges, and each range holds one or more recordings to
-// choose from (permutations). A sound with a pitch range for each language plays only if it has one for the
-// current language.
+// Plays one of the menu sounds. A sound is divided into pitch ranges, and each range holds one or more recordings
+// to choose from (permutations). If the sound has the language ranges flag, it plays only if a range has the
+// name of the current language.
 // Choosing a permutation here can change which one the sound takes next, even though
 // sound_play_nonspatial_with_label ignores the choice.
 // @retail 0x236299
@@ -364,9 +364,9 @@ void __stdcall player_slots_list_local_players(void *player_entries, void *machi
 	*count = entry_count;
 }
 
-/* Starts the campaign map chosen in the menus with the players signed in on this machine, on a split screen
-   if there are more than one. Does nothing until the map is in the cache. The map ID and difficulty
-   are read through volatile variables to match the original's code. */
+/* Requests a change to the campaign map chosen in the menus for the players signed in on this machine.
+   More than one player makes it a split-screen cooperative game. The function does nothing until the map
+   is in the cache. The map ID and difficulty are read through volatile variables to match the original's code. */
 // @retail 0x23643f
 void campaign_start_selected_map(void)
 {

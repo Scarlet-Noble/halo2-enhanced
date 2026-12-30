@@ -91,7 +91,7 @@ struct s_actor_melee_state
 	real extended_strike_reach;
 };
 
-// The move callbacks also test the whole slot before taking a pointer to the attack state after the header.
+// The move callbacks test attack flags through the slot before taking a pointer to the attack state after the header.
 struct s_actor_melee_slot
 {
 	s_slot_header header;
@@ -562,7 +562,8 @@ bool __stdcall actor_behavior_melee_move(long actor_index, s_slot *slot)
 						goto update_movement;
 				}
 
-				// Forward strikes need the horizontal strike direction within 30 degrees of the facing direction.
+				// Check facing for forward strikes unless the actor can ignore it or the strike has no horizontal
+				// direction. For an actor facing level, the strike must be within 30 degrees of its heading.
 				if (!state->can_ignore_facing && (state->strike_type == _actor_strike_normal ||
 					state->strike_type == _actor_strike_restricted || state->strike_type == _actor_strike_extended))
 				{
@@ -727,7 +728,8 @@ bool __stdcall actor_behavior_leap_melee_move(long actor_index, s_slot *slot)
 						}
 						else if (settings->maximum_leap_distance > target_distance)
 						{
-							// If the first arc fails, retry just above the minimum launch speed.
+							// If the first arc fails and the minimum launch speed is below the retry limit,
+// try again just above that minimum.
 							real speed = settings->launch_speed;
 							real arc_vertical_speed;
 							real arc_horizontal_speed;
@@ -784,7 +786,9 @@ bool __stdcall actor_behavior_leap_melee_move(long actor_index, s_slot *slot)
 					point2f horizontal_direction = strike_direction.xy;
 					if (normalize2d(&horizontal_direction) > 0.0f)
 					{
-						/* The facing limit is about 18 degrees before the leap request and 90 degrees after. */
+						/* For an actor facing level, the limit is about 18 degrees before the leap request
+   and 90 degrees after. The test uses the horizontal part of the actor's forward
+   vector without normalizing it. */
 						real minimum_alignment = state->has_requested_leap ? k_after_leap_request_facing_cosine : k_leap_facing_cosine;
 						if (minimum_alignment > actor->forward.i * horizontal_direction.x + actor->forward.j *
 							horizontal_direction.y)

@@ -35,9 +35,10 @@ __declspec(noinline) hash_table *fixed_hash_table_allocate(const char *name, lon
 
 extern c_data_allocator *g_memory_virtual_allocator;
 
-/* A pool index holds a slot number in its low bits and a salt in its high bits.
-   A new salt distinguishes successive occupants of a slot. When the character cache is full,
-   font_cache_new_character reuses both the slot and its salt. A zero salt marks a free slot. */
+/* A datum index identifies a record in a pool. Its low 16 bits hold the slot number and
+   its high 16 bits hold a salt. A new salt distinguishes successive occupants of a slot.
+   When the character cache is full, font_cache_new_character reuses both the slot and
+   its salt. A zero salt marks a free slot. */
 
 /* The room in the cache. The pixels are kept in pages of 16 bytes. */
 enum
@@ -67,7 +68,7 @@ enum
 struct s_font_prediction
 {
 	short salt;
-	word unknown02;
+	word padding_after_salt;
 	long font_slot;
 	long character;
 };
@@ -79,7 +80,7 @@ struct s_font_pixels
 {
 	short salt;
 	bool volatile ready;
-	byte unknown03;
+	byte padding_after_ready;
 	long character_index;
 	long task;
 };
@@ -167,8 +168,9 @@ static inline void font_pixels_memory_new_frame(s_page_cache_allocator *physical
 	}
 }
 
-// Moves the loading of the predicted characters on without waiting, and drops a prediction once its character
-// is complete. This runs once a frame, and the count of these frames tells which characters are in use.
+// Advances the loading of predicted characters and drops each prediction once its header and pixels are ready.
+// It does not wait for character reads, but font_get can wait for the font file's header.
+// This runs once a frame. The frame count tells which characters are in use.
 // @retail 0x1406b0
 void font_cache_update(void)
 {

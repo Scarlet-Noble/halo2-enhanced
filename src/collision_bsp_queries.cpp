@@ -82,7 +82,7 @@ short collision_bsp_get_surface_vertices(s_bsp3d const *bsp, long surface_index,
 
 // Returns true if the projected point lies inside the surface or on its boundary.
 // projection_axis and is_positive_side select the coordinate order in g_projection_axis_order_table.
-// With a mask of the intact surfaces, a broken surface contains no point.
+// A broken surface contains no point if its index falls within the supplied mask.
 // @retail 0x1debd0
 bool collision_bsp_is_inside_surface(dword const *intact_surface_mask, s_bsp3d const *bsp, short breakable_surface_count, long surface_index,
 	short projection_axis, bool is_positive_side, point2f const *projected_point)
@@ -277,6 +277,7 @@ bool __stdcall collision_bsp_trace_node(s_bsp_trace_context *context, long node_
 	}
 
 	// Classify the reached leaf and choose which side owns the crossed boundary surface, if any.
+	// Inside means inside an open leaf. Outside means solid space, where the child index is NONE.
 	long current_leaf_index = NONE;
 	byte current_leaf_state = _bsp_trace_leaf_outside;
 	bool must_be_inside = false;

@@ -217,8 +217,9 @@ static inline void free_block(void *block)
 	allocator_globals_release(g_network_heap.allocator, block);
 }
 
-// Find the next creation awaiting delivery and check whether the other machine knows an entity.
-// Keep these scans out of line for the original callers.
+// Find the next entity whose creation still awaits delivery.
+// A separate function, replication_entity_is_known_to_peer, tests whether the other machine knows a given entity.
+// Keep both functions out of line for the original callers.
 __declspec(noinline) long replication_entity_next_uncreated(long handle, c_replication_entity_channel *self);
 
 /* Finds the next creation that is pending or awaiting acknowledgement. NONE starts the scan
@@ -533,8 +534,9 @@ static __forceinline void bitstream_finish_and_append(s_bitstream *channel_strea
 	output->rollback_count += STREAM_FIELD(stream_sizes, rollback_count);
 }
 
-// Writes changes in priority order and returns true if a candidate's estimated size exceeds the remaining budget.
-// Smaller candidates can still fit. A sequence of NONE writes only the channel terminators.
+// Tries changes in priority order and returns true if a candidate's estimated size exceeds the remaining budget.
+// Smaller candidates can still fit. The packet carries events first, then entities, then controls.
+// A sequence of NONE writes only the channel terminators.
 // reserved_bits stay free for others and client_bits is not used.
 // @retail 0x97ab0
 bool c_replication_packet_client::write_packet(long sequence, s_bitstream *out, long client_bits, long reserved_bits)

@@ -222,10 +222,10 @@ void interpolators_update(real frame_seconds)
 				s_scenario_interpolator *definition = &scenario->interpolators[j];
 				if (state->active)
 				{
-					short input = scenario->interpolators[j].input_index;
-					long clamped = input < 0 ? 0 :
-						(input > scenario->interpolator_count - 1 ? scenario->interpolator_count - 1 : input);
-					if (clamped == input)
+					short input_index = scenario->interpolators[j].input_index;
+					long clamped = input_index < 0 ? 0 :
+						(input_index > scenario->interpolator_count - 1 ? scenario->interpolator_count - 1 : input_index);
+					if (clamped == input_index)
 					{
 						s_scenario_interpolator *source = &scenario->interpolators[definition->input_index];
 						if (source->input_index == NONE && source->scale_index == NONE)
@@ -332,7 +332,7 @@ bool interpolator_select_for_toggle(long name)
 }
 
 // Returns the first ramp with this name, or NULL. A successful lookup also selects it for the next toggle.
-// Unlike interpolator_get, this inline lookup needs no output for the index.
+// This inline version of interpolator_get omits the optional index parameter.
 __forceinline s_interpolator_state *interpolator_find(long name)
 {
 	s_interpolator_state *result = NULL;

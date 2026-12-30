@@ -56,8 +56,9 @@ public:
 	/* Labels the row by its item ID. The skin index is unused. */
 	virtual void bind_item_row(c_ui_widget *widget, long skin_index);
 
-	/* Runs the chosen item. The low 16 bits of the selected record index are an e_message_send_item, and
-	   NONE does nothing. Offline or after a send attempt it only plays the error sound. */
+	/* Runs the chosen item. Offline or after a send attempt it plays only the error sound,
+	   even for NONE. Otherwise it ignores NONE and reads the low 16 bits of the selected
+	   record index as an e_message_send_item. */
 	void handle_item(s_controller_reference **controller, long *item);
 
 	/* Tries to send the draft to the chosen recipients. If the draft block exists, a plain message needs
@@ -105,7 +106,8 @@ public:
 	virtual screen_load_proc get_load_proc();
 
 	c_xbox_live_message_send_list list;
-	/* Set by send, even if no send task starts. */
+	/* Set by send even if the draft block is missing or no task starts.
+	   Rejecting an empty plain message leaves this flag clear. */
 	bool send_attempted;
 	byte unknowna4d[3];
 	/* The calling menu sets this e_message_send_opener for group messages. */

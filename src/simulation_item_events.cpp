@@ -719,8 +719,10 @@ bool c_game_engine_request_boot_player_event::decode(long data_size, void *paylo
 	return true;
 }
 
-// Estimates the smallest pending update of an item: that of the common object fields plus one presence bit. A pending
-// rest state caps the estimate at 12 bits. All three estimators below receive the output address as a long.
+// Estimates the bits for an item update by adding one presence bit to the smallest pending common field.
+// A pending rest state caps the estimate at 12 bits. If no common field is pending, the common estimate
+// is zero. The result is then one bit even if the rest state is pending.
+// All three estimators below receive the output address as a long.
 // The volatile read and the use of pending_update for the result match the original's code.
 // @retail 0xa04b0
 void c_item_type::estimate_update_bits(long entity, long pending_update, long bits_address)
@@ -734,8 +736,10 @@ void c_item_type::estimate_update_bits(long entity, long pending_update, long bi
 	*(long *)bits_address = result;
 }
 
-// Estimates the smallest pending update of a device: that of the common object fields plus two presence bits. Either device
-// field caps the estimate at 26 bits. pending_update is used for the result to match the original's code.
+// Estimates the bits for a device update by adding two presence bits to the smallest pending common field.
+// Either pending device field caps the estimate at 26 bits. If no common field is pending, the result
+// is two bits even if a device field is pending.
+// pending_update is used for the result to match the original's code.
 // @retail 0xa4110
 void c_device_type::estimate_update_bits(long entity, long pending_update, long bits_address)
 {
@@ -749,8 +753,10 @@ void c_device_type::estimate_update_bits(long entity, long pending_update, long 
 	*(long *)bits_address = result;
 }
 
-// Estimates the smallest pending update of a weapon: that of an item plus three presence bits. Pending changes cap the
-// result at 18 bits for the multiplayer flags, 19 for the objective slot and 40 for ammunition and battery use.
+// Estimates the bits for a weapon update by adding three presence bits to the item estimate.
+// Pending changes cap the result at 18 bits for the multiplayer flags, 19 for the objective slot
+// and 40 for ammunition and battery use. If no common object field is pending, the item estimate
+// is one bit. The result is then four bits even if weapon fields are pending.
 // @retail 0xa23f0
 void c_weapon_type::estimate_update_bits(long entity, long pending_update, long bits_address)
 {
@@ -1167,9 +1173,10 @@ real c_projectile_impact_event::relevance(long queued_event, long context, long 
 		&payload->position.xyz, *(real *)&maximum_distance_bits);
 }
 
-// Writes the weapon, barrel, aim and direction of a shot. A slot of NONE identifies a shot from the weapon itself, any
-// other the inventory of the unit that fires. The target can be described in three ways: as a node of the second entity
-// with a position relative to it, as the target that the unit aims at, and as the weapon's own lock on an entity.
+// Writes the weapon, barrel, aim and direction of a shot. A slot of NONE identifies a shot from the weapon itself.
+// Any other slot identifies a weapon in the firing unit's inventory.
+// If the shot strikes an object as it is fired, the second entity identifies that object. The hit point is relative
+// to one of its nodes. The unit's aim target and the weapon's stored lock can each name a different object.
 // @retail 0xa28e0
 void c_weapon_fire_event::encode(long data_size, void const *payload, s_bitstream *stream)
 {

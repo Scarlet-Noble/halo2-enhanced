@@ -210,8 +210,9 @@ struct s_player_control_fov
 	real effective_angle;
 };
 
-// Returns the field of view of a local player at its zoom level, in radians. A zoomed angle that is not
-// between 1.8 and 178.2 degrees is ignored. Without a unit the result is the camera's default.
+// Returns the local player's field of view in radians at the requested zoom level.
+// A zoomed angle must lie strictly between 1.8 and 178.2 degrees. Otherwise the unit's
+// base angle applies. Without a unit the result is the camera's default.
 // @retail 0x187130
 real player_control_zoomed_view_angle(long user_index)
 {
@@ -409,10 +410,10 @@ CHECK_OFFSET(s_player_menu_buttons, back_frames_down, _gamepad_action_back);
 
 #define FLAG(bit) (1 << (bit))
 
-// Records each request in action_mask, where scripts look for it, then takes out of the sample what scripts
-// suppress. Once suppression ends, each lock clears when its tested bit is off (interaction press, confirm
-// down or cancel down). Scripts can also force the sign of vertical input and block turns in any of the
-// four directions.
+// Records requests in action_mask for scripts to read, then removes suppressed input from the sample.
+// After suppression ends, the Use lock clears when the press bit is off. The Confirm and Cancel locks
+// clear when their respective buttons are up. Scripts can also force the direction of vertical input
+// and block turns in any of the four directions. This function leaves the direction locks in place.
 // @retail 0x187b30
 void player_control_update_action_flags(s_player_input_sample_view *action, s_player_menu_buttons const *menu_buttons)
 {

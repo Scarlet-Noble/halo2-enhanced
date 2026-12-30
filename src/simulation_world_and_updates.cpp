@@ -84,8 +84,8 @@ enum
 	_quality_loss = 3
 };
 
-// The fields of c_network_game_session from membership_version on. The quality display reads the
-// members through a pointer to this part to match the original's code.
+// The quality display reads session->member_count through a pointer to membership_version
+// to match the original's code. These are the three consecutive fields of c_network_game_session.
 struct s_connection_quality_members
 {
 	long membership_version;
@@ -286,6 +286,7 @@ void simulation_world_add_player(c_simulation_world_state *world, long player_in
 	}
 	if (local)
 		camera_reset_player_view(local_index);
+	// The controller uses the same player slot with a typed action and world pointer.
 	simulation_controller_initialize((s_simulation_controller *)&world->players[index], world,
 		index, player_index, control_mode, &player->key, &player->machine_address);
 }
@@ -294,31 +295,31 @@ void simulation_world_add_player(c_simulation_world_state *world, long player_in
 // Assigns a unit to an actor slot and returns the slot index. A specified slot may already be occupied.
 // An index of -1 selects the first free slot and returns -1 if all 16 are taken.
 // @retail 0x6a690
-long simulation_world_add_actor(long actor_index, c_simulation_world_state *world, long unit_index)
+long simulation_world_add_actor(long actor_slot_index, c_simulation_world_state *world, long unit_index)
 {
-	if (actor_index == NONE)
+	if (actor_slot_index == NONE)
 	{
 		long i = 0;
 		do
 		{
 			if (world->actors[i].actor_index == NONE)
 			{
-				actor_index = i;
+				actor_slot_index = i;
 				break;
 			}
 			i++;
 		} while (i < k_actor_control_count);
 	}
-	if (actor_index != NONE)
+	if (actor_slot_index != NONE)
 	{
-		s_simulation_world_actor *actor = &world->actors[actor_index];
+		s_simulation_world_actor *actor = &world->actors[actor_slot_index];
 		actor->world = (long)world;
-		actor->actor_index = actor_index;
+		actor->actor_index = actor_slot_index;
 		actor->unit_index = unit_index;
 		actor->time = NONE;
 		unit_control_state_set_defaults((s_unit_control_input *)actor->state);
 	}
-	return actor_index;
+	return actor_slot_index;
 }
 
 // Leaves the world unused, with empty player and actor slots, until simulation_world_initialize sets it up.
@@ -411,12 +412,13 @@ bool simulation_is_waiting_to_run(void)
 }
 
 // Stores the control state of an actor and its time, if this machine is the authority.
+// The slot belongs to the unit in the simulation. Its AI actor has a separate index.
 // @retail 0x690d0
-void simulation_world_set_actor_control(c_simulation_world_state *world, long actor_index, const dword *state)
+void simulation_world_set_actor_control(c_simulation_world_state *world, long actor_slot_index, const dword *state)
 {
 	if (world->state != _world_synchronous_client && world->state != _world_distributed_client)
 	{
-		s_simulation_world_actor *actor = &world->actors[actor_index];
+		s_simulation_world_actor *actor = &world->actors[actor_slot_index];
 		if (actor->actor_index != NONE)
 		{
 			actor->time = g_game_time_globals->game_time;
@@ -626,7 +628,8 @@ void simulation_world_update_queue_clear(c_simulation_world_state *world)
 }
 
 // Returns true if it adds a copy of the tick update to the end of the queue.
-// If allocation fails, it asks the allocator to release empty spans and tries once more.
+// If allocation fails, it asks the allocator to release regions of memory that contain
+// no live allocations and tries once more.
 // If the retry fails, it returns false and leaves the queue unchanged.
 // @retail 0x6ab90
 bool simulation_world_update_queue_push(c_simulation_world_state *world, const s_simulation_block_data *data)
@@ -980,8 +983,9 @@ bool world_buffer_complete(c_simulation_world_state *world, long size)
 	return result;
 }
 
-/* Changes the connection state (_world_connection_joining and the rest). Leaving the running state stops ticks. An
-   interrupted join also loses its buffer and counts as a failure. */
+/* Changes the world's connection state. Any destination other than _world_connection_running
+   stops ticks, including catch-up ticks during a join. An interrupted join also releases
+   its buffer and counts as a failure. */
 static __forceinline void world_change_connection_state(c_simulation_world_state *world, long connection_state)
 {
 	if (connection_state != _world_connection_running)
@@ -1096,8 +1100,8 @@ byte g_simulation_awaiting_first_authority;
 // Set when the authority was joined anew, so that the next update restarts the game.
 byte g_simulation_restart_requested;
 
-/* These destructors run when the world releases a view's channels and packet client.
-   They are defined here to match the original's code. */
+/* Destroy a view's channels and packet client when the world releases them.
+   The four destructors have empty bodies. They are defined here to match the original's code. */
 inline c_control_replicator::~c_control_replicator()
 {
 }
@@ -1698,8 +1702,9 @@ bool simulation_update_read_from_buffer(void *block, byte *source, long size)
 	return result;
 }
 
-// Gives local players' actions to their simulation controllers or, on a synchronous client, sends them
-// to the authority once synchronized. Each bit of mask selects the action at the same local user slot.
+// Gives local players' actions to their simulation controllers or sends them to the authority.
+// A synchronous client must already have a view of the authority. It sends actions only once
+// the view is synchronized. Each bit of mask selects the action at the same local user slot.
 // @retail 0x69040
 void simulation_world_submit_local_actions(c_simulation_world_state *world, s_player_action *actions, dword mask)
 {
@@ -1760,10 +1765,11 @@ static __forceinline void entity_channel_enable_sending(c_replication_entity_cha
 	channel->can_send = true;
 }
 
-// Advances a client's join by enabling entity replication or queuing the synchronous game state.
-// Reports the join complete once no required entities or queued chunks remain and the client knows
+// Advances a client's join and returns _join_pending, _join_complete or _join_send_failed.
+// A distributed client starts receiving entities. A synchronous client gets a saved game
+// unless game time is still zero, when it skips the transfer.
+// The join is complete once no required entities or queued chunks remain and the client knows
 // every confirmed player. A failed attempt to queue the game state at the retry limit fails the view.
-// Returns _join_pending, _join_complete or _join_send_failed.
 // @retail 0x6a040
 long simulation_world_advance_view_join(c_simulation_world_state *world, c_simulation_view *view)
 {
@@ -1782,7 +1788,8 @@ long simulation_world_advance_view_join(c_simulation_world_state *world, c_simul
 		}
 	}
 
-	// Enable entity replication or send the synchronous game state.
+	// Enable entity replication by setting view->data->can_send_entities,
+	// or prepare the saved game for a synchronous client.
 	state = view->state;
 	if (state == _view_start_transfer)
 	{
@@ -2298,13 +2305,13 @@ void __stdcall simulation_world_collect_controls(c_simulation_world_state *world
 	// The world address and machine bytes are the world pointer and machine address
 	// of the same slot in s_simulation_controller.
 	// Advancing from control_mode preserves the original loads.
-	const long *state_cursor = &world->players[0].control_mode;
+	const long *control_mode_cursor = &world->players[0].control_mode;
 	for (long j = 0; j < k_player_control_count; j++,
-		state_cursor = (const long *)((const byte *)state_cursor + sizeof(s_simulation_world_player)))
+		control_mode_cursor = (const long *)((const byte *)control_mode_cursor + sizeof(s_simulation_world_player)))
 	{
 		s_simulation_controller *player =
-			(s_simulation_controller *)((byte *)state_cursor - (long)offsetof(s_simulation_controller, control_mode));
-		if (player->player_index != NONE && *state_cursor == _control_remote_on_host)
+			(s_simulation_controller *)((byte *)control_mode_cursor - (long)offsetof(s_simulation_controller, control_mode));
+		if (player->player_index != NONE && *control_mode_cursor == _control_remote_on_host)
 		{
 			c_simulation_view *view = simulation_world_find_view_by_address(player->world, &player->machine);
 			if (view)
@@ -2343,7 +2350,9 @@ void __stdcall simulation_world_collect_controls(c_simulation_world_state *world
 // @retail 0x69260
 void simulation_world_fill_tick_update(c_simulation_world_state *world, s_simulation_block_data *block)
 {
-	// The byte pointer preserves the order of the two machine arguments to match the original's code.
+	// The two machine arguments point to block->has_machine_changes and block->machine_list.
+	// The watcher reads the latter with a signed machine mask.
+	// The byte pointer preserves the argument order to match the original's code.
 	byte *update = (byte *)block;
 	if (world->state != _world_synchronous_client)
 	{

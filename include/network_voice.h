@@ -131,7 +131,7 @@ void __fastcall voice_apply_player_voice_mask(long voice_mask, long controller_i
 
 /* Returns true if the controller's user can talk.
    Voice must be available, a headset must be present and voice output must be enabled.
-   A signed-in online user also needs permission to use voice. */
+   A signed-in online user also needs permission to use voice unless the game uses system link. */
 bool __fastcall voice_port_can_talk(long port);
 
 /* Returns true if the buffer has more than 16 bytes and the first 16 contain the 'RIFF',
@@ -142,10 +142,12 @@ bool __fastcall voice_data_is_wave(const long *wave_file, long size);
    or being unable to talk bypasses the headset requirement. */
 void __fastcall voice_play_voice_mail(long port, const long *wave_file, long size);
 
-/* Starts recording a voice mail message into the caller's buffer.
+/* Requests a voice mail recording in the caller's buffer.
    When voice is available, it clears buffer_size bytes and zeroes both outputs before trying to record.
-   Recording needs voice mail mode and a headset. Keep the buffer and outputs alive until the callback
-   writes size in bytes and duration in milliseconds. maximum_time is also in milliseconds. */
+   Recording needs voice mail mode and a headset. Both output pointers must be valid.
+   The call returns no success flag. Check g_voice_xhv.voice_mail_active[port] for activity.
+   If recording starts, keep the buffer and outputs alive until the callback writes size in bytes
+   and duration in milliseconds. maximum_time is also in milliseconds. */
 void __fastcall voice_record_voice_mail(
 	long port, DWORD maximum_time, DWORD buffer_size, BYTE *buffer, DWORD *size, DWORD *duration);
 
@@ -188,7 +190,7 @@ bool __fastcall voice_player_can_talk(long player_index);
 
 /* Returns true if the player's port supplies speech this frame or the engine reports
    that the remote player is talking. */
-bool __fastcall voice_player_is_speaking(long player);
+bool __fastcall voice_player_is_speaking(long player_slot);
 
 /* Returns true if voice is available and the running simulation has a confirmed record for this player. */
 bool __fastcall voice_player_is_in_world(long player_index);

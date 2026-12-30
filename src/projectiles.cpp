@@ -479,7 +479,9 @@ bool __stdcall projectile_get_function_value(long projectile_index, long name, r
 }
 
 // Gets the point to aim at on the target. A marker is a named position and orientation on the model.
-// The body marker serves as a fallback when the target names no marker or the model lacks it.
+// Uses the body marker if the target index is NONE or the named marker cannot be found.
+// On the console, any other index must be valid for the model's target list.
+// The port also uses the body marker for an invalid index.
 // @retail 0xf86f0
 void projectile_get_target_point(s_projectile_target const *target, point3f *point)
 {
@@ -665,7 +667,7 @@ void projectile_play_detonation_sound(long definition_index, point3f const *poin
 	}
 }
 
-// Starts the projectile's combined, airburst or surface detonation effect at the given point.
+// Starts the projectile's combined, airburst or ordinary detonation effect at the given point.
 // Its markers face forward, down, up and backward.
 // @retail 0xfcbc0
 void projectile_spawn_detonation_effect(long definition_index, point3f const *point, vector3f const *forward,
@@ -2015,7 +2017,7 @@ void projectile_advance_flight(long projectile_index, vector3f *bounce_velocity)
 		{
 			real step_start = remaining;
 			collision.material_type = NONE;
-			bool moved = false;
+			bool traced_path = false;
 			real speed = magnitude3d(&projectile->linear_velocity);
 			real average_speed = speed;
 			vector3f velocity = projectile->linear_velocity;
@@ -2139,7 +2141,7 @@ void projectile_advance_flight(long projectile_index, vector3f *bounce_velocity)
 			{
 				if (projectile->action != _projectile_remove)
 				{
-					moved = true;
+					traced_path = true;
 					hit = projectile_path_has_collision(projectile_index, &end_point, &collision);
 					if (hit)
 					{
@@ -2171,7 +2173,7 @@ void projectile_advance_flight(long projectile_index, vector3f *bounce_velocity)
 			if (!hit)
 				remaining = 0.0f;
 
-			if (!bit_vector_test(&projectile->projectile.flags, _projectile_attached_bit) && moved)
+			if (!bit_vector_test(&projectile->projectile.flags, _projectile_attached_bit) && traced_path)
 			{
 				vector3f movement;
 				vector3f forward = projectile->forward;
@@ -2570,7 +2572,8 @@ void projectile_resolve_collision(vector3f *velocity, long projectile_index, s_c
 				response_type = _response_detonate;
 		}
 	}
-	// This hit has already dealt its damage. A bounce without damage clears the scale for subsequent hits.
+	// This hit has already dealt its damage. This bounce sets the damage scale to zero for later hits.
+	// A zero scale selects the damage definition's minimum, which can be greater than zero.
 	if (response_type == _response_bounce_without_damage)
 		projectile->projectile.damage_scale = 0.0f;
 	if (response_type == _response_bounce || response_type == _response_bounce_without_damage)
@@ -2627,7 +2630,7 @@ void projectile_resolve_collision(vector3f *velocity, long projectile_index, s_c
 		}
 	}
 
-	// Drive the first effect scale with the incidence angle or the remaining damage.
+	// Set the first effect scale from the angle measured from the surface or the damage scale for this hit.
 	short scale_effects_by = response->effects.scale_effects_by;
 
 	switch (scale_effects_by)

@@ -184,9 +184,10 @@ void __fastcall window_manager_release_previous_screens(void);
 /* Clears focus for null or sets it to a screen or a widget in the current or queued screen. */
 void __fastcall window_manager_set_focused_widget(long channel, long index, c_ui_widget *widget);
 
-/* Tells whether the menus accept this controller's input now. A window is ready when its current
-   screen has focus and is neither opening nor closing. Checks the frontmost ready window in the
-   controller's own slot and, if that does not accept the input, in the shared slot. */
+/* Returns true if the focused widget in a ready window accepts this controller's input.
+   A window is ready when the focus is in its current screen and that screen is neither opening
+   nor closing. Checks the frontmost ready window in the controller's own slot and, if that
+   fails, in the shared slot. Event dispatch also checks the focused widget's ancestors. */
 bool __stdcall window_manager_can_accept_input(long controller_index);
 
 /* Tells whether a focused widget requires this controller to stay connected. Uses the same search as
@@ -205,7 +206,9 @@ bool __fastcall session_user_has_ui_focus(long session_user_index);
 /* Sends input to the first shared window with a current or queued screen. If that leaves the event
    unhandled, the first such window of the controller's own slot gets it. A window that is not ready for
    input counts the event as handled. Unhandled input, or all input while a movie plays, goes to the
-   handler of the game mode (window_manager_handle_event). */
+   handler of the game mode (window_manager_handle_event).
+   The event must name controller 0 through 3. Any other index can cause an unhandled event to repeat
+   the shared window search forever. */
 void __fastcall window_manager_dispatch_controller_event(s_controller_event *event);
 
 /* Opens the first screen of the menus for an e_menu_open_reason.

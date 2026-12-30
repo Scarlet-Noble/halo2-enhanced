@@ -3,6 +3,7 @@
    The file also draws much of what they show: lights, the shadows of objects, the sky, weather, lens flares,
    small placed models and the screen transition.
    A pass draws part of the scene. A cluster is a region of the level tested for visibility.
+   A portal is an opening between two clusters. A marker gives a position and orientation on a model.
    A depth group lets the renderer sort an object and its attachments together for camouflage or an overlay.
    Fade lists limit how many lights and shadows a view keeps at full strength.
    Other functions lower the detail for a split screen, choose detail levels and
@@ -466,8 +467,9 @@ PRIVATE inline byte lens_flare_clamp_to_byte(real value)
 #define k_flare_direction_step (2.0f / 255.0f)
 #define k_flare_amount_step (1.0f / 255.0f)
 
-// Packs a flare into its visibility slot. With k_lens_flare_stores_scale_flag the color field holds the scale
-// and the amount byte holds alpha. Otherwise the color includes alpha and the amount byte the flare strength.
+// Packs a flare into a record for a visibility slot. With k_lens_flare_stores_scale_flag the color field holds
+// the scale and the amount byte holds alpha. Otherwise the color includes alpha and the amount byte holds
+// the flare strength.
 // @retail 0x2e230
 void lens_flare_record_pack(long tag, point3f const *position, vector3f const *direction,
 	color3f const *color, real alpha, real amount, real scale, s_lens_flare_record *record)
@@ -1072,17 +1074,48 @@ void packed_color_approach(dword *current, dword const *target, real step)
 	*current = pack_color3f(&color);
 }
 
-/* The fields of s_fade_list_entry that decide the order. object_index is compared as a signed number. */
-struct s_fade_list_sort_view
+/* A light or a shadow caster for the ranking in fade_list_rank_and_fade. The input holds full strength and the
+   ranked output holds the current strength. */
+struct s_fade_list_input
 {
-	dword unknown00[2];
-	long object_index;
-	dword unknown0c;
-	real screen_size;
-	dword unknown14;
-	real current_strength;
-	dword unknown1c[2];
+	union
+	{
+		dword data[5];
+		struct
+		{
+			byte first_person;
+			union { byte priority; bool has_priority; };
+			byte weapon_attachment;
+			byte exempt_from_fade;
+			long source_index;  /* the light, or the object that casts the shadow */
+			dword object_index;  /* for a light the root of its object, by which lights are grouped */
+			union { dword strength_bits; real strength; };
+			real screen_size;
+		};
+	};
 };
+CHECK_SIZE(s_fade_list_input, 0x14);
+CHECK_OFFSET(s_fade_list_input, first_person, 0);
+CHECK_OFFSET(s_fade_list_input, priority, 1);
+CHECK_OFFSET(s_fade_list_input, weapon_attachment, 2);
+CHECK_OFFSET(s_fade_list_input, exempt_from_fade, 3);
+CHECK_OFFSET(s_fade_list_input, source_index, 4);
+CHECK_OFFSET(s_fade_list_input, object_index, 8);
+CHECK_OFFSET(s_fade_list_input, strength, 0xc);
+CHECK_OFFSET(s_fade_list_input, strength_bits, 0xc);
+CHECK_OFFSET(s_fade_list_input, screen_size, 0x10);
+
+/* Fading adds strength_delta to current_strength. Creation and last sighting are tracked by frame number. */
+struct s_fade_list_entry
+{
+	s_fade_list_input input;
+	real strength_delta;
+	real current_strength;
+	dword last_seen;
+	dword created;
+};
+CHECK_SIZE(s_fade_list_entry, 0x24);
+CHECK_OFFSET(s_fade_list_entry, current_strength, 0x18);
 
 /* What fade_list_sort_range puts first */
 enum e_fade_list_order
@@ -1095,7 +1128,7 @@ enum e_fade_list_order
 // Sorts the entries from first to last, both included, so that the largest value comes first. order is an
 // e_fade_list_order and names the value.
 // @retail 0x4b160
-void fade_list_sort_range(long first, s_fade_list_sort_view *entries, long order, long last)
+void fade_list_sort_range(long first, s_fade_list_entry *entries, long order, long last)
 {
 	// The volatile reads and writes stand to match the original's code.
 	long const volatile *last_reference = &last;
@@ -1108,8 +1141,8 @@ void fade_list_sort_range(long first, s_fade_list_sort_view *entries, long order
 		{
 			for (long j = begin; j <= bound; ++j)
 			{
-				s_fade_list_sort_view *previous = &entries[j - 1];
-				s_fade_list_sort_view *current = &entries[j];
+				s_fade_list_entry *previous = &entries[j - 1];
+				s_fade_list_entry *current = &entries[j];
 				bool swap;
 				switch (order)
 				{
@@ -1117,15 +1150,16 @@ void fade_list_sort_range(long first, s_fade_list_sort_view *entries, long order
 					swap = current->current_strength > previous->current_strength;
 					break;
 				case _fade_list_by_object:
-					swap = previous->object_index < current->object_index;
+					// Object indices sort as signed values even though the input stores a dword.
+					swap = (long)previous->input.object_index < (long)current->input.object_index;
 					break;
 				default:
-					swap = current->screen_size > previous->screen_size;
+					swap = current->input.screen_size > previous->input.screen_size;
 					break;
 				}
 				if (swap)
 				{
-					s_fade_list_sort_view temporary = *previous;
+					s_fade_list_entry temporary = *previous;
 					*previous = *current;
 					*current = temporary;
 					bound = *last_reference;
@@ -1807,7 +1841,8 @@ long __stdcall lens_flare_render(byte const *context, s_lens_flare_record const 
 		if (!(visibility > 0.0f))
 			return 0;
 	}
-	real context_alpha = visibility_slot_get_fraction((s_visibility_slot *)context, true);
+	// Some elements ignore the second visibility test linked to this slot.
+	real own_slot_visibility = visibility_slot_get_fraction((s_visibility_slot *)context, true);
 	color3f animated = { 1.0f, 1.0f, 1.0f };
 	real attenuation = 1.0f;
 	vector3f delta;
@@ -1836,7 +1871,7 @@ long __stdcall lens_flare_render(byte const *context, s_lens_flare_record const 
 		attenuation *= PIN(projection_attenuation, 0.0f, 1.0f);
 	}
 	attenuation *= PIN(alpha, 0.0f, 1.0f);
-	real own_slot_alpha = context_alpha * attenuation;
+	real own_slot_alpha = own_slot_visibility * attenuation;
 	attenuation *= visibility;
 	// Unless the curves start with the level, the place of the slot offsets their time.
 	if (!(definition->timing_flags & k_lens_flare_starts_with_level_flag))
@@ -2058,6 +2093,7 @@ void sky_queue_light_flares()
 			{
 				g_render_shader_state_dirty = true;
 				shader_state_reset((s_render_reset_state *)g_shader_input_state.data);
+				// The flare faces the camera from a point along the rotated direction.
 				s_object_marker marker;
 				marker.matrix.position.x = local.i * k_sky_flare_distance + g_render_view_storage.camera.position.x;
 				marker.matrix.position.y = local.j * k_sky_flare_distance + g_render_view_storage.camera.position.y;
@@ -2312,46 +2348,6 @@ void vector3d_approach_direction_and_length(vector3f *current, vector3f const *t
 	}
 }
 
-/* A light or a shadow caster for the ranking in fade_list_rank_and_fade. The input holds full strength and the
-   ranked output holds the current strength. */
-struct s_fade_list_input
-{
-	union
-	{
-		dword data[5];
-		struct
-		{
-			byte first_person;
-			union { byte priority; bool has_priority; };
-			byte weapon_attachment;
-			byte exempt_from_fade;
-			long source_index;  /* the light, or the object that casts the shadow */
-			dword object_index;  /* for a light the root of its object, by which lights are grouped */
-			union { dword strength_bits; real strength; };
-			real screen_size;
-		};
-	};
-};
-CHECK_SIZE(s_fade_list_input, 0x14);
-CHECK_OFFSET(s_fade_list_input, first_person, 0);
-CHECK_OFFSET(s_fade_list_input, priority, 1);
-CHECK_OFFSET(s_fade_list_input, weapon_attachment, 2);
-CHECK_OFFSET(s_fade_list_input, exempt_from_fade, 3);
-CHECK_OFFSET(s_fade_list_input, source_index, 4);
-CHECK_OFFSET(s_fade_list_input, object_index, 8);
-CHECK_OFFSET(s_fade_list_input, strength, 0xc);
-CHECK_OFFSET(s_fade_list_input, strength_bits, 0xc);
-CHECK_OFFSET(s_fade_list_input, screen_size, 0x10);
-
-/* Fading adds strength_delta to current_strength. Creation and last sighting are tracked by frame number. */
-struct s_fade_list_entry
-{
-	s_fade_list_input input;
-	real strength_delta;
-	real current_strength;
-	dword last_seen;
-	dword created;
-};
 enum { k_fade_list_limit = 32 };
 
 /* The lights or shadow casters of a view that are fading */
@@ -2542,18 +2538,18 @@ long __stdcall fade_list_rank_and_fade(s_fade_list *state, s_fade_list_input *ou
 		}
 		// Group by object and move unprotected adjacent duplicates to the end before sorting by size.
 		// The scan skips the entry swapped in from the end.
-		fade_list_sort_range(first, (s_fade_list_sort_view *)state->entries, _fade_list_by_object, last);
+		fade_list_sort_range(first, state->entries, _fade_list_by_object, last);
 		for (i = first; i <= last; ++i)
 		{
 			s_fade_list_entry *entry = &state->entries[i];
-			if (i > 0 && entry->input.object_index != -1 && entry->input.object_index == state->entries[i - 1].input.object_index && !entry->input.exempt_from_fade)
+			if (i > 0 && entry->input.object_index != NONE && entry->input.object_index == state->entries[i - 1].input.object_index && !entry->input.exempt_from_fade)
 			{
 				entry->current_strength = 0.0f;
 				entry->strength_delta = 0.0f - step;
 				fade_list_swap_entries(entry, &state->entries[last--]);
 			}
 		}
-		fade_list_sort_range(first, (s_fade_list_sort_view *)state->entries, _fade_list_by_screen_size, last);
+		fade_list_sort_range(first, state->entries, _fade_list_by_screen_size, last);
 		if (state->count > 0 && requested < state->count)
 		{
 			for (i = state->count - 1; i >= limit; --i)
@@ -2720,7 +2716,8 @@ bool __stdcall weather_fog_layers_update(byte *state, real step, byte const *def
 }
 
 /* Reads the two sides of an s_structure_portal by index.
-   clusters[0] is back_cluster_index and clusters[1] is front_cluster_index. The same plane_index follows both. */
+   clusters[0] is back_cluster_index and clusters[1] is front_cluster_index. The same plane_index follows both.
+   Testing the named fields separately changes the generated code. */
 struct s_weather_portal
 {
 	short clusters[2];
@@ -2728,6 +2725,9 @@ struct s_weather_portal
 	byte unknown08[0x1c];
 };
 CHECK_SIZE(s_weather_portal, sizeof(s_structure_portal));
+CHECK_OFFSET(s_weather_portal, clusters, offsetof(s_structure_portal, back_cluster_index));
+CHECK_OFFSET(s_structure_portal, front_cluster_index, offsetof(s_weather_portal, clusters) + sizeof(short));
+CHECK_OFFSET(s_weather_portal, plane_index, offsetof(s_structure_portal, plane_index));
 
 real g_weather_update_time;
 
@@ -2745,7 +2745,8 @@ void weather_initialize(void)
 			// The volatile read keeps the tag lookup in the loop as in the original.
 			long index = *(long const volatile *)&entry->weather_tag_index;
 			if (index != NONE)
-				weather_definition_initialize((s_weather_groups *)g_tag_instances[index & k_tag_index_mask].bytes);
+				weather_definition_initialize(
+					&((s_weather_definition *)g_tag_instances[index & k_tag_index_mask].bytes)->groups);
 			++i;
 		} while (i < map->weather_count);
 	}
@@ -2827,7 +2828,7 @@ void __stdcall object_submit_attachments(short group, long object_index)
 	{
 		s_object_common_datum *object = OBJECT_DATUM_AT(object_index);
 		s_object_definition *definition = (s_object_definition *)g_tag_instances[object->definition_index & k_tag_index_mask].bytes;
-		long added = 0;
+		long flare_attempt_count = 0;
 		for (long i = 0; i < definition->attachments.count; ++i)
 		{
 			s_attached_render_entry *entry = ((s_attached_render_entry *)definition->attachments.address) + i;
@@ -2846,14 +2847,16 @@ void __stdcall object_submit_attachments(short group, long object_index)
 					if (entry->group == _tag_code_lens_flare)
 					{
 						// All flare attachments on this object share one limit.
-						if (added < k_attached_flare_limit)
+						if (flare_attempt_count < k_attached_flare_limit)
 						{
 							s_lens_flare_definition *flare = (s_lens_flare_definition *)g_tag_instances[entry->tag_index & k_tag_index_mask].bytes;
 							real scale = 1.0f;
 							if (flare->flags_low & k_lens_flare_stores_scale_flag)
 								scale = markers[j].matrix.scale;
-							lens_flare_queue_for_view(entry->tag_index, object_is_in_first_person_view(object_index), _visibility_slot_object_flare, object_index & k_object_pool_index_mask, added, &markers[j].matrix.position, &markers[j].matrix.forward, &color, 1.0f, amount, scale);
-							++added;
+							lens_flare_queue_for_view(entry->tag_index, object_is_in_first_person_view(object_index),
+								_visibility_slot_object_flare, object_index & k_object_pool_index_mask, flare_attempt_count,
+								&markers[j].matrix.position, &markers[j].matrix.forward, &color, 1.0f, amount, scale);
+							++flare_attempt_count;
 						}
 						else
 						{
@@ -2905,10 +2908,10 @@ enum { k_object_shadow_disabled_in_third_byte = k_object_shadow_disabled >> 16 }
 
 #define k_dead_biped_shadow_delay 2.0f  /* seconds */
 
-// Tells whether an object has a shadow and writes its opacity, which falls with distance. For a dead biped with
-// a shadow, opacity instead falls from 1 to 0 between two and three seconds after last_active_time. An attached
-// object without a shadow tries its root. Camouflage can reduce opacity twice for a biped. Creatures set
-// out_is_round, for a round shadow on the ground.
+// Writes the object's shadow opacity and returns true if it is positive. An attached object without a shadow
+// tries its root. Opacity falls with distance. For a dead biped with a shadow, it instead falls from 1 to 0
+// between two and three seconds after last_active_time. Camouflage can reduce opacity twice for a biped.
+// Sets out_is_round for creatures, which use a round shadow on the ground.
 // @retail 0x3d7f0
 bool __stdcall object_get_shadow_opacity(long object_index, real *out_alpha, bool *out_is_round)
 {
@@ -2990,7 +2993,8 @@ s_fade_list g_shadow_view_fade_table[k_local_player_limit];
 
 // Collects the shadow casters of a depth layer (e_depth_layer_mode), ranks the view's entries, including casters
 // seen earlier this frame, and writes them to output with their current strengths. Returns their number.
-// Ranking uses exempt_from_fade as the caller left it in output.
+// This function leaves exempt_from_fade unwritten. object_shadows_render supplies an uninitialized
+// array, so the byte that ranking tests for exemption has no defined initial value.
 // @retail 0x33400
 long shadow_gather_casters(c_entry_list const *list, s_fade_list_input *output, long layer_mode)
 {
@@ -3037,7 +3041,7 @@ typedef void (__stdcall *t_placement_draw)(long, long, long, long, long, dword, 
 void __stdcall placement_draw_third_quads(long tag, long context, long group, long stage,
 	long pass, dword handle, byte *sort_record);
 
-real g_placement_draw_distance_table[3];
+t_placement_distance_table g_placement_draw_distance_table;
 
 enum { k_placement_type_count = _placement_quads_third + 1 };
 
@@ -3393,7 +3397,10 @@ void weather_update_and_render()
 									{
 										if (portal->clusters[side] == cluster_index)
 										{
-											real distance = 0.0f - plane_distance_to_point((plane3f const *)&structure->bsp->planes[portal->plane_index], &g_frame_storage.camera.position);
+											// The level stores a normal and distance in the same order as plane3f.
+											real distance = 0.0f - plane_distance_to_point(
+												(plane3f const *)&structure->bsp->planes[portal->plane_index],
+												&g_frame_storage.camera.position);
 											if (0.0f > distance)
 												distance = 0.0f - distance;
 											if (nearest > distance)
@@ -3573,11 +3580,12 @@ long object_choose_detail_level(long object_index, real distance, s_model_distan
 // Gives the width and height scales of one sprite of a beam. group_data is the beam's s_light_beam_group and
 // request its s_light_beam_request.
 // Blends the base scale toward width and height scales sampled at the sprite's position along the beam.
+// Looking along either end of the beam gives the same stretch.
 // The first sprite sets the blend from the viewing angle and, for a positive blend and a nonzero
 // projection, aligns the strip with the beam on screen. Later sprites reuse the blend and rotation.
 // @retail 0x4ff50
 void beam_get_facing_stretch(byte const *group_data, byte const *request, bool is_first_sprite, real position,
-	real cosine, real *stretch_weight, real *rotation_cosine, real *rotation_sine, real *size_scales)
+	real absolute_view_cosine, real *stretch_weight, real *rotation_cosine, real *rotation_sine, real *size_scales)
 {
 	s_light_beam_group const *definition = (s_light_beam_group const *)group_data;
 	if (definition->stretch_count > 0)
@@ -3585,7 +3593,7 @@ void beam_get_facing_stretch(byte const *group_data, byte const *request, bool i
 		s_light_beam_stretch_view const *curve = definition->stretch;
 		if (is_first_sprite)
 		{
-			real angle = PIN(arccosine_clamped(cosine) * k_two_over_pi, 0.0f, 1.0f);
+			real angle = PIN(arccosine_clamped(absolute_view_cosine) * k_two_over_pi, 0.0f, 1.0f);
 			real lower = PIN(curve ? curve->start_angle * k_two_over_pi : 0.0f, 0.0f, 0.9999f);
 			real value = PIN((angle - lower) / (1.0f - lower), 0.0f, 1.0f);
 			*stretch_weight = value;
@@ -3907,8 +3915,9 @@ PRIVATE __forceinline bool transparent_fog_pass_is_enabled()
 	return false;
 }
 
-// Draws a batch of see-through objects that do not overlap on screen, over a copy of the scene. payload holds the
-// number of depth groups and then the index of each, one byte apiece (transparent_queue_add_merged_groups).
+// Draws depth groups whose screen bounds do not overlap over a copy of the scene.
+// transparent_queue_add_merged_groups starts the batch with a camouflage group and can add groups of any type.
+// payload holds the number of groups and then the index of each, one byte apiece.
 // @retail 0x41cc0
 void __stdcall transparent_objects_render(void *payload)
 {
@@ -3958,9 +3967,10 @@ struct s_weapon_crosshair_view
 enum { k_view_hides_water_flag = 0x10 };  /* in s_view_context_storage.flags */
 
 // Runs the view's passes from depth and lighting through weather and filters.
-// queue_layer_mode selects geometry while layer_mode sets the depth range. Both use
-// e_depth_layer_mode. Without layers the whole view is drawn, the far layer holds what lies beyond
-// split_distance and the sky, the near layer nearer geometry.
+// queue_layer_mode selects the geometry to queue. layer_mode sets the depth range, selects shadow casters
+// and controls which passes run. Both use e_depth_layer_mode.
+// Without layers the renderer draws the whole view. The far layer holds the sky and geometry beyond
+// split_distance. The near layer holds nearer geometry and skips the sky, scene fog, lens flares and screen effects.
 // @retail 0x2bcd0
 void __stdcall render_view_passes(long passes, bool draw_transparent, bool show_lens_flares, bool draw_bloom,
 	long queue_layer_mode, long layer_mode, real split_distance)
@@ -4058,7 +4068,8 @@ void __stdcall render_view_passes(long passes, bool draw_transparent, bool show_
 				// The first-person models, with a picture of what lies behind the crosshair for weapons that show it
 				g_first_person_rendering = 1;
 				long local_user = g_render_view_storage.view_context.local_user;
-				if (local_user != NONE && !camera_get_view_type(local_user) && local_player_is_active(local_user))
+				if (local_user != NONE && camera_get_view_type(local_user) == _camera_view_first_person &&
+					local_player_is_active(local_user))
 				{
 					long player = player_get_index(local_user);
 					long unit = PLAYER_DATUM_AT(player)->unit_index;
@@ -4232,9 +4243,9 @@ bool screen_transition_render()
 		sliding[3] = k_transition_screen_height;
 		g_screen_transition_drawing.state.final_fade = pow(g_screen_transition_drawing.state.progress,
 			k_transition_final_fade_exponent) - k_transition_final_fade_offset;
-		real c = g_screen_transition_drawing.state.progress * 2.0f - 1.0f;
-		real center = 1.0f - c * c;
-		g_screen_transition_drawing.state.initial_fade = 1.0f - center * center * k_transition_midpoint_dimming;
+		real centered_progress = g_screen_transition_drawing.state.progress * 2.0f - 1.0f;
+		real midpoint_weight = 1.0f - centered_progress * centered_progress;
+		g_screen_transition_drawing.state.initial_fade = 1.0f - midpoint_weight * midpoint_weight * k_transition_midpoint_dimming;
 		// Draw the background, three pairs of turning layers and the moving rings.
 		// The layers start turning when smoothed progress exceeds 0.15.
 		// The first pair speeds up for 1.1 times the time it takes to reach that threshold.

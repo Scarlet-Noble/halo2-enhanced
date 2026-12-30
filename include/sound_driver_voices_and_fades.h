@@ -37,7 +37,8 @@ void __fastcall sound_classes_set_ducking(char const *name, bool enable_ducking)
 
 /* Create a standard voice's 3D buffer and return true if the device creates it.
    Route the buffer to speaker bins 6 through 9 and reverb bin 10.
-   Disable device rolloff and Doppler. Return false if creation fails. */
+   The game computes how distance lowers volume and motion changes pitch.
+   Disable both device effects, called rolloff and Doppler. Return false if creation fails. */
 bool __fastcall sound_driver_voice_create_buffer(long voice_index);
 
 /* Store the game's volume and filter settings and mark each voice for a full update.
@@ -48,7 +49,8 @@ void __fastcall sound_driver_set_volumes(s_sound_driver_volumes const *volumes);
 /* Update a voice's position and how much its surroundings muffle it.
    Normally a move of at least 0.05 world units on any axis updates the position.
    Obstruction measures blockage along the sound path, such as walls. Occlusion measures loss through doors.
-   A change of at least 0.001 in either updates both, each at its own rate.
+   A change of at least 0.001 in either updates both. Each positive rate limits how far its level
+   can move in one update. A zero or negative rate takes the new level immediately.
    A reverb gain change alone does nothing. A forced update or a change in the listener's submerged
    flag bypasses both rate limits. The flag tells whether the listener is inside its cluster's fog zone. */
 void __fastcall sound_driver_voice_update(long voice_index, s_sound_driver_voice_parameters const *parameters);

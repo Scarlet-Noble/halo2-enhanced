@@ -443,8 +443,9 @@ static c_slot_mask_initializer actor_crouch_trigger_initialize_mask(
 	g_actor_behavior_crouch_trigger.mask, g_actor_behavior_crouch_trigger_mask);
 
 // Tries to plan a grenade throw at a target outside a vehicle after the cooldown and chance checks.
-// Scales the chance before converting it to a per-tick probability. Frequent grenades bypass the cooldown
-// and use a fixed chance each tick.
+// Scales the chance before converting it to a per-tick probability.
+// The campaign modifier for grenades without a pause skips the cooldown
+// and sets the chance to one half each tick.
 // @retail 0x1ae680
 short __stdcall actor_behavior_infantry_grenade_trigger(long actor_index, s_slot *slot)
 {
@@ -499,7 +500,8 @@ static c_slot_mask_initializer actor_infantry_grenade_initialize_mask(
 // Plans a grenade throw ahead of a target in a vehicle and requests a callout if the plan succeeds.
 // The trigger returns NONE even when it plans a throw.
 // The campaign modifier scales the chance after conversion to a per-tick probability.
-// Frequent grenades bypass the cooldown and pass the chance test unless the draw is one.
+// The campaign modifier for grenades without a pause skips the cooldown
+// and sets the chance to one. The chance test still fails if the draw is exactly one.
 // @retail 0x1ae440
 short __stdcall actor_behavior_vehicle_grenade_trigger(long actor_index, s_slot *slot)
 {
@@ -587,7 +589,8 @@ short __stdcall actor_behavior_retreat_wait_choose(long actor_index, short level
 	s_actor_retreat_wait_state *wait_state = &((s_retreat_wait_slot *)&actor->slots[level])->wait;
 	short result = g_actor_behavior_result_none;
 
-	// The initial delay postpones child selection. It counts against the total wait for a rally.
+	// The initial delay postpones the choice among children by priority. The actor can still retreat
+	// or rest during the delay. The delay counts against the total wait for a rally.
 	actor->should_crouch_at_rest = true;
 	if (wait_state->initial_delay_ticks > 0)
 		wait_state->initial_delay_ticks--;

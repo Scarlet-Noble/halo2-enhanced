@@ -1,7 +1,7 @@
 // @flags /O2 /Gr /arch:SSE
-/* Tests points and lines against a collection of collision shapes: spheres, cylinders and prisms.
+/* Tests points and segments against a collection of spheres, cylinders and prisms.
    A prism extends a flat polygon along its normal by the given thickness.
-   Start at collision_find_deepest_penetration for points or collision_trace_shapes for lines. */
+   Start at collision_find_deepest_penetration for points or collision_trace_shapes for segments. */
 
 #include "base_definitions.h"
 #include "real_math_types.h"
@@ -31,8 +31,8 @@ PRIVATE void prism_project(real const *point, short axis, byte side, point2f *ou
 }
 
 // Tells whether a point lies inside the cylinder, including its flat ends but excluding its curved side.
-// Depth and the tangent plane refer to the curved side. Near the axis the normal defaults to straight up
-// and depth is the full radius.
+// Depth measures the distance to the curved side. The plane is tangent to that side except near the axis.
+// There the normal defaults to straight up and depth is the full radius.
 // @retail 0x245bd0
 bool collision_point_is_in_cylinder(
 	point3f const *point,
@@ -100,7 +100,8 @@ bool collision_point_is_in_prism(
 	real height = plane_distance_to_point(&prism->plane, point);
 	if (height >= 0.f && prism->thickness > height)
 	{
-		// Drop the point onto the base before testing the winding at each edge.
+		// Drop the point onto the base. It must lie on or to the left of every edge
+		// as we follow the vertices counterclockwise.
 		real offset = 0.f - height;
 		real plane_point[3];
 		plane_point[0] = offset * prism->plane.i + point->x;
@@ -438,8 +439,10 @@ bool collision_trace_cylinder(
 	return true;
 }
 
-// Returns true if the segment intersects the prism. Writes the first fraction inside the prism
-// to hit_fraction, or zero for a start inside. Even a side hit gives the plane of the outer face.
+// Returns true if the segment hits the prism and writes the fraction at first contact to hit_fraction.
+// A start inside gives zero. If the displacement along the normal has magnitude below 0.0001,
+// the start must be on or above the base and strictly below the outer face.
+// Even a side hit gives the plane of the outer face.
 // @retail 0x2466b0
 bool collision_trace_prism(
 	point3f const *start,

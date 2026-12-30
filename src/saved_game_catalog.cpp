@@ -244,12 +244,12 @@ void __stdcall saved_game_add_builtin_variant(s_game_variant const *variant)
 bool __stdcall saved_game_compare_file_indices(long first, long second, void const *context)
 {
 	bool result;
-	dword first_builtin = (dword)first >> k_saved_game_index_builtin_bit;
-	dword second_builtin = (dword)second >> k_saved_game_index_builtin_bit;
-	if (!((first_builtin ^ second_builtin) & 1))
+	dword first_generation_and_builtin_bit = (dword)first >> k_saved_game_index_builtin_bit;
+	dword second_generation_and_builtin_bit = (dword)second >> k_saved_game_index_builtin_bit;
+	if (!((first_generation_and_builtin_bit ^ second_generation_and_builtin_bit) & 1))
 		result = first > second;
 	else
-		result = (bool)((byte)first_builtin & 1);
+		result = (bool)((byte)first_generation_and_builtin_bit & 1);
 	return result;
 }
 
@@ -481,8 +481,9 @@ PRIVATE s_matchmaking_ruleset_entry const g_matchmaking_ruleset_table[k_matchmak
 // The round limit selects a rule. A value of 2 means four rounds. A value of 5 means the first
 // player or team to win three rounds wins the game.
 // Menu setting 0x0f ranges from 0 through 16. Its effect is unknown.
-// The Snipers preset uses the sniper rifle and weapon 13 in the multiplayer weapon list.
-// The code does not identify the weapon at that position.
+// The Snipers preset puts the sniper rifle and the weapon in slot 13 of the multiplayer weapon list
+// on the map. The code does not identify that weapon. Starting weapon settings use a different
+// numbering scheme. Setting 13 selects the rifle. Setting 14 selects the weapon in slot 13.
 // @retail 0x212f40
 void game_variant_build_matchmaking_preset(long preset, s_game_variant *variant)
 {
@@ -706,7 +707,7 @@ void __stdcall saved_game_file_remove_from_storage(long file_index)
 		struct
 		{
 			s_saved_game_file_location location;
-			byte unknown40[4];
+			byte unused_after_location[4];
 			s_saved_game_name name;
 		} save_record;
 		s_saved_game_file_location &location = save_record.location;
@@ -764,7 +765,7 @@ long saved_game_file_allocate_disk_slot(long type, wchar_t const *display_name)
 					struct
 					{
 						s_saved_game_file_location location;
-						byte unknown40[4];
+						byte unused_after_location[4];
 					} new_entry;
 					s_saved_game_file_location &location = new_entry.location;
 					memset(&location, 0, sizeof(location));

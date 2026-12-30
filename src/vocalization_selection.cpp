@@ -661,8 +661,9 @@ PRIVATE inline long vocalization_response_ticks(real seconds)
 
 // Makes the speaker look at the line's target, pause and gesture as the line starts.
 // The look lasts for the queued duration plus a second, or 1.5 seconds without a record.
-// The line can pause the speaker and target separately. Directed gestures wait for the speaker to face
-// the target, with a 2-second look request. Without a target the gesture is requested immediately.
+// The line can pause the speaker and target separately. A directed gesture requests a 2-second look
+// at the target unless a higher-priority look is in force. The gesture waits for the speaker to face
+// the active look direction. Without a target the gesture is requested immediately.
 // @retail 0x20d220
 void vocalization_on_playback_start(long record_index, long object_index, short line_type,
 	s_vocalization_context const *context)
@@ -1277,7 +1278,7 @@ long vocalization_choose_vehicle_speaker(s_vocalization_table *table, s_vocaliza
 			long seat_count;
 			real candidate_weight;
 		} count_or_weight;
-		// The search includes the outermost vehicle and its variant children.
+		// Search the outermost vehicle and its variant children, the units its model variant attaches to it.
 		count_or_weight.seat_count = 0;
 		unit_collect_seats(vehicle_get_outermost(parent), seats, (short *)&count_or_weight.seat_count, k_dialogue_seat_limit);
 		if ((short)count_or_weight.seat_count > 0)
@@ -1327,7 +1328,7 @@ long vocalization_choose_vehicle_speaker(s_vocalization_table *table, s_vocaliza
 }
 
 // Chooses the best speaker among the other actors who share the target's joint behavior, such as a joint search.
-// require_leader_type limits the choice to actors whose behavior class leads the target's class.
+// When require_related is true, only actors whose behavior class leads the target's class can speak.
 // @retail 0x20ec80
 long vocalization_choose_joint_speaker(long target_index, s_vocalization_table *table, s_vocalization_rule const *rule,
 	long source_index, long previous_index, bool require_related, long *tag_index,
@@ -1412,8 +1413,9 @@ long vocalization_choose_joint_speaker(long target_index, s_vocalization_table *
 
 // Chooses the best speaker among the actors less than 8 units from the target, either those hostile to it or,
 // with nonenemy set, the others. The event's target and source themselves do not count. Proximity adds up to 50
-// percent for ranking only. If the target has an actor, require_leader_type selects the behavior class that
-// leads the target's class. Otherwise, same_type can restrict the search to the target's own class.
+// percent for ranking only. Both class tests apply only if the target has an actor.
+// When require_related is true, the speaker's class must lead the target's class.
+// When require_related is false and same_type is true, the two classes must match.
 // Without a target it searches the group in ai_index or that group's enemies. With neither a target nor a group it
 // returns NONE and leaves the outputs untouched.
 // @retail 0x20e720

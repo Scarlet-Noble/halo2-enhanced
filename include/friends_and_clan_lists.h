@@ -55,7 +55,8 @@ struct s_online_player_data_globals
 /* The clan menu sorts these references instead of moving the members in the list. */
 struct s_friend_player_reference
 {
-	/* The first two bytes hold the record pool salt, which identifies the current occupant. */
+	/* The first two bytes hold the salt that the pool uses to check whether the slot has been reused.
+	   Sorting keeps the salt with the slot even when the slot refers to a different player. */
 	byte slot_header[4];
 	long player_index;
 };
@@ -69,8 +70,9 @@ struct s_friend_clan_id
 };
 
 /* Both lists end with an empty entry whose ID is zero. The menu shows the gamertag and may add a clan
-   name or rank. status_flags combines the flags from online_friend_state_get_flags and online presence
-   (e_friend_flag_bit). */
+   name or rank. status_flags uses the bits of e_friend_flag_bit. Friends start with the flags from
+   online_friend_state_get_flags. Clan entries start with the invitation flags from the roster or inbox.
+   Presence updates add flags to both lists. */
 struct s_friend
 {
 	byte salt[2];
@@ -168,7 +170,8 @@ void __fastcall friends_list_reset(bool dispose);
 /* Gets the name of an e_clan_rank. */
 void __fastcall clan_rank_get_name(long rank, word *buffer);
 
-/* Turns an entry of the friends or the clan members list back into a friend of the online service. */
+/* Fills an XONLINE_FRIEND record from a friends list or clan list entry.
+   A received clan invitation counts as a received friend request in the result. */
 void __fastcall friend_get_online_friend(s_friend const *player, XONLINE_FRIEND *result);
 
 /* Reports membership in both lists. A friend supplies the title, session and optional service

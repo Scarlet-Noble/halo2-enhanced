@@ -14,6 +14,7 @@
 #include <xtl.h>
 #include <wchar.h>
 #include "recent_players_cache.h"
+#include "layout_checks.h"
 #include "network_session_records.h"
 #include "recent_player_records.h"
 #include "file_search.h"
@@ -230,9 +231,11 @@ struct s_cached_player_source
 	byte emblem_flags;
 	// The rest of s_player_appearance. As a 64-bit field it aligns the record to match the original's code.
 	unsigned __int64 unused_appearance_bytes;
-	byte unused_properties_before_level[0x7f - 0x50];
+	byte unused_properties_before_level[(long)offsetof(s_player_properties, highest_level) -
+		(long)offsetof(s_player_properties, appearance) - (long)sizeof(s_player_appearance)];
 	byte highest_level;
-	byte unused_properties_after_level[0x10];
+	byte unused_properties_after_level[(long)sizeof(s_player_properties) -
+		(long)offsetof(s_player_properties, highest_level) - (long)sizeof(byte)];
 };
 CHECK_SIZE(s_cached_player_source, sizeof(s_player_properties));
 CHECK_OFFSET(s_cached_player_source, colors, offsetof(s_player_properties, appearance));
@@ -765,7 +768,8 @@ long __stdcall player_configuration_cache_insert_unknown(const s_cached_player_i
 
 /* Inserts a player at the position from player_configuration_cache_find and returns its index. If the cache
    is full, the player not used for the longest time is removed. The entries between the two places move by
-   one, and the chains are corrected for it. The new player is the newest in use and the oldest met. */
+   one, and the chains are corrected for it. The new player goes to the front of the use list and the end
+   of the meeting list. The met flag starts clear. */
 // @retail 0x7fe90
 long player_configuration_cache_insert(const s_cached_player_identity *identity, long position,
 	const s_cached_player_source *source)

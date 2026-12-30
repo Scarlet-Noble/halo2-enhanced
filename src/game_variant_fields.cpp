@@ -39,7 +39,7 @@ void __stdcall game_variant_time_limit_field(long *type, long *offset, u_variant
 void __stdcall game_variant_map_reset_field(long *type, long *offset, u_variant_field_parameter *parameter);
 void __stdcall game_variant_tiebreaker_field(long *type, long *offset, u_variant_field_parameter *parameter);
 void __stdcall game_variant_optional_team_field(long *type, long *offset, u_variant_field_parameter *parameter);
-// The effects of settings 0x0e and 0x0f on play are unknown.
+// Locate the integer fields for menu settings 0x0e and 0x0f. Their effects on play are unknown.
 void __stdcall game_variant_setting_0e_field(long *type, long *offset, u_variant_field_parameter *parameter);
 void __stdcall game_variant_setting_0f_field(long *type, long *offset, u_variant_field_parameter *parameter);
 void __stdcall game_variant_living_players_field(long *type, long *offset, u_variant_field_parameter *parameter);
@@ -532,8 +532,9 @@ void __stdcall game_variant_objective_overtime_field(long *type, long *offset, u
 	parameter->bit = _variant_objective_overtime_bit;
 }
 
-// Identifies a flag for Slayer bonuses, lone hill control, Oddball vehicle use or the motion sensor of the
-// Juggernaut, depending on mode.
+// Identifies a flag for Slayer bonuses, uncontested hill scoring, Oddball vehicle use or the
+// Juggernaut's motion sensor, depending on the mode. Uncontested scoring requires exactly one
+// team in the hill, or exactly one player in a game without teams.
 // @retail 0x23708e
 void __stdcall game_variant_slayer_bonus_field(long *type, long *offset, u_variant_field_parameter *parameter)
 {

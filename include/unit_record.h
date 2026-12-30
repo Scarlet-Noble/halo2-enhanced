@@ -72,9 +72,10 @@ struct s_unit_record : s_object_common_datum
 		short actor_slot;
 	};
 	/* Bits 0 and 1 mark an active and a controlled unit. Bits 3 and 4 fade camouflage in,
-	   5 makes the actor pursue aggressively and 6 marks a unit placed dead. Bit 18 suppresses
-	   the living function, 19 disables hit reactions, 21 enables wandering and 22 ignores crew
-	   controls. Bits 25 and 26 mark excess ride acceleration, 27 a lethal region hit, 28 extra
+	   5 makes the actor pursue aggressively and 6 marks a unit placed dead. Bit 18 makes
+	   the animation function "living" report zero even when the unit is alive.
+	   Bit 19 disables hit reactions, 21 enables wandering and 22 ignores crew controls.
+	   Bits 25 and 26 mark excess ride acceleration, 27 a lethal region hit, 28 extra
 	   smoothing for one tick and 29 the flashlight. */
 	union
 	{
@@ -371,8 +372,9 @@ CHECK_SIZE(s_biped_motion_flags, 2);
 
 /* The common part of s_biped in bipeds.cpp, ending after the first dword of mode-specific storage.
    It keeps the last ground contact for movement, landing effects and pathfinding.
-   Physics reads s_character_motion_header from physics_mode. The eye view reads the crouch bit
-   and the fast lunge flag. */
+   Physics reads s_character_motion_header from physics_mode.
+   For eye height, unit_eye_position.cpp reads bit 13 of biped_flags to tell whether a lunge
+   forces the biped to crouch. It also reads is_fast_lunge from the full s_biped beyond this record. */
 struct s_biped_record : s_unit_record
 {
 	union
@@ -418,7 +420,8 @@ struct s_biped_record : s_unit_record
 	point3f camera_head_offset;
 	long character_definition_index;
 	byte physics_mode; /* e_biped_physics_mode selects the motion state after the carrier indices. */
-	byte lunge_countdown; /* Ticks left to ignore impacts with bodies that have a component. */
+	byte lunge_countdown; /* Ticks left to ignore impacts when the other body's physics component index differs from NONE.
+	   A missing index property gives zero, which also passes this test. */
 	byte unknown3de[2];
 	long physics_object_index;
 	long carrier_object_index; /* Current support object, or NONE. */

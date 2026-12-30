@@ -1,8 +1,11 @@
 // @flags /O2 /arch:SSE /Gr
 /* Sound effects play companion sounds and loops on their own or along with a sound or looping sound.
+   Start at sound_play_with_effect for an effect attached to a sound or sound_effect_start_standalone
+   for one that plays on its own. This file also handles effects attached to looping sounds but never
+   starts one of that type.
    An effect attached to a sound takes the place of its source and passes requests on to the original source.
    The sound's marker is the data passed to its callbacks. It holds the link back to the original source.
-   Start at sound_play_with_effect and sound_effects_update. Both call sound_effect_play_entries, at the end. */
+   Both start functions and sound_effects_update call sound_effect_play_entries, at the end of the file. */
 
 #include "tag_groups.h"
 #include "base_definitions.h"
@@ -22,8 +25,8 @@
 #include "layout_checks.h"
 #include "object_looping_sound_playback.h"
 
-/* What to do with a looping sound (e_looping_sound_request), by the mode of the effect and by the playback state
-   of the looping sound that the effect belongs to (e_object_looping_sound_state). */
+/* Maps the effect's mode (e_sound_effect_mode) to a request for a companion loop
+   (e_looping_sound_request). A companion that follows its parent loop uses the next table instead. */
 extern long const g_sound_effect_mode_state_table[] =
 {
 	_looping_sound_request_begin,
@@ -349,8 +352,10 @@ PRIVATE __forceinline long sound_effect_allocate(s_sound_companion_event_group *
 	return effect_index;
 }
 
-// Starts the effect of a platform playback on its own, without a sound and without a position. The result is
-// NONE if the playback has no effect or no effect is free.
+// Starts a group of companion sounds and loops without a parent sound or position. Returns the effect
+// index or NONE if the group is missing or empty or no effect is free.
+// The playback handle selects the sound device settings that supply the group. It must work without
+// a sound tag because this function passes NONE for the tag index.
 // @retail 0x21d2c0
 long sound_effect_start_standalone(long platform_playback, real scale, short sound_flags)
 {

@@ -23,7 +23,8 @@ enum e_background_sound_flag
 	_background_sound_follows_weather_flag = 0x8
 };
 
-/* A background sound of the level. tag is its loop and detail_tag an extra loop heard inside its clusters.
+/* A background sound of the level. tag names its loop. When the nearest path is local, the first
+   chosen sound supplies an extra loop through detail_tag. The search skips sounds whose tag is NONE.
    range limits incoming paths and sets the distance over which gain changes from portal to inside or outside.
    These three gains are linear. A full fade takes fade_time seconds, or two if |fade_time| < 0.0001. */
 struct s_loop_path_sound
@@ -65,20 +66,20 @@ union point3f;
    Write at most k_maximum_background_sounds indices. Several can name the same loop.
    The local sound has distance zero and keeps the listener's cluster. Its portal is the nearest
    exit to a different sound index, even one with no sound. Its portal is NONE if there is no such exit.
-   Each sound's range takes precedence over maximum_range. Optional outputs give gains (real dB bits),
+   Each sound's range takes precedence over fallback_range. Optional outputs give gains (real dB bits),
    portals, the cluster of each sound and the number found. Without count, fill unused entries up to
    the level's background sound count with NONE and silence. */
 void __stdcall sound_portal_find_ambient_paths(
-	s_structure_bsp_tag *bsp, long cluster_index, point3f const *point, real maximum_range, long *indices,
+	s_structure_bsp_tag *bsp, long cluster_index, point3f const *point, real fallback_range, long *indices,
 	long *gains, long *portals, long *clusters, long *count);
 
 /* Write the indices of the two nearest sound environments within range, nearest first.
-   Each environment's radius takes precedence over maximum_range.
+   Each environment's radius takes precedence over fallback_range.
    The optional gains, portals, clusters and count work as in sound_portal_find_ambient_paths.
    Write at most two entries, including unused entries when count is NULL, and never more than
    the level's environment count. */
 void __stdcall sound_portal_find_environment_paths(
-	s_structure_bsp_tag *bsp, long cluster_index, point3f const *point, real maximum_range, long *indices,
+	s_structure_bsp_tag *bsp, long cluster_index, point3f const *point, real fallback_range, long *indices,
 	long *gains, long *portals, long *clusters, long *count);
 
 #endif

@@ -42,7 +42,8 @@ struct s_player_slot_profile
 	/* Asks for confirmation before signing out and keeps the callback for the result. */
 	void show_dialog(player_sign_in_callback callback, long dialog_id);
 
-	/* Signs in locally or starts an online logon. A missing file index fails immediately. */
+	/* Signs in locally or requests online sign-in. A missing file index fails immediately.
+	   An open dialog leaves the online request pending. */
 	void sign_in(player_sign_in_callback callback);
 
 	/* Tries to start the online logon. While a dialog is open nothing starts and the request stays pending.
@@ -91,9 +92,10 @@ struct s_player_slot_sign_in_view
 	dword live : 1;
 	dword : 26;
 	long session_user_index;  /* NONE until a session user is assigned. */
-	byte unknown008[0x208 - 0x8];
+	byte skipped_session_and_profile_data[0x208 - 0x8];
 	s_player_slot_profile sign_in_profile;
-	byte unknown46c[sizeof(s_player_slot) - 0x46c];
+	// Presence describes the player's activity to friends.
+	byte skipped_online_and_presence_data[sizeof(s_player_slot) - 0x46c];
 };
 
 CHECK_SIZE(s_player_slot_sign_in_view, sizeof(s_player_slot));

@@ -199,8 +199,9 @@ void __stdcall unit_clear_replicated_assignments(long object_index)
 	object->replicated_actor_slot = NONE;
 }
 
-// Sets the ammunition of a unit's weapon: the fraction of its battery that is used, and the loaded and the other
-// rounds of its first magazine, each from 0 to its limit.
+// Sets the ammunition of a unit's weapon. Stores the fraction of the battery used without clamping it.
+// If the weapon has a magazine, clamps the loaded and reserve round counts to their respective
+// limits in the first magazine, with zero as the minimum for each.
 // @retail 0xd0b70
 void unit_update_weapon_ammunition(long object_index, long loaded_rounds, long reserve_rounds, real battery_used, long slot)
 {
@@ -225,7 +226,8 @@ void unit_update_weapon_ammunition(long object_index, long loaded_rounds, long r
 	}
 }
 
-// Clears the sound of the unit's animation if it is the one given. Called when that sound stops.
+// Clears the sound tag from the unit's animation control if it matches the given tag.
+// Called when that sound stops.
 // @retail 0xd0dc0
 void unit_animation_clear_sound_trigger(long object_index, long sound_tag_index)
 {

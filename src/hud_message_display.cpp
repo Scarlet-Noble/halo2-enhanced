@@ -1,6 +1,7 @@
 // @flags /O1 /Ob1 /arch:SSE /Gr
-/* The messages on a player's HUD: their queue, their timing and their drawing. Each local player has an action prompt,
-   a message queue and a timed event line. The players share the tutorial, timed message and countdown.
+/* Queues, times and draws messages on the heads-up display (HUD).
+   Each local player has an action prompt, a message queue and a timed event line.
+   The players share the tutorial, timed message and countdown.
    Start at hud_draw_player_messages, at the end. */
 
 #include "hud_status.h"
@@ -209,7 +210,7 @@ void hud_prompt_set_visible(long local_player_index, bool is_visible)
 	player->last_prompt_visibility = is_visible;
 }
 
-/* Returns the messages of a local player. */
+/* Returns the local player's HUD record, which holds the message queue, action prompt and event line. */
 static inline s_hud_player *hud_player_get(long local_player_index)
 {
 	return &g_hud_state->players[local_player_index];

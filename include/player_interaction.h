@@ -73,7 +73,8 @@ void __fastcall players_update_dead_flags(void);
 
 /* Returns the player's saved loadout from the game options, or NULL if the player's
    identity is absent. The first starting location selects the alternate loadout
-   for the alternate representation. */
+   if its campaign player model (representation_index) is 1. Otherwise the game
+   uses the default loadout, including when there are no starting locations. */
 s_player_loadout *__fastcall player_get_saved_loadout(long player_index);
 
 /* Clears local aim at a deleted object. For a biped or vehicle, also clears references
@@ -81,14 +82,16 @@ s_player_loadout *__fastcall player_get_saved_loadout(long player_index);
    the kept unit if it was deleted. The game calls this through g_object_deletion_callback_table. */
 void __stdcall players_on_object_deleted(long object_index);
 
-/* Gives the unit neutral controls that keep its present directions, while player input is off. */
+/* Gives the unit neutral controls that preserve its facing, aim and look goals
+   while player input is off. */
 void __fastcall unit_apply_idle_control(long unit_index);
 
 /* Releases the unit, user and controller but keeps the player slot and records the departure tick. */
 void __fastcall player_leave_game(long player_index);
 
-/* Copies both loadouts to the next level's options. For the representation at the first start,
-   saves weapons and grenades by player identity or clears the loadout if there is no unit.
+/* Copies both loadouts to the next level's options. The campaign player model at the
+   first starting location selects which loadout to update, as in player_get_saved_loadout.
+   Saves weapons and grenades by player identity or clears that loadout if there is no unit.
    A seated player keeps only the two most recently readied weapons and the grenades.
    The port uses the kept unit when the player has no current unit. */
 void __fastcall players_save_loadouts(s_game_options *options);
@@ -98,13 +101,13 @@ void __fastcall players_save_loadouts(s_game_options *options);
 void __fastcall player_restrict_weapon_pickup_options(long player_index, long weapon_index, bool *options);
 
 /* Returns true if the flip offer still points to a vehicle to turn upright.
-   Asks the vehicle to turn upright, through the host on a client. A valid offer still
-   returns true if the vehicle refuses or the client sends no request because the unit
-   is not under local control. */
+   Asks the vehicle to turn upright, through the host on a distributed client.
+   A valid offer still returns true if the vehicle refuses or the distributed client
+   sends no request because the unit is not under local control. */
 bool __fastcall player_interaction_flip_vehicle(long player_index, s_target_candidate *candidate);
 
-/* Returns true if the unit accepts the drop request or a client tries to send it to the host.
-   The client returns true even if the unit is not under local control and no request goes out.
+/* Returns true if the unit accepts the drop request or a distributed client tries to send it to the host.
+   The distributed client returns true even if the unit is not under local control and no request goes out.
    Returns false for no unit or an empty hand. For hand actions, primary selects
    the main hand when true and the offhand when false. */
 bool __fastcall player_drop_hand_weapon(long player_index, bool primary);
@@ -119,8 +122,8 @@ void __fastcall players_add_visible_clusters(dword *bits, bool local_only);
    Requires an occupied hand and permission to keep the weapon in inventory. */
 bool __fastcall player_put_away_hand_weapon(long player_index, bool primary);
 
-/* Returns true if the unit accepts the pickup request or the client tries to send it to the host.
-   The client returns true even if the unit is not under local control and no request goes out.
+/* Returns true if the unit accepts the pickup request or a distributed client tries to send it to the host.
+   The distributed client returns true even if the unit is not under local control and no request goes out.
    Rechecks that the weapon is unclaimed and that the chosen hand can take it.
    Prefers adding the weapon to swapping. */
 bool __fastcall player_interaction_pick_up_weapon(
@@ -128,7 +131,7 @@ bool __fastcall player_interaction_pick_up_weapon(
 
 /* Returns true if the player tries to use a control or enter a seat, finds a seat
    blocker or takes the other unit's weapon in a trade.
-   A client can return true even if the unit is not under local control and no request goes out.
+   A distributed client can return true even if the unit is not under local control and no request goes out.
    For a trade, returns the unit's answer. The player taking the offered weapon counts
    as success even if the other unit cannot take the player's weapon.
    Distributed clients skip trades and return false for them. */

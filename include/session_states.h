@@ -40,7 +40,7 @@ enum e_matchmaking_status
 {
 	_matchmaking_status_none,              /* the lobby has cleared the last one */
 	_matchmaking_status_inactive,          /* not looking for a match, also after an end without a reason */
-	_matchmaking_status_match_started,
+	_matchmaking_status_match_started,     /* matchmaking succeeded, even if the match is starting or already over */
 	_matchmaking_status_running,
 	_matchmaking_status_stopped,           /* a member asked for it */
 	_matchmaking_status_map_copy_failed,
@@ -200,8 +200,9 @@ public:
 	   A disconnect in either session ends both. */
 	bool leave_ended_sessions();
 
-	/* Launch the party's game and save its ID on success. On failure the host returns to the lobby and peers
-	   leave. The ID goes into the fields of c_session_state_in_game, so only that state may call this. */
+	/* Launch the party's game and save its ID on success.
+	   If the launch fails on this machine, return the party to the lobby if hosting or leave it otherwise.
+	   The ID goes into the fields of c_session_state_in_game, so only that state may call this. */
 	void session_state_launch_game(c_network_game_session *session);
 
 	long index;                     /* an e_session_manager_state */
@@ -317,7 +318,8 @@ public:
 	long online_query_index; /* The query and both probe handles are NONE when idle. */
 	long quality_probe_index;
 	long initial_probe_index;
-	long qos_counts[2]; /* Hosts that each probe asked. */
+	long qos_counts[2]; /* Hosts queried by each quality of service probe. Entry 0 counts latency probes
+	                       and entry 1 counts initial reply probes. A host must reply before the latency probe. */
 	long result_count;
 	long result_buffer_size;
 	long search_results; /* Addresses of the current and previous result buffers. */

@@ -122,8 +122,9 @@ PRIVATE real normalize(real value, real lower, real upper)
 	return (value - lower) / (upper - lower);
 }
 
-// Stretches the part of the light's picture inside window over the full 512 by 512 shadow map. window holds the
-// projected bounds of an object's shadow marker and bounds those of the whole picture, both as x0, x1, y0, y1.
+// Stretches the part of the light's picture inside window over the full 512 by 512 shadow map.
+// bounds covers the whole picture. window covers the projected sphere around an object's shadow
+// marker, clipped to that picture. Both rectangles give x0, x1, y0, y1 in that order.
 // The horizontal coordinate runs in reverse.
 // The fitted map enables filtering and can select _shadow_receiver_marked_object in light_shadow_receiver_pass_variant.
 // @retail 0x494b0
@@ -281,8 +282,9 @@ void texture_stage_set_sampler_flags(short stage, byte flags)
 
 /* Requests a flat (two-dimensional) bitmap for a texture stage and returns true if the request yields no
    texture yet. In that case the sampler settings stay unchanged. Otherwise it sets them and returns false.
-   The index wraps at the bitmap count. A tag of NONE selects round_spot. For an explicit tag, an empty
-   group or a ready bitmap of a different type selects bitmap 1 of the default flat bitmap tag.
+   A nonnegative index wraps at the bitmap count. A tag of NONE selects round_spot.
+   For an explicit tag, use a nonnegative index. An empty group or a ready bitmap of a different
+   type selects bitmap 1 of the default flat bitmap tag.
    The round spot has no such fallback. Even a missing round spot sets the sampler and returns false. */
 // @retail 0x47fd0
 bool texture_stage_set_bitmap(long tag, short stage, short index, byte flags)

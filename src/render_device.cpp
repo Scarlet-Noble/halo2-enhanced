@@ -3,6 +3,9 @@
 // It builds the render queues and draws transparent items, lens flares, sprites, light beams, weather,
 // placed models and quads, screen effects, interface quads and text. It caches characters in a bitmap
 // and counts screen refreshes between frame swaps.
+// A lens flare is the glow and reflections around a bright light. Stippling simulates opacity by
+// drawing a pattern that covers only some of the pixels.
+// A shader is a program that processes vertices or pixels. A push buffer holds commands for the graphics device.
 // Quads are four-sided faces. A sprite draws a texture on a face turned toward the viewer.
 // A render target is the image being drawn into. A texture stage reads an image for a shader.
 // Vertex streams supply positions, colors and other inputs. A pass draws geometry with one set of shaders.
@@ -145,6 +148,7 @@ extern byte g_first_person_rendering;
 #define k_past_last_pixel_center 64.53125f
 
 // Draws one corner of a fan of 64 by 64 pixels and sets the texture coordinates of the next corner.
+// Returns next for use as the following corner.
 // A null current point opens the fan. A null next point on the last corner closes it.
 PRIVATE __forceinline point2f const *draw_fan_edge(point2f const *current, point2f const *next)
 {
@@ -164,7 +168,9 @@ PRIVATE __forceinline point2f const *draw_fan_edge(point2f const *current, point
 
 #define k_flare_mask_alpha 0xc0000000
 
-// Copies a part of the screen's alpha, under a round mask, into a 64 by 64 target.
+// Copies part of the previous frame's alpha into the color channels of a 64 by 64 target.
+// The target's alpha comes from the round mask. The shader doubles the product of the
+// mask's alpha and the constant's alpha.
 // The bounds are the left, right, top and bottom edges in pixels.
 // @retail 0x46230
 void __stdcall lens_flare_capture_mask(short target, real const *bounds)
@@ -770,7 +776,8 @@ bool texture_stage_bind_bitmap(short stage, s_bitmap_element *bitmap, real level
 }
 
 // Tries to bind the indexed bitmap and returns true only if the request yields no texture.
-// The index wraps at the bitmap count. A missing tag or bitmap leaves the stage unchanged and returns false.
+// A nonnegative index wraps at the bitmap count. A missing tag or bitmap leaves the stage unchanged
+// and returns false. A negative remainder also gives no bitmap.
 // @retail 0x14480
 bool texture_stage_try_tag_bitmap(long tag, short stage, short index)
 {
@@ -1199,6 +1206,7 @@ void texture_stage_bind_render_target(short stage, short index)
 
 /* The patterns repeat every 4 by 4 pixels, so opacity has this many steps. */
 enum { k_stipple_tile_side = 4, k_stipple_pattern_pixels = k_stipple_tile_side * k_stipple_tile_side };
+#define k_stipple_pattern_scale 16.0f  // A fully opaque tile covers all 16 pixels.
 
 /* The order in which the pixels of a block of 4 by 4 are filled as opacity rises */
 short_point2d const g_stipple_pixel_order_table[k_stipple_pattern_pixels] =
@@ -1275,7 +1283,7 @@ PRIVATE inline void apply_vertex_alpha(real alpha)
 // @retail 0x1c290
 dword *opacity_mask_for_value(real opacity)
 {
-	long index = real_to_long(opacity * 16.0f);
+	long index = real_to_long(opacity * k_stipple_pattern_scale);
 	if (index < 0)
 		index = 0;
 	else if (index > k_stipple_pattern_pixels)
@@ -1422,8 +1430,10 @@ dword vertex_shader_get_input_mask(long tag, long index)
 	return result;
 }
 
-// Sends the changed streams, inputs and vertex program to the device. The streams of the next draw are then
-// added from the first one again.
+// Applies the vertex shader cache and starts the next draw at stream zero.
+// Rebuilding the inputs can clear descriptors_changed before either device call.
+// In that case only streams_changed requests new stream bindings and only program_changed
+// requests another selection of the vertex program.
 // @retail 0x1c710
 void __stdcall vertex_shader_apply(void *shader_cache)
 {
@@ -1451,7 +1461,7 @@ void __stdcall vertex_shader_apply(void *shader_cache)
 		state->descriptors_changed = false;
 }
 
-// Starts with eight empty program slots and no vertex streams selected.
+// Initializes the vertex shader cache. All eight program slots start empty and no vertex streams are selected.
 // @retail 0x1c4a0
 s_shader_cache::s_shader_cache()
 {
@@ -1837,8 +1847,11 @@ void vertex_compression_set_constants(real const *bounds, long flags)
 	}
 }
 
-/* Each vertex layout starts with its number, followed by attribute and format pairs. In place of an
-   attribute, 0xfe skips as many bytes as the second value says and 0xff ends the layout. */
+/* Each vertex layout starts with its number, followed by pairs of input type and format.
+   See e_vertex_input_type and e_vertex_element_format in vertex_inputs.h. The vertex program
+   determines which register receives each input type. For example, the last pair in the screen quad
+   layout (0x24) is 0x0e, 0x11. It supplies a four-byte color to register 9 of a built-in program.
+   In place of an input type, 0xfe skips as many bytes as the second value says and 0xff ends the layout. */
 extern byte const g_vertex_stream_descriptor_table[k_vertex_layout_count][k_vertex_layout_bytes] =
 {
 	{ 0x00, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
@@ -2081,28 +2094,49 @@ void __stdcall render_target_clear(dword flags, dword color, real depth, byte st
 	}
 }
 
+// These linear formats have no entry in the bitmap format table. The alternate view of the depth
+// buffer uses 0x3f in bits 8 through 15 of k_linear_depth_format. The other pixel layouts are unknown.
+enum
+{
+	k_device_format_unmapped_linear_16 = 0x16,
+	k_device_format_unmapped_linear_1c = 0x1c,
+	k_device_format_unmapped_linear_35 = 0x35,
+	k_device_format_unmapped_linear_37 = 0x37,
+	k_device_format_unmapped_linear_3d = 0x3d,
+	k_device_format_unmapped_linear_3e = 0x3e,
+	k_device_format_depth_texture_linear = 0x3f,
+	k_device_format_unmapped_linear_40 = 0x40,
+	k_device_format_unmapped_linear_41 = 0x41,
+};
+
 // Gets the e_bitmap_format for one of the device's formats, or NONE, and whether that format is linear. Linear
 // formats have no e_bitmap_format here. With alternate set, a palette stands for normals (directions of a surface).
 // @retail 0x1d4b0
 void bitmap_format_from_surface_format(long format, bool alternate, long *result, bool *linear)
 {
 	*linear = false;
-	// These include the linear formats for the usual colors of bitmaps (k_device_format_..._linear).
+	// A linear image stores its pixels row by row. The second switch maps only nonlinear formats.
 	switch (format)
 	{
 	case k_device_format_alpha_1_color_5_linear:
 	case k_device_format_red_5_green_6_blue_5_linear:
 	case k_device_format_color_linear:
 	case k_device_format_gray_8_linear:
-	case 0x16:
+	case k_device_format_unmapped_linear_16:
 	case k_device_format_two_channels_linear:
 	case k_device_format_alpha_gray_8_linear:
-	case 0x1c:
+	case k_device_format_unmapped_linear_1c:
 	case k_device_format_alpha_4_color_4_linear:
 	case k_device_format_color_no_alpha_linear:
 	case k_device_format_alpha_8_linear:
 	case k_device_format_alpha_8_gray_8_linear:
-	case 0x35: case 0x37: case 0x3d: case 0x3e: case 0x3f: case 0x40: case 0x41:
+	case k_device_format_unmapped_linear_35:
+	case k_device_format_unmapped_linear_37:
+	case k_device_format_unmapped_linear_3d:
+	case k_device_format_unmapped_linear_3e:
+	case k_device_format_depth_texture_linear:
+	case k_device_format_unmapped_linear_40:
+	case k_device_format_unmapped_linear_41:
 		*linear = true;
 		break;
 	}
@@ -2534,7 +2568,7 @@ void transparent_queue_draw(void)
 	// What apply_stipple_opacity does for 1, written out with a cast to match the original's code
 	if (!(fabs(*(real const *)&g_stipple_opacity - 1.0f) < k_stipple_opacity_tolerance))
 	{
-		long index = real_to_long(1.0f * 16.0f);
+		long index = real_to_long(1.0f * k_stipple_pattern_scale);
 		if (index < 0)
 			index = 0;
 		else if (index > k_stipple_pattern_pixels)
@@ -2641,13 +2675,18 @@ bool transparent_queue_add_geometry(long size, long begin, long fill, long end,
 }
 
 /* The device's code of each e_push_buffer_primitive */
-__declspec(align(8)) DWORD const g_push_buffer_primitive_code_table[5] = {D3DPT_POINTLIST, D3DPT_LINELIST, D3DPT_TRIANGLELIST, D3DPT_QUADLIST, D3DPT_TRIANGLESTRIP};
+__declspec(align(8)) DWORD const g_push_buffer_primitive_code_table[k_push_buffer_primitive_count] = {
+	D3DPT_POINTLIST, D3DPT_LINELIST, D3DPT_TRIANGLELIST, D3DPT_QUADLIST, D3DPT_TRIANGLESTRIP
+};
+// The first oversized draw clears this flag. No warning is displayed.
 bool g_render_push_buffer_warn_once = true;
 
-/* The first word count too large for a draw, and the words that surround its vertices */
+/* The device divides its command buffer into segments. The draw limit and overhead count 32-bit words. */
 enum
 {
-	k_push_buffer_draw_limit = 2048,
+	k_device_push_buffer_bytes = 0x100000,
+	k_device_push_segment_bytes = 0x8000,
+	k_push_buffer_draw_limit = 2048,  /* first word count too large for a draw */
 	k_push_buffer_draw_overhead = 5,
 };
 
@@ -3023,17 +3062,21 @@ void liquid_queue_draw(byte is_weapon_view, long object_index, long tag_index, l
 	}
 }
 
+// Extra lighting streams use data_offset at byte 4. The geometry's own streams use offset at byte 8.
 struct s_vertex_buffer_view
 {
 	byte format, stride;
 	byte unknown02[2];
-	long offset;
+	long data_offset;
 	byte unknown08[8];
 	long buffer;
 };
+CHECK_SIZE(s_vertex_buffer_view, sizeof(s_stream_description));
+CHECK_OFFSET(s_vertex_buffer_view, data_offset, offsetof(s_stream_description, data_offset));
+CHECK_OFFSET(s_vertex_buffer_view, buffer, offsetof(s_stream_description, buffer));
 
-// Gets a bit for each attribute that a vertex layout supplies.
-PRIVATE __forceinline dword stream_register_mask(byte const *descriptor)
+// Returns one bit per input type in the layout. vertex_shader_build_inputs maps these types to registers.
+PRIVATE __forceinline dword stream_input_type_mask(byte const *descriptor)
 {
 	dword mask = 0;
 	signed char const *item = (signed char const *)descriptor + 1;
@@ -3059,27 +3102,27 @@ bool vertex_streams_set_for_geometry(byte const *definition, dword mask,
 		for (short i = 0; i < geometry->stream_count; ++i)
 		{
 			s_stream_description const *stream = &TABLE_ENTRY(s_geometry_stream const, geometry->streams, i)->description;
-			mask &= ~stream_register_mask(g_vertex_stream_descriptor_table[stream->format]);
+			mask &= ~stream_input_type_mask(g_vertex_stream_descriptor_table[stream->format]);
 			vertex_stream_add((s_shader_cache *)g_shader_cache.binding_cache, stream->buffer, stream->stride, stream->offset, g_vertex_stream_descriptor_table[stream->format]);
 			++count;
 		}
 	}
 	if (colors)
 	{
-		vertex_stream_add((s_shader_cache *)g_shader_cache.binding_cache, colors->buffer, colors->stride, colors->offset, g_vertex_stream_descriptor_table[colors->format]);
-		mask &= ~stream_register_mask(g_vertex_stream_descriptor_table[colors->format]);
+		vertex_stream_add((s_shader_cache *)g_shader_cache.binding_cache, colors->buffer, colors->stride, colors->data_offset, g_vertex_stream_descriptor_table[colors->format]);
+		mask &= ~stream_input_type_mask(g_vertex_stream_descriptor_table[colors->format]);
 		++count;
 	}
 	if (directions)
 	{
-		vertex_stream_add((s_shader_cache *)g_shader_cache.binding_cache, directions->buffer, directions->stride, directions->offset, g_vertex_stream_descriptor_table[_vertex_layout_packed_normal]);
-		mask &= ~stream_register_mask(g_vertex_stream_descriptor_table[_vertex_layout_packed_normal]);
+		vertex_stream_add((s_shader_cache *)g_shader_cache.binding_cache, directions->buffer, directions->stride, directions->data_offset, g_vertex_stream_descriptor_table[_vertex_layout_packed_normal]);
+		mask &= ~stream_input_type_mask(g_vertex_stream_descriptor_table[_vertex_layout_packed_normal]);
 		++count;
 	}
 	if (light_transfer)
 	{
-		vertex_stream_add((s_shader_cache *)g_shader_cache.binding_cache, light_transfer->buffer, light_transfer->stride, light_transfer->offset, g_vertex_stream_descriptor_table[light_transfer->format]);
-		mask &= ~stream_register_mask(g_vertex_stream_descriptor_table[light_transfer->format]);
+		vertex_stream_add((s_shader_cache *)g_shader_cache.binding_cache, light_transfer->buffer, light_transfer->stride, light_transfer->data_offset, g_vertex_stream_descriptor_table[light_transfer->format]);
+		mask &= ~stream_input_type_mask(g_vertex_stream_descriptor_table[light_transfer->format]);
 		++count;
 	}
 	if (count > 0)
@@ -3171,6 +3214,7 @@ bool render_device_create_basic()
 // @retail 0x1d2f0
 bool __stdcall bitmap_from_surface(D3DSurface *surface, byte *bitmap)
 {
+	// The volatile result keeps the return value in memory as in the original's code.
 	volatile bool result = true;
 	D3DSURFACE_DESC description;
 	D3DSurface_GetDesc(surface, &description);
@@ -3470,6 +3514,8 @@ void render_projection_set_constants(bool scaled, real const *projection, real *
 	if (!output)
 		output = constants;
 	real scale = k_maximum_depth / g_frame_storage.camera.far_distance;
+	// The casts group the named fields into rows for multiplication. The writer in
+	// view_compute_projection_matrices calls these two blocks inverse and matrix.
 	// The inverse transform has four triples (the three world axes and the world's origin in camera space).
 	// The projection matrix has four rows of four reals from projection_scale_x, continuing past the end of
 	// s_camera into s_projection_storage.
@@ -3832,6 +3878,9 @@ void __stdcall visibility_slots_draw(long view_index, dword mask, long const *in
 long __stdcall lens_flare_draw_test_quad(s_visibility_slot *slot, s_lens_flare_record const *record);
 
 #define k_square_root_of_two 1.4142135f
+#define k_flare_test_minimum_half_extent 2.0f
+#define k_flare_test_maximum_half_extent 128.0f
+#define k_flare_test_maximum_area 2147483648.0f
 
 // Draws the quad that tests whether a lens flare is visible and returns its area in pixels.
 // @retail 0x2e540
@@ -3868,21 +3917,21 @@ long __stdcall lens_flare_draw_test_quad(s_visibility_slot *slot, s_lens_flare_r
 			if (render_project_sphere_to_screen(&position, radius, screen, extent))
 			{
 				// The rectangle around it, 4 to 256 pixels a side
-				if (extent[0] < 2.0f)
-					extent[0] = 2.0f;
-				else if (extent[0] > 128.0f)
-					extent[0] = 128.0f;
-				if (extent[1] < 2.0f)
-					extent[1] = 2.0f;
-				else if (extent[1] > 128.0f)
-					extent[1] = 128.0f;
+				if (extent[0] < k_flare_test_minimum_half_extent)
+					extent[0] = k_flare_test_minimum_half_extent;
+				else if (extent[0] > k_flare_test_maximum_half_extent)
+					extent[0] = k_flare_test_maximum_half_extent;
+				if (extent[1] < k_flare_test_minimum_half_extent)
+					extent[1] = k_flare_test_minimum_half_extent;
+				else if (extent[1] > k_flare_test_maximum_half_extent)
+					extent[1] = k_flare_test_maximum_half_extent;
 				box2f bounds;
 				bounds.x0 = floorf(screen[0] - extent[0]);
 				bounds.y0 = floorf(screen[1] - extent[1]);
 				bounds.x1 = floorf(screen[0] + extent[0]);
 				bounds.y1 = floorf(screen[1] + extent[1]);
 				real area = (bounds.y1 - bounds.y0) * (bounds.x1 - bounds.x0);
-				if (area > 0.0f && area <= 2147483648.0f)
+				if (area > 0.0f && area <= k_flare_test_maximum_area)
 				{
 					if (screen[2] < 0.0f)
 						screen[2] = 0.0f;
@@ -3996,6 +4045,8 @@ void back_buffer_swap(long bitmap_address, long read_depth_buffer)
 	++g_render_frame_count;
 }
 
+#define k_camera_position_row_w 767.8125f
+
 // Uploads the view's projection, the camera's axes and position, and the scale and offset from the view to
 // pixels. _view_mode_small draws into a target of its own size instead of the camera's bounds.
 // The frame supplies the camera as bytes and its projection storage as an array of reals.
@@ -4039,11 +4090,12 @@ void render_view_set_constants(bool scaled, byte const *camera, real const *proj
 	constants[33] = 0.0f;
 	constants[26] = ((s_projection_storage const *)projection)->camera.world_backward.k;
 	constants[27] = 2.0f;
-	// Row 7: the position of the camera
+	// Row 7 holds the camera position in its first three components.
+	// The fourth is always 767.8125. This code does not show how the vertex programs use it.
 	constants[28] = ((s_frame_camera const *)camera)->position.x;
 	constants[29] = ((s_frame_camera const *)camera)->position.y;
 	constants[30] = ((s_frame_camera const *)camera)->position.z;
-	constants[31] = 767.8125f;
+	constants[31] = k_camera_position_row_w;
 	// Rows 8 to 11: from the view to pixels
 	real half_width = width * 0.5f;
 	constants[32] = half_width * scale;
@@ -4079,7 +4131,7 @@ enum { k_neutral_sort_level = 5 };
 #define k_depth_bias_per_sort_level 0.001f
 #define k_no_breakable_surface_bit 0xff
 
-// Returns true when it gets the part's material, sort position, priority and any sort plane.
+// Returns true when it gets the part's material, sort position, detail size scale and any sort plane.
 // Missing geometry, a model without a selected section or a broken surface returns false.
 // @retail 0x45ce0
 bool visible_part_get_sort_info(short index, s_visible_part_sort_context *context, short part, short region_index)
@@ -4092,7 +4144,7 @@ bool visible_part_get_sort_info(short index, s_visible_part_sort_context *contex
 		s_geometry_part_range *record = TABLE_ENTRY(s_geometry_part_range, definition->parts, part);
 		visible = true;
 		context->sort_depth_bias = 0.0f;
-		context->priority = record->sort_priority > 0.0f ? record->sort_priority : 1.0f;
+		context->detail_size_scale = record->sort_priority > 0.0f ? record->sort_priority : 1.0f;
 		// The material. A part of the level can be a surface that breaks.
 		s_material_shader_reference *material;
 		if (entry->tag != NONE)
@@ -4471,6 +4523,7 @@ void transparent_queue_add_merged_groups(void)
 						if (depth > candidate_depth)
 							depth = candidate_depth;
 					} while (++j < count);
+					// The selected groups share a queue item at their nearest depth.
 					((s_merged_depth_groups *)record->payload)->count = (byte)selected;
 					memcpy(((s_merged_depth_groups *)record->payload)->indices, indices, selected);
 					record->depth = 0.0f - depth;
@@ -4697,7 +4750,8 @@ void sprite_set_default_states(void)
 		/* Turns the alpha test off and clears the color sign of stage 0. The barrier is there to match the
 		   original's code. */
 		D3DDevice_SetRenderState_Simple(D3DSIMPLERENDERSTATEENCODE[D3DRS_ALPHATESTENABLE], 0);
-		// The port's device may still draw by its tables beside the game, so they are its own.
+		// The port's device can still be drawing from its own state tables while the game runs.
+		// The port uses the device setter here. The console updates the tables directly.
 		PORT_ONLY(D3DDevice_SetTextureStageState(0, D3DTSS_COLORSIGN, 0);)
 		CONSOLE_ONLY(D3D__DirtyFlags |= D3DDIRTYFLAG_TEXTURE_STATE_0;)
 		CONSOLE_ONLY(_ReadWriteBarrier();)
@@ -4748,7 +4802,7 @@ PRIVATE __forceinline void texture_surface_dimensions(long index, long *width, l
 // @retail 0x19530
 void texture_stage_set_engine_source(byte const *context, long stage, long source, long *width, long *height)
 {
-	long surface;
+	long target_index;
 again:
 	*width = 1;
 	*height = 1;
@@ -4859,9 +4913,9 @@ again:
 		// A scaled frame uses the default bitmap instead of the screen copy.
 		if (!g_frame_storage.scaled)
 		{
-			surface = render_target_get_screen_copy();
-			if (surface != NONE)
-				goto set_surface;
+			target_index = render_target_get_screen_copy();
+			if (target_index != NONE)
+				goto set_target;
 		}
 		texture_stage_bind_tag_bitmap(render_globals_get()->default_bitmap.tag_index, 0, stage, 0.0f);
 		break;
@@ -4888,15 +4942,16 @@ again:
 	case _engine_texture_first_filter:
 	case _engine_texture_second_filter:
 		// A target that no filter drew into gives way to the offscreen one.
-		surface = g_screen_effect_filter_targets[source - _engine_texture_first_filter];
-		if (surface != _render_target_filter_first && surface != _render_target_filter_second && surface != _render_target_filter_third)
+		target_index = g_screen_effect_filter_targets[source - _engine_texture_first_filter];
+		if (target_index != _render_target_filter_first && target_index != _render_target_filter_second &&
+			target_index != _render_target_filter_third)
 		{
 			texture_stage_bind_render_target(stage, _render_target_offscreen);
 			break;
 		}
-	set_surface:
-		texture_stage_bind_render_target(stage, surface);
-		render_target_get_size(surface, width, height);
+	set_target:
+		texture_stage_bind_render_target(stage, target_index);
+		render_target_get_size(target_index, width, height);
 		break;
 	case _engine_texture_material_bitmap:
 		{
@@ -4970,6 +5025,7 @@ void shader_load_textures(s_render_reset_state *state, word const *range)
 		}
 		else if (binding->engine_texture)
 		{
+			// Most engine textures bind here. The lightmap goes through the stage mask below.
 			if (binding->engine_texture != _engine_texture_lightmap)
 			{
 				SHADER_STATE_SLOT_FIELD(state, binding->stage, long, bitmap_tag) = NONE;
@@ -5014,8 +5070,8 @@ void shader_load_textures(s_render_reset_state *state, word const *range)
 	}
 }
 
-// Applies a pass of a shader through shader_pass_apply. If something else changed the shader state, it is
-// reset first, and the light settings of the shader's tag are kept for the pass, or zeros when it has none.
+// Applies one shader pass through shader_pass_apply. It resets the shader state first if another draw changed it.
+// Every pass takes its lighting settings from the shader tag. A missing tag or a tag of another type gives zeros.
 // @retail 0x1bbf0
 void shader_pass_set(long tag, long group, long stage, long pass_index, long variant, real scale)
 {
@@ -5559,7 +5615,7 @@ enum
 dword g_placement_quads_sizes_initialized, g_placement_flat_shapes_sizes_initialized;
 real g_placement_quad_small_minimum_size, g_placement_quad_small_middle_size, g_placement_quad_small_maximum_size, g_placement_quad_large_minimum_size, g_placement_quad_large_middle_size, g_placement_quad_large_maximum_size;
 real g_placement_flat_small_minimum_size, g_placement_flat_small_middle_size, g_placement_flat_small_maximum_size, g_placement_flat_large_minimum_size, g_placement_flat_shape_middle_size, g_placement_flat_shape_largest_size;
-real g_placement_fade_scale_table[3], g_placement_fade_bias_table[3];
+t_placement_distance_table g_placement_fade_scale_table, g_placement_fade_bias_table;
 
 inline vector3f *vector3f_normalize_in_place(vector3f *vector);
 real g_placement_full_turn_radians = g_real_math_two_pi;
@@ -5621,14 +5677,14 @@ void __stdcall placement_draw_models(long tag, long context, long group, long st
 		cell_origin.x = node->center.x - k_placement_cell_half_width;
 		cell_origin.y = node->center.y - k_placement_cell_half_width;
 		cell_origin.z = node->center.z - k_placement_cell_half_width;
-		s_sorted_draw_record_view const *binding = (s_sorted_draw_record_view const *)sort_record;
-		vertex_shader_load((s_shader_cache *)g_shader_cache.binding_cache, binding->pass->program, 1);
+		s_sort_record const *binding = (s_sort_record const *)sort_record;
+		vertex_shader_load((s_shader_cache *)g_shader_cache.binding_cache, binding->pass->program, _vertex_shader_variant_mesh);
 		s_stream_description const *stream = model.definition->streams;
 		vertex_stream_add((s_shader_cache *)g_shader_cache.binding_cache, stream->buffer,
 			stream->stride, stream->offset, g_vertex_stream_descriptor_table[stream->format]);
 		vertex_shader_apply(g_shader_cache.binding_cache);
 		vertex_compression_set_constants(0, 0);
-		shader_pass_set(tag, group, stage, pass, binding->variant, k_shader_scale_for_full_detail);
+		shader_pass_set(tag, group, stage, pass, binding->material_variant, k_shader_scale_for_full_detail);
 		for (long part = 0; part < record->count; ++part)
 		{
 			if (record->first + part < 0)
@@ -5711,7 +5767,7 @@ void __stdcall placement_draw_models(long tag, long context, long group, long st
 void __stdcall placement_draw_quads(long tag, long context, long group, long stage,
 	long pass, dword handle, byte *sort_record)
 {
-	s_sorted_draw_record_view const *binding = (s_sorted_draw_record_view const *)sort_record;
+	s_sort_record const *binding = (s_sort_record const *)sort_record;
 	if (!(g_placement_quads_sizes_initialized & k_large_sizes_are_set_flag))
 	{
 		g_placement_quads_sizes_initialized |= k_large_sizes_are_set_flag;
@@ -5743,11 +5799,11 @@ void __stdcall placement_draw_quads(long tag, long context, long group, long sta
 			constants[3] = 1.0f;
 			D3DDevice_SetVertexShaderConstantFast(_vertex_constant_placement_fade, constants, 1);
 			vertex_shader_load((s_shader_cache *)g_shader_cache.binding_cache,
-				binding->pass->program, binding->format);
+				binding->pass->program, binding->vertex_shader_variant);
 			vertex_stream_add((s_shader_cache *)g_shader_cache.binding_cache, geometry->buffer,
 				geometry->stride, geometry->offset, g_vertex_stream_descriptor_table[geometry->format]);
 			vertex_shader_apply(g_shader_cache.binding_cache);
-			shader_pass_set(tag, group, stage, pass, binding->variant, k_shader_scale_for_full_detail);
+			shader_pass_set(tag, group, stage, pass, binding->material_variant, k_shader_scale_for_full_detail);
 			texture_stages_apply();
 			D3DDevice_SetRenderState(D3DRS_ZBIAS, 1);
 			D3DDevice_DrawVertices(D3DPT_QUADLIST, record->first_vertex, record->vertex_count);
@@ -5777,7 +5833,7 @@ void __stdcall placement_draw_third_quads(long tag, long context, long group, lo
 void __stdcall placement_draw_flat_shapes(long tag, long context, long group, long stage,
 	long pass, dword handle, byte *sort_record)
 {
-	s_sorted_draw_record_view const *binding = (s_sorted_draw_record_view const *)sort_record;
+	s_sort_record const *binding = (s_sort_record const *)sort_record;
 	// The first batch sets the small and large size ranges.
 	if (!(g_placement_flat_shapes_sizes_initialized & k_large_sizes_are_set_flag))
 	{
@@ -5822,7 +5878,7 @@ void __stdcall placement_draw_flat_shapes(long tag, long context, long group, lo
 			vertex_stream_add((s_shader_cache *)g_shader_cache.binding_cache, geometry->flat_stream.buffer,
 				geometry->flat_stream.stride, geometry->flat_stream.offset, g_vertex_stream_descriptor_table[geometry->flat_stream.format]);
 			vertex_shader_apply(g_shader_cache.binding_cache);
-			shader_pass_set(tag, group, stage, pass, binding->variant, k_shader_scale_for_full_detail);
+			shader_pass_set(tag, group, stage, pass, binding->material_variant, k_shader_scale_for_full_detail);
 			texture_stages_apply();
 			// A depth bias keeps the shapes above the surface.
 			D3DDevice_SetRenderState(D3DRS_ZBIAS, 1);
@@ -6224,8 +6280,9 @@ void render_model_draw_with_nodes(long tag, transform4x3f const *nodes)
 /* The most characters of a text that is drawn, with the zero at its end */
 enum { k_drawn_text_limit = 2048 };
 
-// Writes up to 2047 characters as 32-bit values followed by a zero. A recognized | escape becomes one
-// character. An unknown escape keeps the | and leaves the next character for the next iteration.
+// Converts 16-bit text to 32-bit values and replaces each recognized | escape with one character.
+// Writes up to 2047 characters followed by a zero.
+// An unknown escape keeps the | and leaves the next character for the next iteration.
 PRIVATE __forceinline void text_convert_escapes(word const *text, dword *out)
 {
 	long remaining = k_drawn_text_limit;
@@ -6367,6 +6424,7 @@ enum
 #define k_flare_glow_minimum_dot 0.70710677f
 #define k_flare_glow_strength_scale 3.4142134f
 #define k_flare_glow_tint 0xb0b080
+#define k_flare_glow_half_size 32.0f  // Pixels from the center to each edge of the captured square.
 
 // Draws the visible part of a light source as growing layers, which look like rays.
 // @retail 0x46ea0
@@ -6391,10 +6449,10 @@ void lens_flare_draw_glow(long tag, point3f const *position)
 	screen[0] = (real)floor(screen[0] + 0.5f);
 	real center_y = (real)floor(screen[1] + 0.5f);
 	real bounds[4];
-	bounds[0] = screen[0] - 32.0f;
-	bounds[2] = center_y - 32.0f;
-	bounds[1] = screen[0] + 32.0f;
-	bounds[3] = center_y + 32.0f;
+	bounds[0] = screen[0] - k_flare_glow_half_size;
+	bounds[2] = center_y - k_flare_glow_half_size;
+	bounds[1] = screen[0] + k_flare_glow_half_size;
+	bounds[3] = center_y + k_flare_glow_half_size;
 	real filter_bounds[4];
 	memcpy(filter_bounds, bounds, sizeof(filter_bounds));
 	if (!((real)(short)g_frame_storage.right > filter_bounds[0] && (real)(short)g_frame_storage.bottom > filter_bounds[2] &&
@@ -6467,7 +6525,8 @@ void lens_flare_draw_glow(long tag, point3f const *position)
 	D3DDevice::SetVertexData2s(k_vertex_attribute_texture_coordinates, 0, 1);
 	D3DDevice::SetVertexData4f(k_vertex_attribute_position, bounds[0], bounds[3], k_maximum_depth, k_maximum_depth);
 	D3DDevice::End();
-	// Copy the alpha into the small targets and blur it.
+	// Copy the previous frame's alpha into the color channels of both small targets.
+	// The round mask supplies their alpha. Blur the copied colors.
 	lens_flare_capture_mask(_render_target_small_first, filter_bounds);
 	lens_flare_capture_mask(_render_target_small_second, filter_bounds);
 	short filtered = lens_flare_blur_mask(_render_target_small_first, _render_target_small_second, k_glow_blur_pass_count);
@@ -6692,7 +6751,7 @@ struct s_texture_stage_transform
 // segments when projection succeeds. Mode 0 of the depth ramp shader maps the sprite's depth range
 // to a value from 0 to 1. Filtered sprites draw only when the adjusted depth differs from their depth.
 // @retail 0x4f7e0
-bool __stdcall sprite_strip_draw(long tag, s_sprite_strip_point const *points, long count, long bitmap,
+bool __stdcall sprite_strip_draw(long tag, s_sprite_strip_point const *points, long count, long bitmap_index,
 	real cosine, real sine, bool segments, bool perspective, bool filtered)
 {
 	point2f rotations[k_sprite_strip_limit];
@@ -6711,8 +6770,8 @@ bool __stdcall sprite_strip_draw(long tag, s_sprite_strip_point const *points, l
 		sprite_set_default_states();
 	short stage = filtered ? 1 : 0;
 	bool skip = tag != NONE ? texture_stage_try_typed_bitmap(stage, tag, _bitmap_type_flat,
-		k_default_flat_bitmap_index, bitmap) :
-		texture_stage_try_tag_bitmap(render_globals_get()->round_spot.tag_index, stage, bitmap);
+		k_default_flat_bitmap_index, bitmap_index) :
+		texture_stage_try_tag_bitmap(render_globals_get()->round_spot.tag_index, stage, bitmap_index);
 	if (!skip)
 	{
 		texture_stage_set_sampler_flags(stage, 0);
@@ -7114,11 +7173,12 @@ PRIVATE inline real clamp_real(real x, real low, real high)
 }
 
 // Evaluates a curve of a light beam, 0 without one. A curve that gives a number maps it to its own range.
-PRIVATE __forceinline real light_beam_evaluate_curve(s_tag_data const *curve, real time, real range)
+// The position along the beam samples the curve. With two ranges, angle_time blends their results.
+PRIVATE __forceinline real light_beam_evaluate_curve(s_tag_data const *curve, real position_fraction, real angle_time)
 {
 	if (!curve->address || curve->size <= 0)
 		return 0.0f;
-	real value = tag_function_evaluate_fraction(curve, time, range);
+	real value = tag_function_evaluate_fraction(curve, position_fraction, angle_time);
 	s_function_header *data = (s_function_header *)curve->address;
 	if (!(data->flags & k_function_output_kind_mask))
 	{
@@ -7546,7 +7606,12 @@ void __stdcall interface_quad_draw(void const *request, void const *vertices)
 				g_render_pixel_shader_definition.PSAlphaOutputs[2] = COMBINER_PRODUCT_TO(_combiner_temporary0);
 				break;
 			case _interface_quad_combine_difference:
-				// The difference mode needs four stages for the second bitmap.
+				// Difference mode uses four stages for the second bitmap.
+				// Stage 2 puts the difference of the blue channels plus one half in alpha.
+				// It puts the opposite difference of the alpha channels plus one half in RGB.
+				// Stage 3 uses the high bit of alpha to choose which value to square and quadruple.
+				// Stage 4 uses the new alpha's high bit to choose zero or the square of
+				// twice that alpha minus one. Stage 5 averages the two results into RGB.
 				g_render_pixel_shader_definition.PSAlphaInputs[2] = PS_COMBINERINPUTS(
 					_combiner_texture0, _combiner_one, _combiner_texture1 | k_combiner_half_minus, _combiner_one);
 				g_render_pixel_shader_definition.PSAlphaOutputs[2] = COMBINER_SUM_TO(_combiner_temporary0);
@@ -7580,6 +7645,9 @@ void __stdcall interface_quad_draw(void const *request, void const *vertices)
 			++count;
 		}
 		// The third bitmap joins the result at the next free stage.
+		// When addition follows difference mode, the constant scales the previous color.
+		// alternate_difference_input makes the vertex color scale the third bitmap's color.
+		// Otherwise that bitmap's color enters the sum at full strength.
 		if (quad->bitmaps[2])
 		{
 			switch (quad->third_stage_mode)
@@ -7659,18 +7727,20 @@ void __stdcall interface_quad_draw(void const *request, void const *vertices)
 
 enum
 {
+	k_contrail_supported_shader_mode = 1,
 	/* flags of contrail_set_shader, neither of which its only caller sets */
 	k_contrail_keeps_strength_flag = 4,  /* leaves the alpha of the vertices out */
 	k_contrail_in_camera_space_flag = 0x20,
 };
 
-// Sets the bitmap, blend mode, transform and pixel shader for drawing a contrail ribbon.
+// Sets the bitmap, blend mode, transform and pixel shader for a contrail, a ribbon trailing a moving object.
+// Only shader mode 1 changes the drawing state.
 // @retail 0x52d40
 void contrail_set_shader(long bitmap_index, byte *shader, long tag, dword flags)
 {
 	switch (((s_contrail_shader *)shader)->mode)
 	{
-	case 1:
+	case k_contrail_supported_shader_mode:
 		break;
 	default:
 		return;
@@ -8009,8 +8079,9 @@ void render_map_end()
 	g_render_globals_definition = 0;
 }
 
-// Releases the frame buffers, small targets, transparent queue, font bitmap, caches and device.
-// Marks the screen copy for release.
+// Releases the frame buffers, small targets, placeholder textures, transparent queue, font bitmap,
+// caches and device. If the timed effects exist, it clears them and marks the screen copy for
+// release if the copy has memory and its release is not already pending.
 // @retail 0x141c0
 void render_device_dispose()
 {
@@ -8368,7 +8439,7 @@ void render_device_initialize()
 		vertical_margin = 36;
 	}
 	render_set_screen_bounds(1.0f, horizontal_margin, vertical_margin);
-	Direct3D_SetPushBufferSize(0x100000, 0x8000);  // 1 MB and 32 KB
+	Direct3D_SetPushBufferSize(k_device_push_buffer_bytes, k_device_push_segment_bytes);  // 1 MB and 32 KB
 	// The device, the palettes of the four texture stages and the states that all drawing starts from
 	bool success;
 	if (!render_device_configure(&g_device_setup_storage.settings))

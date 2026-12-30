@@ -185,8 +185,8 @@ short path_get_object_node_binding_index(long object_index, long bsp_key)
 	return result;
 }
 
-// Returns the index in g_path_node_bindings of the object node that a sector moves with, or -1 for a sector
-// that belongs to no object.
+// Returns the index in g_path_node_bindings of the node that a sector moves with, or NONE if no binding
+// is found. A sector can belong to an object that has no node bindings.
 // @retail 0x2108a0
 inline short path_get_sector_binding_index(long sector_index)
 {
@@ -443,8 +443,9 @@ bool path_node_vector_to_world(short binding_index, vector3f const *vector, vect
 	return success;
 }
 
-// Converts a world point to object node coordinates and returns true if the conversion succeeds
-// or the binding is NONE. This reverses path_node_point_to_world. NONE copies the point unchanged.
+// Converts a world point to pathfinding coordinates and returns true if the conversion succeeds
+// or the binding is NONE. It finds the point relative to the object node and reorders the axes.
+// This reverses path_node_point_to_world. NONE copies the point unchanged.
 // A missing object or invalid node copies the point and returns false.
 // @retail 0x210690
 bool path_node_point_from_world(short binding_index, point3f const *point, point3f *out)
@@ -488,8 +489,9 @@ bool path_node_point_from_world(short binding_index, point3f const *point, point
 	return success;
 }
 
-// Converts a world vector to object node coordinates and returns true if the conversion succeeds
-// or the binding is NONE. This reverses path_node_vector_to_world. NONE copies the vector unchanged.
+// Converts a world vector to pathfinding coordinates and returns true if the conversion succeeds
+// or the binding is NONE. It expresses the vector relative to the object node and reorders the axes.
+// This reverses path_node_vector_to_world. NONE copies the vector unchanged.
 // A missing object or invalid node copies the vector and returns false.
 // @retail 0x210770
 bool path_node_vector_from_world(short binding_index, vector3f const *vector, vector3f *out)
@@ -628,7 +630,8 @@ void path_rebuild_node_bindings(void)
 {
 	long objects[k_path_placed_object_limit];
 	long count = path_collect_placed_objects((s_path_object_counts *)g_scenario, objects, k_path_placed_object_limit);
-	// The count is that of the level. If it is larger, the console's loop below reads on past the end of objects.
+	// The count includes all scenery and machine slots, even empty ones, plus BSP instances.
+	// If it exceeds the array capacity, the console's loop below reads past the end of objects.
 	PORT_SET_WITH_NOTE_IF(count > k_path_placed_object_limit, count, k_path_placed_object_limit,
 		"this level has more than 2,000 placed objects: characters find no way over the rest");
 	s_path_object_sector_table *table = NULL;

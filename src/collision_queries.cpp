@@ -129,7 +129,9 @@ bool collision_instance_passes_filter(s_structure_instance_definition const *def
 	return valid;
 }
 
-// Takes the six surface and stopping flags from a query for the single-BSP line test.
+// Copies query bits 23 through 28 into bits 0 through 5 of the line test flags.
+// The BSP reads the first five bits. The searches over clusters and objects use the
+// original any-hit flag to stop early.
 // @retail 0x168ae0
 inline dword collision_flags_to_test_flags(dword flags)
 {
@@ -243,7 +245,8 @@ bool collision_object_test(long object_index, s_collision_object_header const *h
 	return result;
 }
 
-// Returns the exclusion reasons cached in the cluster list so a query can reject objects before testing their bounds.
+// Computes the exclusion bits from the object and its header. The caller caches them in the cluster list
+// so a query can reject objects before testing their bounds.
 // @retail 0x16b430
 word collision_object_flags(long object_index)
 {
@@ -535,6 +538,7 @@ PRIVATE inline void collision_location_set_none(s_location *location)
 	location->bsp_index = g_scenario_loaded_structure;
 }
 
+// Writes the point a fraction of the way along vector. The result can replace the starting point.
 PRIVATE inline void point_at_line_fraction(point3f const *point, vector3f const *vector, real fraction, point3f *result)
 {
 	result->x = vector->i * fraction + point->x;
@@ -1215,9 +1219,10 @@ bool collision_trace_instance(long instance_index, dword flags, dword test_flags
 	return found;
 }
 
-// Adds the shapes of an object, of its children and of the objects that follow it in the list, as far as they
-// lie within a sphere. A biped supplies its capsule. Vehicles, scenery, machines, controls and crates
-// supply their collision models. height and thickness are as in collision_gather_instance_shapes.
+// Adds nearby collision shapes from this object, its following siblings and their children.
+// Once the object's bounding sphere overlaps the search sphere, a biped supplies its whole capsule.
+// Vehicles, scenery, machines, controls and crates supply only the parts of their collision models
+// that the search sphere touches. height and thickness are as in collision_gather_instance_shapes.
 // @retail 0x16a280
 void __stdcall collision_gather_object_shapes(long object_index, dword flags, point3f const *point,
 	real radius, real height, real thickness, long ignore_object_index, long other_ignored_object_index,
@@ -1339,7 +1344,8 @@ bool __stdcall collision_gather_shapes_in_sphere(dword flags, point3f const *pos
 				NULL, height, radius, NONE, NONE, shapes);
 		if ((hits.touched_leaves.count > 0 && (flags & k_collision_instances_flag)) || (flags & k_collision_with_objects_flag))
 		{
-			// Each cluster, instance and object contributes shapes at most once.
+			// Visit each cluster and instance once. Skip repeated object indices in the cluster
+			// lists. The walk through children and siblings does not check these marks.
 			++g_cluster_marks_storage.current_cluster_stamp;
 			g_cluster_marks_storage.is_cluster_walk_active = true;
 			if (flags & k_collision_instances_flag)
@@ -1606,6 +1612,7 @@ bool __stdcall collision_model_gather_sphere_hits(s_collision_model_lookup *look
 	while (iterator.advance())
 	{
 		dword bsp_key = iterator.bsp_key;
+		// This form stands to match the original's code.
 		transform4x3f const *matrix = (transform4x3f const *)lookup->matrices_by_node + (bsp_key & k_bsp_key_node_mask);
 		transform4x3f inverse;
 		matrix4x3_invert(matrix, &inverse);

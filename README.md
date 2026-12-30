@@ -16,7 +16,7 @@ game on Windows PCs, Macs, Linux and Android.
 
 | | |
 | --- | --- |
-| **Is it finished?** | The decompilation is, since 24 December 2026: all 11,326 of the game's own functions match byte for byte, and all 1,436 of Havok, its physics library |
+| **Is it finished?** | The decompilation is, since 24 December 2026: all 11,326 of the game's own functions match byte for byte, and all 1,436 of Havok, its physics library. The console's own library code in the program matches too, in [a project of its own](https://github.com/andrewnakas/halo2-xbox-libs) |
 | **Is it the first?** | As far as we know, it is the first complete decompilation of the retail Xbox game. [#2330](https://github.com/kirklandsig/halo2-decompiled/pull/2330) brought in the last function on 24 December 2026 at 01:50 UTC, by GitHub's own clock |
 | **Which version?** | The retail disc release for the original Xbox (2004), without title updates |
 | **Can I play it?** | Yes, as [test builds](#play-it) for Windows, Mac and Android, and on Linux from source |
@@ -44,7 +44,7 @@ everyone who did it.
 - **It proves the original by running it.** The [native port](port/README.md)
   builds the game from this source for Windows, Linux, the Mac and Android, and
   puts native code in the place of the console's libraries (the Xbox SDK's, the
-  movie player and so on, which are not decompiled). The port is the original
+  movie player and so on, which are [a project of their own](https://github.com/andrewnakas/halo2-xbox-libs)). The port is the original
   game only, as it was on the console: campaign, split screen, system link and
   films. [Five settings](port/README.md#how-it-differs-from-the-original-and-why)
   change the game itself, and each is off until you ask.
@@ -100,14 +100,15 @@ files in it. These are test builds, so expect faults.
 | System | Download | How far it is |
 | --- | --- | --- |
 | Windows | the newest Windows build on the [releases page](https://github.com/kirklandsig/halo2-decompiled/releases) | The most tested. Two testers have played the campaign from its first level to its end. On testers' own PCs it runs at a steady 30 pictures a second, as many as the console draws, and split screen and system link between two PCs work |
-| Mac with Apple Silicon | [Scarlet-Noble's releases](https://github.com/Scarlet-Noble/halo2-decompiled/releases) | Very early. Scarlet-Noble made the [Mac port](port/macos/README.md) and publishes its builds. It has been played past the first level on one Mac, with sound and a gamepad |
+| Mac with Apple Silicon | [Scarlet-Noble's releases](https://github.com/Scarlet-Noble/halo2-decompiled/releases) | Very early. Scarlet-Noble made the [Mac port](port/macos/README.md) and publishes its builds. It has been played past the first level on one Mac, with sound and a gamepad, and system link between two copies on one Mac works |
 | Android | the newest Android build on the [releases page](https://github.com/kirklandsig/halo2-decompiled/releases) | Early. Touch controls or a gamepad. On a Retroid Pocket 6 it runs at the console's speed, on a slower phone it runs slowly. We would love to hear from yours |
 | Linux | build it yourself: [On Linux](port/README.md#on-linux) has the commands | What the port is developed on |
 
 Each release page says what the build needs and how to start it, and
-[Playing](port/docs/playing.md) has the first start and the keys. For the films
-put the disc's `bink` folder beside `maps`. The Windows and Android downloads
-have the decoder in them. **Tell us how it went** in
+[Playing](port/docs/playing.md) has the first start and the keys. The game plays
+straight from the image of your disc, or from a folder with its files; for the
+films such a folder needs the disc's `bink` beside `maps`. The Windows and
+Android downloads have the decoder in them. **Tell us how it went** in
 [the testers' issue](https://github.com/kirklandsig/halo2-decompiled/issues/2316).
 
 These are the port's first frames: the game's own menus, drawn on Linux through
@@ -200,10 +201,15 @@ matched 1436 of 1436 Havok functions (290362 of 290362 bytes, 100.00%)
 matched 12797 of 17654 functions in scope (3081202 of 3904218 bytes, 78.92%)
 ```
 
-The third line counts everything in the executable. What it has beyond the
-first two is library code, such as the C runtime, the Xbox SDK's graphics, sound
-and network libraries and the Bink movie player. This project does not decompile
-those, and a port replaces them, so that line is not meant to reach 100%.
+**The missing 21% of the third line are library code, and they match too,** in a
+project of its own: [@andrewnakas](https://github.com/andrewnakas) decompiled all
+5,687 library functions of the program (929,424 bytes) in
+**[halo2-xbox-libs](https://github.com/andrewnakas/halo2-xbox-libs)**, with the
+same byte-for-byte check. They are the C runtime, the console's graphics, sound
+and network libraries and the Bink movie player. They have a repository of their
+own on purpose: this one is about the game, and the native port puts code of its
+own in their place. So the third line, which counts everything in the
+executable, stays below 100% here.
 
 The matched code is the whole game: the script engine, AI and actor behaviours,
 objects, vehicles, weapons and damage, the network sessions and their messages,
@@ -220,8 +226,8 @@ Matching is done. What goes on is making it all easy to read, and the port:
 
 | | Where it stands |
 | --- | --- |
-| The game's source, easy to read | 3,132 of 3,744 (84%) files have full marks from a first reader, 1,070 of 3,744 (29%) from two. The average is 4.81 of 5 |
-| The port's code, easy to read | 342 of 1,720 (20%) files have full marks from a first reader. The average is 3.87 of 5 |
+| The game's source, easy to read | 3,324 of 3,744 (89%) files have full marks from a first reader, 1,069 of 3,744 (29%) from two. The average is 4.87 of 5 |
+| The port's code, easy to read | 521 of 1,737 (30%) files have full marks from a first reader. The average is 4.04 of 5 |
 | The port, playable | campaign, split screen, system link and your own map packs, on Windows, Linux, Android and the Mac ([what works where](docs/TRACKER.md#the-port)) |
 
 **Full marks is a high bar:** a strict reader who has never seen the project
@@ -423,7 +429,7 @@ who don't.
 
 | | Where we are | What is left |
 | --- | --- | --- |
-| Matching | done: every function of the game and of Havok | nothing |
+| Matching | done: every function of the game and of Havok, and the library code [in its own project](https://github.com/andrewnakas/halo2-xbox-libs) | nothing |
 | Readable source | [most files](docs/TRACKER.md#the-games-source) have full marks | the [open files](docs/tracker/open_files.tsv): names, comments, numbers without a meaning |
 | Readable port | [the longer road](docs/TRACKER.md#the-port): it began later | long functions, things written twice, numbers without a meaning |
 | The port itself | playable on four systems | network play on Android and the Mac, slow phones, untried hardware, a comparison with a real console |
@@ -438,6 +444,7 @@ who don't.
 | ten minutes and curiosity | open any file and read it. If something stops you, open an issue with the file and the line. That is a real contribution |
 | some C, C++, Python or Java | make a file clearer: the source, or [the port](port/README.md#how-to-help) and its tests |
 | experience with networks, graphics or phones | take a part of the port: [what is not done](port/README.md#what-is-not-done) |
+| an interest in how the console itself worked | make its network, sound or graphics library readable in [halo2-xbox-libs](https://github.com/andrewnakas/halo2-xbox-libs/issues): ten packages, each with what is left |
 | an AI coding agent | [docs/START_HERE.md](docs/START_HERE.md) has a prompt that is ready to use |
 
 **To make a file clearer:**
@@ -506,6 +513,8 @@ maintainers' lanes.
 
 - [@andrewnakas](https://github.com/andrewnakas): about 330 matches, more than
   90 of them in Havok, among them most of the hardest functions in the game.
+  - **The console's libraries.** All 5,687 library functions of the program,
+    in [halo2-xbox-libs](https://github.com/andrewnakas/halo2-xbox-libs).
   - **The parts of Havok that nobody sees.** With every function matched, the
     code that cleans up when a constructor fails still differed in 71 of them.
     #2502 made 70 match, and the source simpler.
@@ -685,7 +694,12 @@ People who took part without a merged pull request of their own:
 - [kgrao18](https://github.com/kgrao18): ran the Mac app on an M1, and their
   log led to two faults in it (#2458), both mended in the build after.
 - [dongdongdingding64-creator](https://github.com/dongdongdingding64-creator):
-  asked for aiming by tilting the phone (#2497), which the next Android build has.
+  asked for aiming by tilting the phone (#2497), which is in since Android build 15.
+- [volatlaxolotl](https://github.com/volatlaxolotl): measured the Android app on
+  a Galaxy A14 and asked for the wide picture and for buttons that can be
+  changed (#2509). Both are made and come with the next Android build.
+- [rockman6554](https://github.com/rockman6554): found the phones on which the
+  Android app cannot start yet (#2512), with the list of memory that shows why.
 
 If you took part and are not named here, or your entry leaves something out,
 open an issue and it will be put right.
@@ -704,6 +718,12 @@ Want to be on this list? See [How to help](#how-to-help).
 
 ## Related projects
 
+- [halo2-xbox-libs](https://github.com/andrewnakas/halo2-xbox-libs) by
+  [andrewnakas](https://github.com/andrewnakas): the library code in the retail
+  program, decompiled to the same standard: all 5,687 functions match. The work
+  goes on to make it as readable as the game's source, and help is welcome: each
+  library has an [issue](https://github.com/andrewnakas/halo2-xbox-libs/issues) that says
+  what is left.
 - [halo2-recomp](https://github.com/dalves408/halo2-recomp) by
   [dalves408](https://github.com/dalves408): a static recompilation of the
   Xbox game (with title update 1.5) to native Windows x64, with a Direct3D 11

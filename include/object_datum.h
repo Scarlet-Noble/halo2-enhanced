@@ -68,7 +68,7 @@ struct s_object_common_datum
 	long parent_index;  /* NONE for a root object */
 	signed char attached_node_index;  /* node on the parent */
 	byte ai_combat_flags;
-	short scenario_placement_index;  /* NONE for an object created in play */
+	short scenario_placement_index;  /* NONE when the object has no scenario placement */
 
 	long next_garbage_index;  /* next object on the garbage list, from the newest to the oldest, NONE at the end */
 	long garbage_time;  /* earliest game tick for cleanup */
@@ -378,7 +378,8 @@ CHECK_OFFSET(s_object_header_datum, cluster_index, 0x4);
 CHECK_OFFSET(s_object_header_datum, size, 0x6);
 CHECK_OFFSET(s_object_header_datum, object, 0x8);
 
-/* The low half selects the slot. The caller must supply a live index. */
+/* Returns a pointer to the object's common data. The low half of the index selects the header slot.
+   The caller must supply a live index. */
 #define OBJECT_DATUM_AT(object_index) \
 	(((s_object_header_datum *)g_object_headers->data)[(object_index) & k_object_pool_index_mask].object)
 

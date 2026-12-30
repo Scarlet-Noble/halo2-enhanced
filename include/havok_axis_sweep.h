@@ -231,7 +231,8 @@ public:
 	virtual void insert_boxes(
 		s_havok_sweep_owner_array const *owners, s_havok_aabbs const *bounds, s_havok_sweep_pair_array *pairs);
 
-	/* Report lost overlaps before the last box fills the gap. */
+	/* Remove one box and report lost overlaps before the last box fills the gap.
+	   The removed owner's index stays unchanged. */
 	virtual void havok_sweep_remove_box(long *owner, s_havok_sweep_pair_array *pairs);
 
 	/* Remove at least one box. Report lost overlaps, clear the removed owners' indices and update
@@ -250,7 +251,7 @@ public:
 	/* Replace out with world bounds for every entry, including grid boxes and the sentinel. */
 	virtual void havok_sweep_get_all_bounds(s_havok_aabbs *out);
 
-	/* Read the current box number through the owner index and return its world bounds. */
+	/* Write the owner's world bounds to bounds. Read the current box number through index. */
 	virtual void havok_sweep_get_owner_bounds(long const *index, s_havok_bounds *bounds);
 
 	/* Append matching owner pairs with a null first owner for the query box. */

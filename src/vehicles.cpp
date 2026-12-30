@@ -173,7 +173,6 @@ enum
 };
 
 #define k_all_vehicle_regions 0xffffffff
-#define k_pending_damage_ticks_mask 0xfff8u
 
 enum
 {
@@ -185,6 +184,9 @@ enum
 	_overlay_braked_wheel_spin = 5,
 	k_driving_overlay_count
 };
+
+// Each overlay stores the graph index and clip index of a c_animation_in_graph.
+enum { k_vehicle_overlay_index_count = 2 };
 
 enum
 {
@@ -306,6 +308,7 @@ enum
 #define k_engine_curve_epsilon 0.001f
 #define k_engine_minimum_curve_span 0.0001f
 #define k_engine_neutral_speed_fraction 0.25f
+#define k_engine_load_speed_lower_limit -0.5f
 #define k_engine_load_speed_limit 1.5f
 #define k_engine_minimum_speed_fraction 0.05f
 #define k_engine_maximum_speed_fraction 1.3f
@@ -463,7 +466,7 @@ struct s_vehicle
 	real driver_power;
 	real gunner_power;
 	byte unknown264[0x288 - 0x264];
-	real smoothed_seat_acceleration[3];
+	real smoothed_seat_acceleration[k_real_axis_count];
 	byte unknown294[0x2c4 - 0x294];
 	real crouch;
 	byte unknown2c8[0x334 - 0x2c8];
@@ -539,8 +542,8 @@ struct s_vehicle
 	real average_hover_compression;
 	long animation_graph_index;
 	// Index pairs store the graph and clip without running animation constructors.
-	short driving_overlays[k_driving_overlay_count * 2];
-	short acceleration_overlays[3][2];
+	short driving_overlays[k_driving_overlay_count * k_vehicle_overlay_index_count];
+	short acceleration_overlays[k_real_axis_count][k_vehicle_overlay_index_count];
 };
 
 CHECK_SIZE(s_vehicle, 0x428);
@@ -554,16 +557,17 @@ CHECK_OFFSET(s_vehicle, acceleration_overlays, 0x41c);
 /* A vehicle's entry in g_object_headers. The full record is s_object_header_datum in object_datum.h. */
 struct s_vehicle_header
 {
-	byte unknown00[2];
+	byte identifier_bytes[2];
 	byte flags;
 	byte type;
-	byte unknown04[4];
+	byte cluster_and_size_bytes[4];
 	s_vehicle *vehicle;
 };
 
 #define VEHICLE_GET(index) (((s_vehicle_header *)g_object_headers->data)[(index) & k_object_pool_index_mask].vehicle)
 #define VEHICLE_HEADER_GET(index) (&((s_vehicle_header *)g_object_headers->data)[(index) & k_object_pool_index_mask])
-#define VEHICLE_OVERLAY(vehicle, index) (*(c_animation_in_graph *)&(vehicle)->driving_overlays[(index) * 2])
+#define VEHICLE_OVERLAY(vehicle, index) \
+	(*(c_animation_in_graph *)&(vehicle)->driving_overlays[(index) * k_vehicle_overlay_index_count])
 #define VEHICLE_ACCELERATION_OVERLAY(vehicle, index) (*(c_animation_in_graph *)(vehicle)->acceleration_overlays[index])
 #define VEHICLE_DEFINITION_GET(vehicle) ((s_vehicle_tag_definition *)g_tag_instances[(vehicle)->definition_index & k_tag_index_mask].bytes)
 
@@ -791,7 +795,7 @@ bool __stdcall vehicle_create(long vehicle_index, void const *placement, long ou
 	{
 		vehicle->squad_index = NONE;
 		vehicle->next_squad_vehicle_index = NONE;
-		vehicle->starting_location_name = 0;
+		vehicle->starting_location_name = _string_id_none;
 		vehicle->script_reserved_seats = 0;
 		vehicle->actor_reserved_seats = 0;
 		vehicle_on_physics_detached(vehicle_index);
@@ -1550,15 +1554,16 @@ bool __stdcall vehicle_on_simulation_tick(long vehicle_index)
 	}
 
 	// Advance the action and animation channels, then clear the ground hit but keep the cached sector.
-	long names[k_animation_request_words];
+	// The first two words keep the current mode and set. The last leaves both allow_idle and crouched false.
+	long animation_request[k_animation_request_words];
 
-	memset(names, 0, sizeof(names));
-	names[0] = _string_id_current;
-	names[1] = _string_id_current;
+	memset(animation_request, 0, sizeof(animation_request));
+	animation_request[0] = _string_id_current;
+	animation_request[1] = _string_id_current;
 
 	bool result = unit_action_advance_active_requests(vehicle_index);
 
-	result |= unit_animation_advance_channels(vehicle_index, names);
+	result |= unit_animation_advance_channels(vehicle_index, animation_request);
 	vehicle->ground_surface_index = NONE;
 	vehicle->unused_ground_index = NONE;
 	vehicle->ground_object_index = NONE;
@@ -1568,7 +1573,8 @@ bool __stdcall vehicle_on_simulation_tick(long vehicle_index)
 	return result;
 }
 
-/* Sets the ground material of all sixteen contacts to none. Returns state to match the original's code. */
+/* Sets the ground material of all sixteen contacts to none and returns state.
+   The caller ignores the return value, which matches the original's code. */
 // @retail 0xf06c0
 s_vehicle_physics_state *vehicle_clear_contact_materials(s_vehicle_physics_state *state)
 {
@@ -2238,9 +2244,9 @@ void __stdcall vehicle_update_engine(long vehicle_index, real throttle_input, sh
 		real gear_ratio = vehicle_get_gear_ratio(vehicle->gear, vehicle_index);
 		real engine;
 
-		if (definition->maximum_angular_velocity * -0.5f > vehicle->engine_angular_velocity)
+		if (definition->maximum_angular_velocity * k_engine_load_speed_lower_limit > vehicle->engine_angular_velocity)
 		{
-			engine = definition->maximum_angular_velocity * -0.5f;
+			engine = definition->maximum_angular_velocity * k_engine_load_speed_lower_limit;
 		}
 		else if (vehicle->engine_angular_velocity > definition->maximum_angular_velocity * k_engine_load_speed_limit)
 		{
@@ -2857,7 +2863,8 @@ void __stdcall vehicle_update_skating_physics(long vehicle_index, s_vehicle_phys
 			local.k = 0.0f;
 
 			bool pushing = vehicle->throttle != 0.0f || vehicle->steering != 0.0f;
-			/* with idle controls the push goes against the speed that is left */
+			/* With idle controls, local opposes the remaining velocity. Use the direction
+			   of that velocity to choose the forward and sideways deceleration limits. */
 			real push_angle = pushing ? (real)atan2(desired.j, desired.i) : (real)atan2(-local.j, -local.i);
 			real push_forward = (real)fabs(vehicle_angle_fraction(push_angle));
 			/* a variable of its own to match the original's code */
@@ -3167,7 +3174,7 @@ bool __stdcall vehicle_build_trick_orientation(long vehicle_index, matrix3x3 *fa
 {
 	s_vehicle *vehicle = VEHICLE_GET(vehicle_index);
 	real fraction = vehicle_get_trick_progress(vehicle_index);
-	bool performing_trick = fraction > 0.0f;
+	bool has_trick_orientation = fraction > 0.0f;
 
 	// The projection removes any bank from the driver's starting orientation.
 	facing->forward = vehicle->facing_goal;
@@ -3182,7 +3189,7 @@ bool __stdcall vehicle_build_trick_orientation(long vehicle_index, matrix3x3 *fa
 		facing->up = *g_real_math_forward3d;
 	}
 	cross3f_staged(&facing->up, &facing->forward, &facing->left);
-	if (performing_trick)
+	if (has_trick_orientation)
 	{
 		// The roll sweeps 348.75 degrees from an offset of 11.25 degrees opposite the roll.
 		real const lead_angle = k_roll_lead_angle;
@@ -3223,7 +3230,7 @@ build_left:
 	{
 		*result = state->matrix.rotation;
 	}
-	return performing_trick;
+	return has_trick_orientation;
 }
 
 void __stdcall vehicle_emit_engine_wash(long vehicle_index);
@@ -3297,9 +3304,10 @@ bool __stdcall vehicle_set_seat_reservation(long vehicle_index, long seat_index,
 	return result;
 }
 
-/* Returns whether the wheel brakes are on. Opposing the motion with the throttle can engage them for up to half a
-   second.
-   The brake button keeps them engaged beyond that. Releasing both inputs clears the timer. */
+/* Returns true if the wheel brakes are on. Opposing the motion with the throttle can engage them
+   for up to half a second. The brake button keeps them engaged beyond that.
+   With the button released, vehicle_update_brake_timer clears the timer unless the throttle
+   opposes the motion and the vehicle moves faster than one unit per second. */
 // @retail 0xf5d70
 bool vehicle_is_braking(long vehicle_index)
 {
@@ -3385,7 +3393,8 @@ void vehicle_update_ground_effects(long vehicle_index)
 }
 
 /* Starts engine wash effects where rays from the vehicle's wash markers hit a surface.
-   Lift speed sets the ray length for primary markers and turn rate fraction for secondary markers.
+   Lift speed sets the ray length for primary markers. Secondary markers use the stored turn rate
+   fraction. It starts at zero and only flight updates it from angular speed.
    Negative lengths reverse the rays. The effect fades as the hit approaches the end of the ray. */
 // @retail 0xf6060
 void __stdcall vehicle_emit_engine_wash(long vehicle_index)
@@ -3654,8 +3663,11 @@ bool __stdcall vehicle_update_suspension(long vehicle_index, bool stagger_and_sm
 							}
 						}
 
-						// Compression falls from full at compression_depth to zero at extension_depth.
-						// A miss counts as full compression only if the ray starts in solid space.
+				// The query clamps both ends of the ray to its bounds. Use the hit fraction along
+				// that segment with the original extension depth to estimate the distance.
+				// Compression falls from full at compression_depth to zero at extension_depth
+				// using that estimate. A miss counts as full compression only if the ray starts
+				// in solid space.
 						if (query_volume && query_volume->havok_bounded_ray_find_nearest(&ray, NONE))
 						{
 							real extension_past_compression = ray.t * extension_depth - compression_depth;
@@ -4170,7 +4182,7 @@ bool __stdcall vehicle_find_wreck_pending_damage(long *vehicle_index)
 
 						for (j = 0; j < region_count; j++)
 						{
-							if ((regions[j].pending & k_pending_damage_ticks_mask) > 0)
+							if (regions[j].pending_ticks > 0)
 							{
 								*vehicle_index = iterator.iterator.object_index;
 								return true;
@@ -4285,10 +4297,11 @@ void __stdcall vehicle_update_flight_physics(long vehicle_index, s_vehicle_physi
 			vehicle_start_trick(vehicle_index, trick);
 	}
 
-	// Sample the trick before advancing its clock.
+	// The orientation uses the trick clock before it advances. On the first tick the trick is running
+	// but the pilot's aim still supplies the target orientation.
 	matrix3x3 facing;
 	matrix3x3 trick_orientation;
-	bool performing_trick = vehicle_build_trick_orientation(vehicle_index, &facing, state, &trick_orientation);
+	bool has_trick_orientation = vehicle_build_trick_orientation(vehicle_index, &facing, state, &trick_orientation);
 	vehicle->trick_ticks = (byte)MIN(vehicle->trick_ticks + 1, (long)k_vehicle_counter_before_none);
 
 	s_vehicle_tag_definition const *definition = VEHICLE_DEFINITION_GET(vehicle);
@@ -4316,7 +4329,7 @@ void __stdcall vehicle_update_flight_physics(long vehicle_index, s_vehicle_physi
 	target.k = forward->k * speed_target;
 
 	real fraction;
-	if (TEST_FIELD_BIT(VEHICLE_DRIVING_FLAGS(vehicle->driving_flags)->is_boosting) && !performing_trick &&
+	if (TEST_FIELD_BIT(VEHICLE_DRIVING_FLAGS(vehicle->driving_flags)->is_boosting) && !has_trick_orientation &&
 		!TEST_FIELD_BIT(VEHICLE_DRIVING_FLAGS(vehicle->driving_flags)->is_braking))
 		fraction = 1.0f;
 	else if (vehicle->controls.speed > 0.0f)
@@ -4401,7 +4414,7 @@ void __stdcall vehicle_update_flight_physics(long vehicle_index, s_vehicle_physi
 		horizontal_speed)) - g_vehicle_flight_lift_min_speed;
 	lift = MIN(MAX(0.0f, lift), g_vehicle_flight_lift_max_speed) / (g_vehicle_flight_lift_max_speed - g_vehicle_flight_lift_min_speed);
 	lift = PIN(lift, 0.0f, 1.0f);
-	if (vehicle->controls.speed == 0.0f && !performing_trick)
+	if (vehicle->controls.speed == 0.0f && !has_trick_orientation)
 		lift = lift * (1.0f - PIN(linear_velocity.k, 0.0f, 1.0f) * k_flight_idle_lift_reduction);
 	lift = PIN(lift, 0.0f, 1.0f);
 	lift *= definition->physics.lift;
@@ -4411,15 +4424,17 @@ void __stdcall vehicle_update_flight_physics(long vehicle_index, s_vehicle_physi
 	vector3f_scale(&acceleration, state->mass * vehicle->driver_power, &force);
 
 	// Build the target orientation from the trick or the pilot's aim.
+	// The model uses maximum_turn_rate to normalize measured spin. The steering calculation
+	// uses a separate copy, turn_rate_limit, to scale the angle still to turn.
 	real maximum_turn_rate = definition->maximum_turn_rate * k_radians_per_degree;
-	real turn_rate = definition->maximum_turn_rate * k_radians_per_degree;
+	real turn_rate_limit = definition->maximum_turn_rate * k_radians_per_degree;
 	matrix3x3 current;
 	current.forward = vehicle->forward;
 	cross3f_staged(&vehicle->up, &vehicle->forward, &current.left);
 	current.up = vehicle->up;
 
 	matrix3x3 desired;
-	if (performing_trick)
+	if (has_trick_orientation)
 	{
 		desired = trick_orientation;
 	}
@@ -4436,7 +4451,7 @@ void __stdcall vehicle_update_flight_physics(long vehicle_index, s_vehicle_physi
 	}
 
 	// Bank with both turn and slide unless the vehicle is looping.
-	if (!performing_trick || vehicle->trick != _vehicle_loop)
+	if (!has_trick_orientation || vehicle->trick != _vehicle_loop)
 	{
 		real maximum_bank = definition->steering_angles.lo * k_radians_per_degree;
 		real speed_ratio = k_vehicle_limit_epsilon > definition->speed.maximum
@@ -4481,7 +4496,7 @@ void __stdcall vehicle_update_flight_physics(long vehicle_index, s_vehicle_physi
 		angle = g_vector_full_turn_radians - angle;
 	}
 
-	real rate = angle * turn_rate * k_flight_turn_scale;
+	real rate = angle * turn_rate_limit * k_flight_turn_scale;
 	vector3f spin;
 	vector3f_scale(&axis, rate, &spin);
 	vector3d_from_points3d(&vehicle->angular_velocity.xyz, &spin.xyz, &spin);

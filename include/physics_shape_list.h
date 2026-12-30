@@ -61,7 +61,8 @@ public:
 	/* Copies the list's user value and writes one shape and filter per child. */
 	void havok_shape_list_export_entries(s_havok_shape_list_info *lists) const;
 
-	/* Retains each nonnull shape. A missing filter array gives it a null filter.
+	/* Builds the list by pairing each nonnull shape with the filter at the same index.
+	   The list retains each nonnull shape. A missing filter array gives it a null filter.
 	   A null shape still counts but leaves the corresponding entry untouched. */
 	void havok_shape_list_set_children(
 		c_havok_referenced_object **shapes, long child_count, c_havok_referenced_object **filters);
@@ -125,7 +126,8 @@ public:
 	{
 		return list().c_havok_shape_collection::havok_collection_get_maximum_projection(&direction);
 	}
-	/* Returns a nonzero result if the ray hits any child that its filter accepts.
+	/* Returns a nonzero result if the ray hits any child accepted by the ray's filter.
+	   Without a filter, the ray tests every child.
 	   cast_ray visits every accepted child and records the last key that reports a hit.
 	   collect_hit passes the collector to every accepted child.
 	   Both queries require a nonempty list because they start at child zero. */

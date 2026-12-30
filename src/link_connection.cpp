@@ -226,8 +226,10 @@ void link_connection_reset_timer(s_link_connection *connection, long index)
 	connection->timers[index].counter = g_main_time_last_frame_vblank_count;
 }
 
-/* Returns the bytes still outstanding, which the observer uses to limit bursts. A packet leaves this total
-   when the acknowledgement stream reports its outcome in send order. */
+/* Returns the number of outstanding bytes, which the observer uses to limit bursts.
+   A packet leaves this total when the acknowledgement stream reports its outcome in send order.
+   This and the next two counts return zero unless the connection is established and has an
+   acknowledgement stream. */
 // @retail 0x88fd0
 long link_connection_get_reliable_bytes(s_link_connection *connection)
 {
@@ -273,6 +275,7 @@ long link_connection_get_reliable_window(s_link_connection *connection)
 }
 
 /* Returns the free space in the outgoing fragment window in bytes.
+   Returns zero if the connection is not established or has no message stream.
    Each free slot in the message stream's 512-slot window contributes 32 bytes.
    The checksum and message header also take up space in these slots. */
 // @retail 0x89070
@@ -552,10 +555,11 @@ void link_connection_update_acknowledgement_stream(s_link_connection *connection
 
 		long packet_sequence;
 		long size;
-		long round_trip_time;
+		// Milliseconds from sending until acknowledgement or loss.
+		long elapsed_time;
 		long event;
-		for (event = stream->get_next_event(&packet_sequence, &size, &round_trip_time); event != _packet_event_none;
-			event = stream->get_next_event(&packet_sequence, &size, &round_trip_time))
+		for (event = stream->get_next_event(&packet_sequence, &size, &elapsed_time); event != _packet_event_none;
+			event = stream->get_next_event(&packet_sequence, &size, &elapsed_time))
 		{
 			if (event == _packet_event_delivered_early || event == _packet_event_delivered)
 			{
@@ -564,7 +568,7 @@ void link_connection_update_acknowledgement_stream(s_link_connection *connection
 				if (connection->state == _link_connection_state_establishing)
 					connection->state = _link_connection_state_established;
 				if (connection->owner)
-					connection->owner->packet_acknowledged(connection->id, size, round_trip_time);
+					connection->owner->packet_acknowledged(connection->id, size, elapsed_time);
 			}
 
 			// An early notification leaves the packet in the window until its turn.
@@ -596,7 +600,7 @@ void link_connection_update_acknowledgement_stream(s_link_connection *connection
 							g_network_configuration.late_message_padding_time;
 						if (scaled_limit > late_threshold)
 							late_threshold = scaled_limit;
-						if (round_trip_time >= late_threshold)
+						if (elapsed_time >= late_threshold)
 							late = true;
 					}
 					else

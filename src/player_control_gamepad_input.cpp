@@ -188,7 +188,8 @@ void __stdcall player_control_read_gamepad(long controller_index, long user_inde
 			(!g_game_time_globals->active || !g_game_time_globals->is_paused))
 		{
 			/* Scale diagonal input so a full diagonal reaches full deflection on both axes.
-			   The response curves give the yaw and pitch rates. */
+			   The response curve gives a multiplier for each axis's base turn rate.
+			   The hold timer then determines how much to increase that rate. */
 			real pitch_magnitude = (real)fabs(mapped_input.look_pitch);
 			real yaw_magnitude = (real)fabs(mapped_input.look_yaw);
 			real diagonal_scale;
@@ -330,12 +331,12 @@ void __stdcall player_control_read_gamepad(long controller_index, long user_inde
 
 		/* Several actions can share a button. The masks block them separately.
 		   A blocked action keeps its frame count and hold time at zero. */
-		word buttons_awaiting_release = control_state->blocked_until_release & control_state->blocked_buttons;
-		if (buttons_awaiting_release)
+		word actions_awaiting_release = control_state->blocked_until_release & control_state->blocked_buttons;
+		if (actions_awaiting_release)
 		{
 			for (long action_index = 0; action_index < (long)k_gamepad_action_count; ++action_index)
 			{
-				if ((buttons_awaiting_release & (1 << action_index)) && !mapped_input.button_frame_count[action_index])
+				if ((actions_awaiting_release & (1 << action_index)) && !mapped_input.button_frame_count[action_index])
 				{
 					control_state->blocked_buttons &= ~(1 << action_index);
 					control_state->blocked_until_release &= ~(1 << action_index);

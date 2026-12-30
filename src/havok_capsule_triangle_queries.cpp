@@ -62,7 +62,8 @@ inline __m128 havok_capsule_triangle_place_point(c_query_transform const *frame,
 	return _mm_add_ps(_mm_add_ps(x, y), z);
 }
 
-// A moving body supplies two positions. A placed query uses the same space for its bounds.
+// A moving body supplies its previous and current positions and a coordinate frame.
+// The contact search uses the frame to put the capsule ends and triangle corners in world space.
 struct s_havok_capsule_triangle_placement
 {
 	__m128 previous_position;
@@ -183,9 +184,10 @@ struct s_havok_capsule_triangle_vector
 	}
 };
 
-// The segment search reads the same point and normal at the same stride through
-// s_havok_capsule_segment_contact. The fourth term of the point holds the separation.
-// The search leaves the ID unset.
+// The segment search uses s_havok_capsule_segment_contact to read and write these slots.
+// Both records have the same stride. The fourth term of the point holds the separation
+// limit. A closer contact replaces the point, separation and normal. The search leaves
+// the ID unset.
 struct s_havok_capsule_triangle_candidate
 {
 	s_havok_capsule_triangle_vector point;

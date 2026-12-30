@@ -80,10 +80,12 @@ void __fastcall player_slot_set_presence(
    file index. Only the preferences store NONE. */
 void __fastcall player_slots_set_campaign_level(long map_id);
 
-/* Notes in the slot's profile that it holds a saved campaign game, if the profile has a file index. */
+/* Sets the saved campaign flag if the profile has a file index.
+   The caller can set it before the campaign save finishes. */
 void __fastcall player_slot_mark_campaign_saved(long index);
 
-/* Tells whether the slot's profile notes a saved campaign game. Returns false without a file index. */
+/* Returns true if the profile has a file index and its saved campaign flag is set.
+   This does not establish that the save has finished. */
 bool __fastcall player_slot_has_saved_campaign(long index);
 
 /* Writes the furthest known campaign level to best_map_id and its difficulty to best_difficulty.
@@ -94,9 +96,10 @@ void __fastcall player_slot_get_furthest_level(long index, long *best_map_id, lo
 /* Returns the furthest campaign level among signed-in profiles with file indices, or NONE. */
 long __fastcall player_slots_get_furthest_level(void);
 
-/* Opens the screen where the player chooses a profile, or a dialog when online play is required and the
-   network is not running. An online choice can lead to account selection or a passcode prompt.
-   If transport has stopped by then, the screen closes without signing in. */
+/* Opens the screen where the player chooses a profile. If the window manager requires online play
+   and the network is down, it shows a warning instead. Set online to request online sign-in after
+   profile selection. This can lead to account selection or a passcode prompt. If the network has
+   stopped by then, the screen closes without signing in. */
 void __fastcall player_slot_open_profile_screen(long controller, bool online);
 
 /* Loads the saved profile and opens the account picker if already logged on or if the network is running

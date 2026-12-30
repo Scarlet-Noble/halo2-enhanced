@@ -108,7 +108,8 @@ void saved_game_file_read(s_file_location *file, void *buffer, dword size, bool 
 void saved_game_file_write(s_file_location *file, void *buffer, dword size, bool non_roamable,
 	s_saved_game_file_task *task);
 
-// Copies a string of any length, always ends the copy with a zero and returns it. size counts the zero.
+// Copies the string into destination and returns destination. Truncates the string to fit and always ends
+// the copy with a zero. size counts the zero and must be at least one.
 inline char *string_copy_bounded(char *destination, const char *source, dword size)
 {
 	strncpy(destination, source, size);
@@ -339,8 +340,9 @@ __forceinline bool saved_game_file_create_directory(const s_saved_game_file *fil
 	return XCreateSaveGame(root, name, CREATE_NEW, k_saved_game_no_flags, path, k_saved_game_path_capacity) == ERROR_SUCCESS;
 }
 
-// Returns true if it creates the new directory and reserves space for the main save.
-// On success it records the directory in the file's location before the worker copies the auxiliary file.
+// Returns true if it creates the new directory and reserves space for the main save's data.
+// The reservation excludes the signature. On success it records the directory in the file's location
+// before the worker copies the auxiliary file.
 // @retail 0x2ad020
 bool saved_game_file_copy_create(s_saved_game_file *file)
 {

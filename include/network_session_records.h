@@ -297,9 +297,10 @@ struct s_session_parameters
 	long downstream_bandwidth;      /* probe result in bits per second, zero before a result */
 	long estimated_bandwidth;       /* upload in bits per second, zero before the first report, NONE if unknown */
 	long address_translation_mode;  /* e_online_nat_type */
-	/* The mask includes this machine and each peer with a probe result. The next three values
-	   give the minimum, trimmed mean and maximum of the peers' median round-trip times.
-	   Each median is clamped to 50 through k_member_latency_maximum milliseconds. */
+	/* The mask includes this machine and each remote member with a probe result.
+	   The next three values give the minimum, trimmed mean and maximum of the remote
+	   members' median round-trip times. Each median is clamped to 50 through
+	   k_member_latency_maximum milliseconds. */
 	byte member_latency[k_member_latency_word_count * sizeof(long)];
 	long hopper_map_status[k_matchmaking_hopper_count]; /* one e_hopper_map_status per playlist */
 	long online_round_status;                           /* e_online_round_status for the session's round key */
@@ -601,7 +602,8 @@ CHECK_OFFSET(s_session_peer_map, reachable_mask, 0xb8);
 
 /* The session keeps one of the following records at a time. Times use the network clock in milliseconds. */
 
-/* A joining machine repeats the same request until the host answers. */
+/* A joining machine repeats the same request while it waits for the host's first roster and settings.
+   It needs both to finish joining. The connection and the wait for updates have separate time limits. */
 struct s_network_session_joining_data
 {
 	long host_channel_index;
@@ -706,7 +708,9 @@ CHECK_SIZE(s_session_refused_player, 0xd);
 class c_network_game_session : public c_network_channel_owner
 {
 public:
-	/* Both tests return true if the live session accepts the channel.
+	/* accepts_channel returns true if the observer should send a packet to keep an idle channel open.
+	   channel_is_trusted returns true if the channel qualifies for a target packet rate and extra
+	   traffic during a bandwidth probe. Both tests require a live session.
 	   A peer accepts only the host's channel. The host accepts any member's channel. */
 	bool accepts_channel(long channel_index);
 	bool channel_is_trusted(long channel_index);
@@ -716,9 +720,9 @@ public:
 	   A departing peer cannot retry even with force set. */
 	bool channel_may_retry_connection(long channel_index, bool force);
 
-	/* Handle a channel opening or closing. A peer announces itself when its channel to the host opens.
-	   On loss, the host clears the peer's saved versions. A peer losing the host resets refusals
-	   and clock requests. The function ignores local_sequence. */
+	/* Handle a channel opening or closing. In a live session, a peer announces itself when
+	   its channel to the host opens. On loss, the host clears the peer's saved versions.
+	   A peer losing the host resets refusals and clock requests. The function ignores local_sequence. */
 	void channel_connection_changed(long channel_index, long local_sequence, bool connected);
 
 	/* Return the index of the member that uses this channel, or NONE if no member does.
@@ -950,9 +954,10 @@ inline void network_session_leave(c_network_game_session *session, bool immediat
 	session->leave(immediately);
 }
 
-/* Both functions return true when the leader of a live session acts on a request to pass leadership
-   to another member or boot that member. A peer requests the change from the host.
-   Both return false for a missing member or the leader's own machine.
+/* Request a transfer of leadership or the removal of a member and return true if this machine
+   leads a live session and names another member. Both functions return false for a missing
+   member or the leader's own machine. A peer sends the request to the host if it has a channel.
+   It still returns true without one.
    Delegating leadership leaves the host in place. A handoff or disband can prevent removal
    even when the boot request returns true. */
 bool __stdcall network_session_delegate_leader(
@@ -960,29 +965,35 @@ bool __stdcall network_session_delegate_leader(
 bool __stdcall network_session_boot_machine(
 	c_network_game_session *session, const s_session_member_identity *identity);
 
-/* These six functions request changes to session settings and return true if this machine
-   leads a live session. Other calls return false. A leader who hosts the session applies
-   the change directly. A peer returns true even if it has no channel to send the request. */
+/* The next six functions request changes to session settings. Only the leader of a live
+   session can make a request. Other calls return false. A leader who hosts the session
+   applies the change directly. A peer returns true even if it has no channel to send the request. */
 
-/* Choose between a campaign or custom game and matchmaking (e_party_purpose). */
+/* Request a party purpose and return true if this machine leads a live session.
+   Choose between a campaign or custom game and matchmaking (e_party_purpose). */
 bool network_session_parameters_set_lobby_mode(c_network_game_session *session, long lobby_mode);
 
-/* Ask to end the current game. The host clears the request before the next game. */
+/* Ask to end the current game and return true if this machine leads a live session.
+   The host clears the request before the next game. */
 bool network_session_parameters_request_end(c_network_game_session *session);
 
-/* Select the map by campaign ID, map ID and scenario path.
+/* Request a map selection and return true if this machine leads a live session.
+   Supply the campaign ID, map ID and scenario path.
    The copy truncates the path to leave room for a terminator. */
 bool network_session_parameters_set_map_selection(
 	c_network_game_session *session, long campaign_id, long map_id, const char *scenario_path);
 
-/* Tell the other members whether the leader is editing settings.
-   The function reads only the first byte of leader_edits. */
+/* Request an update to the leader's editing status and return true if this machine leads a live session.
+   The first byte of leader_edits tells the other members whether the leader is editing settings.
+   The function reads only that byte. */
 bool network_session_parameters_set_leader_editing_flags(c_network_game_session *session, const byte *leader_edits);
 
-/* Set the campaign difficulty. Values from 0 to 3 select campaign. NONE selects multiplayer. */
+/* Request a campaign difficulty and return true if this machine leads a live session.
+   Values from 0 to 3 select campaign. NONE selects multiplayer. */
 bool network_session_parameters_set_campaign_difficulty(c_network_game_session *session, short difficulty);
 
-/* Set who can join (e_network_session_privacy). */
+/* Request a change to who can join and return true if this machine leads a live session.
+   Supply an e_network_session_privacy value. */
 bool network_session_parameters_set_privacy(c_network_game_session *session, long privacy);
 
 /* Stops the countdown and returns true if this machine hosts a live session,

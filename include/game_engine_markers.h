@@ -73,7 +73,9 @@ struct s_slot_table
 	long warning_ticks[k_variant_player_limit];  /* must pass this tick to repeat a blocked action warning */
 	long defending_team;  /* rotates between rounds in single-defender games */
 	byte unknown1f8[4];
-	bool can_extend_round;  /* a carried, contested or planted item can keep play going */
+	bool can_extend_round;  /* A carried item or a planted bomb can keep play going.
+	                           So can a player whose team can carry the item if the player is
+	                           within pickup range, even when the item is at home. */
 	byte unknown1fd[3];
 	long overtime_ticks;  /* extra time remaining */
 	word is_drop_event_suppressed;  /* set during a return or plant */
@@ -119,7 +121,7 @@ class c_game_engine_markers : public c_game_engine
 {
 public:
 	virtual long get_type();
-	/* Finds the spawn and goal markers and clears the item timers. Always returns true. */
+	/* Finds the spawn and goal markers, clears the item timers and always returns true. */
 	virtual bool initialize_for_map();
 	/* Returns true if the base has a spawn marker or a first goal marker. */
 	virtual bool can_use_base(long base_index);
@@ -128,7 +130,8 @@ public:
 	/* Creates the objectives on the host or in a local game. In a game with one defending team,
 	   it chooses that team first. */
 	virtual void on_game_started();
-	/* Assault draws rings at opposing goals for teams with a bomb or a shared neutral bomb. */
+	/* Draws rings at opposing teams' goals in Assault. The player's team must have a bomb
+	   unless the game uses a neutral bomb. Only teams with players get rings. */
 	virtual void draw_objective_markers(long player_index);
 	/* Shows scoring goals to carriers and teammates in the same vehicle. Friendly carriers have an
 	   item icon on their marker. Otherwise enemy flags and friendly bombs show on the local user's
@@ -144,9 +147,12 @@ public:
 	   During play, NONE for either index skips the restrictions against picking up friendly flags,
 	   opposing bombs and planted bombs. Outside play the result is always false. */
 	virtual bool can_pick_up_objective(long player_index, long object_index);
-	/* Sends a friendly flag or an opposing bomb home when a player touches it away from home.
-	   If touch return is off, the player can receive a warning instead. Ignores neutral items. */
-	virtual void on_player_at_objective(long player_index, long objective_object_index);
+	/* Handles a player touching a friendly flag or an opposing bomb away from home.
+	   Touch return sends the item home. Returning a planted bomb detonates it and can
+	   score a point for the planter. Distributed clients leave returns to the host.
+	   The finish countdown disables returns. If touch return is off, the player can
+	   receive a warning instead. Ignores neutral items. */
+	virtual void on_player_at_objective(long player_index, long object_index);
 	/* Advances item timers and checks overtime. If the sole defending team has no players left,
 	   the round ends without a winner. Distributed clients only update HUD warnings. */
 	virtual void update();
@@ -170,7 +176,8 @@ public:
 	   or the overtime clock clears. */
 	virtual long get_round_ticks_remaining(long ticks, bool updates_overtime, bool allows_overtime);
 	/* Returns the first team to consider when assigning bases, normally the defender.
-	   The map can request the first playing team instead. */
+	   The map can request a search for the first team with players instead.
+	   The search checks teams 0 through 6 and returns NONE if none has players. */
 	virtual long get_first_team();
 	/* Records a carrier kill and awards a medal to the player who gets credit for it. */
 	virtual void on_player_kill(long killer, long victim, bool kill_uncredited, long award);
@@ -195,7 +202,8 @@ public:
 	   Removes duplicate and inactive items, creates missing items and marks carried
 	   or displaced items as away from home. */
 	virtual void on_authority_transfer();
-	/* Initializes a client update with no active timers or planters.
+	/* Initializes a client update for flags or bombs.
+	   Return timers, fuse timers and bomb planters start at NONE. Charge ticks start at zero.
 	   The caller must supply a full s_ctf_globals_update through the pointer to its
 	   shared settings. All three calls ignore state_size. */
 	virtual void initialize_mode_state(long state_size, s_engine_settings *update_address);

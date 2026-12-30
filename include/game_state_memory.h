@@ -57,14 +57,16 @@ struct s_game_state_globals
 	/* The flag stays set until the game releases storage. */
 	bool has_started_map; /* set at map start */
 	bool has_selected_save; /* a checkpoint has been selected, possibly still being written */
-	bool has_previous_save; /* the other slot was previously selected, even if its write failed */
+	bool has_previous_save; /* The other slot is eligible for a revert, even if its write failed.
+	                           Switching to the older checkpoint clears this flag. */
 	short slot; /* selected checkpoint, 0 or 1 */
 	short unknown6;
 	s_arena_header saved_headers[k_checkpoint_slot_count];
 	dword last_save_tick;
 	/* Counts consecutive revert countdowns that start less than eight game seconds after the save
-	   while both slots have been selected. The fifth selects the older checkpoint. A new save or
-	   a countdown that fails either condition resets the count. A failed write still counts as a selection. */
+	   while has_selected_save and has_previous_save are both set. The fifth selects the older
+	   checkpoint and retires the newer one. A new save or a countdown that fails either condition
+	   resets the count. A failed write still counts as a selection. */
 	short quick_revert_count;
 	byte *base_address;
 	long cpu_allocation_size; /* bytes reserved from the start */
@@ -123,9 +125,10 @@ void __fastcall game_state_write_next_copy(void);
 void __fastcall game_state_restore_selected_save(dword revert_flags);
 
 /* Reads the saved game for this profile file index. A compatible header resets the network session.
-   If the running game and saved BSP match after the switch, the game rebinds local players and writes
-   a checkpoint. The console does this even if the subsequent full read fails. The port requires a
-   successful full read before checking the header. */
+   If the running game's options match, the game switches to the saved part of the level (the structure BSP).
+   If the headers then match, the game rebinds local players and writes a checkpoint.
+   The console does this even if the full read fails. The port requires a successful full read
+   before checking the header. */
 void __fastcall game_state_load_from_profile(long profile_index);
 
 /* Restores a game from a core file. Appends .bin to name and looks in d:\core unless given an absolute

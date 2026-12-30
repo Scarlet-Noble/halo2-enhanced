@@ -1,7 +1,9 @@
 // @flags /O2 /Gr
-// The AI's swarms, each a chain of creatures under one actor's orders. Manages swarm storage and spawn
-// slots, links actors to swarms and their creatures, finds a swarm's target, passes what a creature was told to
-// do on to its object and removes creatures and swarms.
+// Manages the AI's swarms, each a chain of creatures under one actor's orders.
+// Links actors to swarms and their creatures, finds a swarm's target, passes each creature's orders
+// to its object and removes creatures and swarms. Also manages swarm storage and spawn slots.
+// An effect reserves a spawn slot to launch creatures from an object or a point in the world.
+// The slot is free when the event duration reaches zero or falls below it.
 // Start at swarm_leader_attach for the actor's link to the creatures. What the creatures do is decided in
 // swarm_behaviors.cpp and swarm_creature_steering.cpp.
 
@@ -84,8 +86,8 @@ inline s_object_ai_data *object_ai_data(s_handler_object_view *object)
 	return object->controller_type ? NULL : (s_object_ai_data *)((byte *)object + object->ai_offset);
 }
 
-// Steps to the next creature as swarm_creature_iterator_next does, inlined to match the original's code. The next
-// link is saved before the caller changes the creature.
+// Returns the next creature or NULL at the end, saving the next link before the caller changes the creature.
+// This version of swarm_creature_iterator_next is inlined to match the original's code.
 __forceinline s_handler_object_view *swarm_creature_iterator_step(s_ai_object_iterator *iterator)
 {
 	s_handler_object_view *object = NULL;
@@ -463,11 +465,11 @@ bool swarm_target_get_location(long target_index, short target_type, long *objec
 		case _swarm_target_type_prop:
 		{
 			s_prop_node_view *node = prop_node_get(target_index);
-			// The node already identifies the observation. The swarm view exposes all three sight coordinates.
-			s_swarm_prop_state *state = (s_swarm_prop_state *)prop_node_state(node);
+			// prop_node_state exposes only the sight height. The full observation supplies all three coordinates.
+			s_actor_object_observation *state = (s_actor_object_observation *)prop_node_state(node);
 			*object_index = node->object_index;
 			*position = state->position;
-			*aim_point = state->sight_point;
+			aim_point->xyz = state->sight_point;
 			result = true;
 			break;
 		}

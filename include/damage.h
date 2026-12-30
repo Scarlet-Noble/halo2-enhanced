@@ -23,7 +23,7 @@ enum
 	k_combat_restriction_no_firing = 1 << _unit_forbids_fire_bit
 };
 
-/* Event flags travel with the hit. An unscored kill also skips notification of the parent. */
+/* Event flags travel with the hit. An unscored outright kill also skips notification of the parent. */
 enum
 {
 	k_damage_blast = 0x1,
@@ -38,7 +38,7 @@ enum
 	k_damage_unscored = 1 << _damage_unscored_bit,
 	k_damage_collision = 0x100,
 	k_damage_passed_to_rider = 0x200,
-	k_damage_kill_option_11 = 0x800,
+	k_damage_team_change_kill = 0x800, /* Set on a team change. Its effect is unknown. */
 	k_damage_to_projectile_host = 0x1000,
 	k_damage_outside_blast = 0x2000
 };
@@ -223,10 +223,10 @@ struct s_damage_screen_response;
 
 /* Blast distances use world units and angles use radians. A positive player_radius sets the range
    of controller rumble, camera kick and camera shake and can extend the search. In a damage report,
-   the screen flash uses the damage scale. When a distributed client handles a blast locally,
-   it passes 1 for both the damage and feedback scales after the range and cover tests.
-   Each target gets its own event copy, so the single creature rule only stops subsequent hits
-   that share that copy. */
+   the screen flash uses the damage scale. After the range and cover tests, a distributed client
+   passes 1 for both the screen flash and player feedback scales. The host resolves the damage.
+   Each target in the blast search gets its own event copy, so the single creature rule only stops
+   subsequent hits that share that copy. */
 struct s_damage_definition
 {
 	real minimum_radius; /* start of blast falloff */
@@ -303,7 +303,8 @@ real __fastcall damage_get_armor_multiplier(long group_a, long group_b, long arm
 
 /* Sets both maxima from the model, or zero without damage info. Each non-null argument overrides
    its maximum. A positive maximum starts full, otherwise empty. */
-void __fastcall object_set_vitality_limits(long object_index, real *body_vitality, real *shield_vitality);
+void __fastcall object_set_vitality_limits(
+	long object_index, real *maximum_body_vitality, real *maximum_shield_vitality);
 
 /* Initializes an unowned hit in the loaded section of the level (BSP) with no material.
    Sets scale, feedback_scale and damage_multiplier to one. distance_scale starts at zero. */
@@ -324,8 +325,9 @@ void __stdcall object_get_damage_owner(long object_index, s_damage_owner *owner)
 void __fastcall object_mark_shield_depleted(long object_index);
 
 /* Marks body and shield depleted once. A distributed client receives the outcome from the host.
-   Other machines destroy flagged regions with the given owner and kill seated bipeds in a dying
-   vehicle. Pass true for stage_selected if an earlier stage of this hit has set the selection flag.
+   Other machines destroy flagged regions with the given owner and request an outright kill
+   for each seated biped in a dying vehicle. Protection against death can prevent the kill.
+   Pass true for stage_selected if an earlier stage of this hit has set the selection flag.
    A stage can require that flag or be skipped when it is set. With notify_parent, the last rider's
    death can also trigger a vehicle's deferred death. */
 void __stdcall object_mark_body_depleted(
@@ -347,11 +349,13 @@ short *__fastcall object_lookup_model_material(long object_index, long model_mat
 
 /* Requests an outright kill with the default kill tag. Protection against death can prevent the kill.
    Does nothing if the body is already depleted or the tag is missing. The owner can be null.
-   The game sets bit 11 on some unscored kills but does not test it here. */
+   The game sets bit 11 for an unscored kill when a player changes teams.
+   This function does not test the bit. Its effect is unknown. */
 void __fastcall damage_apply_default_kill(
-	long object_index, s_damage_owner const *owner, bool suppress_reaction, bool unscored, bool kill_option_11);
+	long object_index, s_damage_owner const *owner, bool suppress_reaction, bool unscored, bool team_change_kill);
 
-/* Records recent damage, applies impulses, scores deaths, triggers unit reactions and sends the report. */
+/* Records recent damage, applies impulses, scores deaths and triggers unit reactions.
+   Passes the report to the network code, which decides whether to send it. */
 void __fastcall damage_apply_aftermath(s_damage_report const *report, long object_index);
 
 /* Applies a hit to an object and delivers a damage report for each object it visits.

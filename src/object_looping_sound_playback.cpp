@@ -190,7 +190,8 @@ long sound_impulse_get_remaining_ticks(long tag_index, long duration_in_thirtiet
 	return remaining_ticks;
 }
 
-/* Fades out the sound with this tag that a slot plays, and frees the slot. */
+/* Requests a fade for the source in this tag's slot and frees the slot.
+   The fade routine receives the stored index even when it names a unit for animation. */
 // @retail 0x18a380
 void sound_impulse_slot_fade_and_release(long tag_index)
 {
@@ -234,11 +235,12 @@ void object_looping_sound_set_alternate(long datum_index, bool use_alternate)
 	}
 }
 
-// Tells whether the first path is longer than the second, for sorting sound paths by distance.
+// Returns 1 if the path to the first sound source is longer, 0 otherwise.
+// The sorter passes indices into the background sound or sound environment table.
 // @retail 0x18ae50
-long __stdcall sound_path_is_farther(long first_path, long second_path, real const *distances)
+long __stdcall sound_path_is_farther(long first_source_index, long second_source_index, real const *distances)
 {
-	if (distances[first_path] > distances[second_path])
+	if (distances[first_source_index] > distances[second_source_index])
 	{
 		return 1;
 	}
@@ -247,6 +249,8 @@ long __stdcall sound_path_is_farther(long first_path, long second_path, real con
 
 // Creates a silent loop and returns its index, or NONE if the tag is NONE or the pool is full.
 // On an object, a named function controls playback and scale at the attachment.
+// The scale selects playback settings such as pitch and gain. Zero selects the lower values
+// and one selects the upper values.
 // With no object the loop is ambient. The caller must set explicit control and the scale
 // before the first update.
 // @retail 0x188f90
@@ -517,8 +521,10 @@ PRIVATE inline long loop_update_owner(s_looping_sound_datum const *sound)
 	return sound->type == _object_looping_sound_on_object ? sound->source_index : NONE;
 }
 
-// Send the loop location and playback request to the sound system each update.
-// A stopped loop under explicit control is released when silent. An inaudible loop can skip its ending.
+// Starts, continues or ends a loop according to its named object function or an explicit stop request.
+// Sends the location with each playback request. A positional loop outside every listener's range
+// skips the request. An inaudible loop can skip its ending.
+// A stopped loop under explicit control is released when silent.
 // @retail 0x18a7b0
 void __stdcall object_looping_sound_update(long datum_index)
 {
@@ -587,6 +593,7 @@ void __stdcall object_looping_sound_update(long datum_index)
 			location.spatial_overrides.maximum_distance : definition->maximum_distance;
 
 		// Choose tracks and detail sounds independently of the source position.
+// Detail sounds play occasionally alongside the repeating tracks.
 		dword request_flags;
 		if (sound->flags & (1 << _object_looping_sound_alternate_bit))
 			request_flags = _looping_sound_request_alternate_flag;
@@ -628,7 +635,9 @@ void __stdcall object_looping_sound_update(long datum_index)
 					sound->playback_state = _object_looping_sound_started;
 				}
 
-				// A completed loop needs no further requests. Otherwise update its controller.
+				// Mark a completed loop silent and request a stop. Only explicitly controlled loops
+				// honor that request. Otherwise the object function can start the loop again.
+				// If playback continues, update its controller.
 				if (looping_sound_start_or_continue(sound->tag_index, play_flags, identifier, controller_owner_key,
 					&location, request, request_flags, 0.0f))
 				{

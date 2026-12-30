@@ -16,7 +16,7 @@ struct s_observer_command;
 struct s_camera_spectator_state
 {
 	point3f position; /* where it looks when there is nothing to watch */
-	point3f fall_position; /* Camera position at the last update, taken anew each time once the fall timer has run out. */
+	point3f fall_position; /* Once the fall timer runs out, each update with a biped saves the previous camera position here. */
 	real yaw; /* Yaw, pitch and field of view are in radians. */
 	real pitch;
 	real distance; /* Desired distance from the target in world units. */
@@ -26,7 +26,8 @@ struct s_camera_spectator_state
 	long target_player_index; /* Starts with the watcher. A failed search keeps the previous index. */
 	long target_object_index; /* A unit, scenery or NONE. */
 	real target_seconds; /* left until the next target */
-	byte fall_updates; /* Since a fatal fall was detected, capped at 0.33 seconds in game ticks. */
+	byte fall_updates; /* Camera updates since the fatal fall or kill volume flag first appears.
+	                      The limit is the number of game ticks in 0.33 seconds. */
 	char local_index;
 };
 

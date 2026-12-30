@@ -5,6 +5,7 @@
    transformed children and pairs of particular shapes.
    A query collector receives callbacks for hits. A collision update appends points to a shared list.
    Each body supplies a shape, a key identifying it in its parent, a placement and the parent itself.
+   The placement holds the previous and current centers of mass and the shape's world transform.
    Reversed queries return hits in the caller's order. */
 
 #ifndef HAVOK_AGENT_QUERIES_H
@@ -319,7 +320,8 @@ public:
 		void const *sphere_body, void const *box_body, void const *input, void *collector);
 };
 
-/* Report the smaller separation only if it is strictly below tolerance. Ties select the second contact. */
+/* Report the closer contact's point and normal if its separation is strictly below tolerance.
+   Ties select the second contact. */
 class c_havok_capsule_triangle_distance
 {
 public:

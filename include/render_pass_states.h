@@ -75,7 +75,7 @@ enum e_render_blend_mode
 	_blend_mode_subtract,  /* the target minus the drawn color */
 	_blend_mode_minimum,
 	_blend_mode_maximum,
-	_blend_mode_premultiplied_alpha,  /* the drawn color already holds its opacity */
+	_blend_mode_premultiplied_alpha,  /* the red, green and blue values are already multiplied by alpha */
 	_blend_mode_constant_color,
 	_blend_mode_inverse_constant_color,
 	_blend_mode_off,
@@ -141,7 +141,7 @@ struct s_light_shape_view
 		short kind_low;
 	};
 	real cone_width;  /* width at the light in world units */
-	real aspect;  /* height divided by width */
+	real aspect;  /* height divided by width before adjustment for the projected bitmap */
 	real cone_angle;  /* radians */
 	real near_distance;  /* multiplied by the frame's radius_scale to get the distances in cone_render */
 	real far_distance;
@@ -325,8 +325,9 @@ void __fastcall texture_stage_set_sampler_flags(short stage, byte flags);
 
 /* Requests a flat (two-dimensional) bitmap for a texture stage and returns true if the request yields no
    texture yet. In that case the sampler settings stay unchanged. Otherwise it sets them and returns false.
-   The index wraps at the bitmap count. A tag of NONE selects the round spot. For an explicit tag, an empty
-   group or a ready bitmap of a different type selects bitmap 1 of the default flat bitmap tag.
+   A nonnegative index wraps at the bitmap count. A tag of NONE selects the round spot.
+   For an explicit tag, use a nonnegative index. An empty group or a ready bitmap of a different
+   type selects bitmap 1 of the default flat bitmap tag.
    The round spot has no such fallback. Even a missing round spot sets the sampler and returns false. */
 bool __fastcall texture_stage_set_bitmap(long tag, short stage, short index, byte flags);
 

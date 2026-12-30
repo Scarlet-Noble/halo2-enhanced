@@ -61,8 +61,10 @@ void __fastcall sound_effect_set_request_routing(long tag_index, s_sound_effect_
 void __fastcall sound_playback_build_effects(
 	long tag_index, long handle, s_effect_inputs const *inputs, s_sound_playback_effects *effects);
 
-/* Builds the effect parameters of a standalone track from its platform playback handle. The buffer stays untouched if
-   the settings are missing or their first effect lacks a definition tag or overrides. */
+/* Builds the effect parameters of a standalone track from its platform playback handle.
+   The handle must not select settings from a sound tag. A standalone track has no sound tag to look up.
+   The buffer stays untouched if the settings are missing or their first effect lacks a definition tag
+   or overrides. */
 void __fastcall sound_platform_build_effect_buffer(
 	long handle, s_sound_effect_buffer *buffer, s_effect_inputs const *inputs);
 
@@ -117,8 +119,11 @@ struct s_voice_position_batch
 };
 
 /* Tests the paths from a listener to its sounds in the batch. For entries outside the camera's leaf, adds wall
-   obstruction and measures portal attenuation and door occlusion between clusters. Each far cluster gets the greatest
-   door occlusion among its doors. The batch stays unchanged without a camera in a known cluster. */
+   obstruction and measures portal attenuation and door occlusion between clusters.
+   For each cluster on the far side of a door, keeps the greatest occlusion among the doors that affect
+   this listener. A spatial sound gets zero door occlusion if the listener's cluster has no portal.
+   A non-spatial sound uses the cluster's door occlusion directly.
+   The batch stays unchanged without a camera in a known cluster. */
 void __stdcall sound_listener_test_voice_obstruction(long listener_index, s_voice_position_batch *batch);
 
 #endif

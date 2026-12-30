@@ -194,8 +194,10 @@ long c_unit_type::place_object(long data_size, s_entity_info *info, long *flags,
 	return unit_index;
 }
 
-// Returns the weapon definition index from the scenario's list, or NONE for a missing or invalid entry.
+// Returns the definition index at the received position in the scenario's list.
+// Returns NONE if the list is missing, the position is out of range or the stream specifies no weapon.
 // The stream carries the position in the list plus one in 9 bits. Zero means no weapon.
+// apply_fields_to_object checks that the definition names a weapon before replacing it.
 static __forceinline long unit_update_read_weapon_definition(s_bitstream *stream)
 {
 	long result = NONE;
@@ -392,7 +394,8 @@ static __forceinline void unit_update_write_checked(s_bitstream *stream, dword v
 	bitstream_write_number(stream, value, bits);
 }
 
-// Writes one bit if there is room for it. The position moves on either way.
+// Writes a flag if there is room for it. The buffer must start cleared because a false flag
+// leaves the bit untouched. The position advances even if there is no room.
 static __forceinline void stream_append_bit(s_bitstream *stream, bool value)
 {
 	if ((stream->size_in_bytes << k_bits_per_byte_shift) - stream->bit_position >= 1 && value)

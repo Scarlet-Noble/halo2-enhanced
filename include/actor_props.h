@@ -136,8 +136,9 @@ void __fastcall actor_announce_heard_prop(long prop_ref_index, long actor_index,
 void __fastcall actor_remember_prop(long prop_ref_index);
 
 /* Returns true if the actor can test its own perception of the prop.
-   Any type qualifies unless the clump currently perceives the prop. In that case only
-   enemies, player-controlled allies and player-controlled projectiles qualify. */
+   Any type qualifies unless the clump currently perceives the prop. In that case enemies
+   qualify, and allies and projectiles need the player control flag. The clump clears
+   that flag when it creates a prop for a projectile. */
 bool __fastcall prop_ref_can_test_perception(s_prop_datum *datum);
 
 /* Returns the actor's reference to a prop it has noticed, for an object or for the swarm the object
@@ -160,13 +161,17 @@ void __fastcall actor_yield_vehicle_seat(long player_index, long actor_index);
 
 /* Returns 0 for silence, including a deaf squad, or 2 or 3 for an audible sound.
    Gunfire and _prop_event_also_audible (2) score 3 unless the squad is deaf. Other sounds
-   use the listener's sight point, facing and location. A rider uses the vehicle's volume. */
+   use the listener's sight point, facing and location. If the source rides in a vehicle,
+   use the vehicle's volume. Pass the result of ai_rate_line_of_sight as perception_mode.
+   A blocked view reduces hearing range for these other sounds. */
 short __fastcall prop_rate_audibility(
 	long listener_index, long object_index, short event_type,
 	s_actor_perception_origin const *listener_sample, point3f const *sound_point,
 	s_location const *location, short perception_mode);
 
 /* Rates the prop from 0 (unseen) to 3 using its sight point and position.
+   Pass the result of ai_rate_line_of_sight as perception_mode. Full sight allows all
+   scores. Limited sight caps the score at 1. A blocked view gives 0.
    Blindness and low activity suppress sight. Only the sight point of observer_sample
    is used. Pass an s_prop_motion_sample as prop_motion_bytes. If you need to know
    whether the range test failed, clear a bool and pass its address in out_of_range. */
@@ -175,10 +180,12 @@ short __fastcall prop_rate_visibility(
 	s_actor_perception_origin const *observer_sample, byte *prop_motion_bytes, long out_of_range);
 
 /* Decide whether the actor can dive away from its current hazard.
-   Leave the decision unchanged for any other prop.
+   Leave the decision unchanged unless the prop reference matches the current hazard.
+   A unit hazard has no matching reference.
    An attached hazard prevents a dive and prompts line 0xae if the actor has a unit.
-   Hostile or unassigned hazards other than units and damaged vehicles use the character's
-   dive chance. All other unattached hazards allow a dive. */
+   For a matching unattached hazard, use the character's dive chance if the hazard
+   is hostile or unassigned and is neither a unit nor a damaged vehicle.
+   Otherwise allow the dive. */
 void __fastcall actor_set_dive_eligibility(long actor_index, long prop_ref_index);
 
 /* Refreshes the state of a prop from its object, at most once per tick, and reports whether it did.

@@ -65,8 +65,10 @@ real __fastcall point_to_segment_distance_squared(
 	point3f const *point, point3f const *segment_start, vector3f const *displacement);
 
 /* Returns 1 if the segments come within radius of each other, otherwise 0.
-   Exactly one radius counts except in the endpoint sphere tests. Those tests require
-   a start inside the sphere or entry before the far end. The vectors run from start to end.
+   The vectors run from start to end. If a closest point on either infinite line lies
+   beyond an end of its segment, the test centers a sphere of the given radius on that end.
+   The other segment must start inside the sphere or enter it before its far end.
+   Exactly one radius counts except in these sphere tests.
    If the squared length of the vectors' cross product is below 0.0001, the test uses averaged
    projections that can overestimate the separation. This can happen even for short segments
    at right angles. */
@@ -82,9 +84,10 @@ real __fastcall ray_get_sphere_entry(
 /* Returns true if the point is less than 0.01 from the triangle plane and its projection
    passes the triangle's area and edge tests. The projection drops the coordinate with
    the largest absolute component of the normal.
-   The projected triangle must have twice its area greater than 0.0001. The edge tests
-   allow an error of 0.0001 in twice the signed area of the triangle formed by an edge
-   and the projected point. The corresponding distance depends on the edge length.
+   Twice the projected triangle's area must exceed 0.0001. The edge tests measure the
+   error in twice the signed area formed by an edge and the projected point.
+   The error must be less than 0.0001 at edges AB and AC. Edge BC allows exactly
+   0.0001 as well. The corresponding distance depends on the edge length.
    Only a hit writes the projected point's weights for vertices B and C. */
 bool __fastcall point_is_on_triangle(
 	point3f const *point, point3f const *vertex_a, point3f const *vertex_b, point3f const *vertex_c,

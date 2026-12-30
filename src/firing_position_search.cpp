@@ -4,8 +4,10 @@
    Start at firing_position_search_with_fallback, which calls actor_find_firing_position
    in actor_firing_position_request.cpp. That function calls back here to prepare the request
    and collect candidates. The request, search and scoring context are views of the same storage.
-   Each candidate points to the start of its definition. Distance tests use the path point
-   there. Scoring reads the longer s_firing_position_source_record at the same address.
+   Each candidate points to the path point at the start of its definition. The search
+   converts that point to world coordinates for straight distance tests. Route searches
+   use the path point. Scoring reads the longer s_firing_position_source_record at the
+   same address.
    firing_position_is_suitable tests one position. squad_has_nearby_firing_position checks
    for a position near a given point. */
 
@@ -86,7 +88,7 @@ enum
 
 bool firing_position_candidate_initialize(s_reference reference, s_firing_position_candidate_view *entry);
 // Tests whether a fallback position survives the scoring rules.
-// This declaration keeps the fallback evaluation out of line in the single-position test.
+// This declaration keeps the fallback evaluation out of line in firing_position_search_with_fallback.
 __declspec(noinline) bool firing_position_evaluate_fallback(long actor_index, s_firing_position_search *search, s_firing_position_candidate_view *entry);
 bool firing_position_is_eligible(s_firing_position_request const *filter, long actor_index, s_actor_view *actor, s_reference reference);
 
@@ -153,8 +155,8 @@ PRIVATE __forceinline real point_distance_squared_ordered(point3f const *from, p
 }
 
 // Returns a firing position for the actor or g_firing_position_none if none works.
-// A reusable claim disables random fallback. If the search fails, the actor keeps that claim
-// unless evaluation rejects it. The search skips evaluation if entry is null or the claimed
+// A reusable claim disables random fallback. If the search fails, the function returns the claimed
+// position unless evaluation rejects it. The search skips evaluation if entry is null or the claimed
 // position cannot be resolved or initialized.
 // Selection reports any other claimant without changing ownership.
 // Reusing a claim sets other_claimant_index_out to NONE and leaves the path buffer invalid.

@@ -3,6 +3,7 @@
 // level), requests the resources of clusters, decides which lights to draw, prepares object models and draws decals.
 // Start at render_view_build_visibility for what the camera sees, visible_geometry_collect for the lists and
 // object_render_batch_prepare near the end for the models.
+// A decal is an image drawn on a surface, such as a mark left by a shot.
 // Locals named ..._reference hold the address of a parameter or another local.
 // Taking a parameter's address keeps it on the stack as in the original's code.
 
@@ -466,9 +467,11 @@ void __stdcall decals_draw_cluster(long cluster_index, short mask)
 	}
 }
 
-// Gives the value of a switch of the shader inputs, from the light or the material that is drawn. Switches 0 and
-// 1 are the number of times that the colors of the light were halved. Switch 6 tells whether the pass is for
-// the second color of the light and the light has one.
+// Returns a switch value that selects part of the pixel shader program. switch_index must be 0 through 7.
+// Switches 0 and 1 count how many times the renderer halves the light colors. Switches 2 and 3 come
+// from the light tag. Switches 4 and 5 give the secondary color mode and the material switch.
+// Switch 6 tests whether the light has an enabled second color and stage_mask includes its stage.
+// Switch 7 tests whether the light tag permits a second color.
 // @retail 0x34060
 long shader_external_index_get(long switch_index, dword stage_mask)
 {
@@ -985,8 +988,8 @@ bool render_model_choose_loaded_sections(long tag, byte const *wanted, signed ch
 // @retail 0x31590
 bool light_should_draw(long index, s_light_shape *shape)
 {
-	// enabled is always false, and the &= true below does nothing. Both stand to match the original's code.
-	volatile bool enabled = false;
+	// The volatile false and the redundant &= true below match the original's code.
+	volatile bool visible_when_view_mode_disallows_light = false;
 	bool result = false;
 	bool *result_reference = &result;
 	if (index != NONE && light_is_bright_enough(index))
@@ -1002,7 +1005,7 @@ bool light_should_draw(long index, s_light_shape *shape)
 				visible = false;
 		}
 		else
-			visible = enabled;
+			visible = visible_when_view_mode_disallows_light;
 		*result_reference &= visible;
 		*result_reference &= true;
 		*result_reference &= light->location.cluster_index != NONE ||
@@ -1047,7 +1050,7 @@ __declspec(noinline) void object_render_state_set_detail_level(long object_index
 // Selects loaded sections for the model's regions and returns true if it finds a usable detail level.
 // On success, level holds that detail level.
 // At the requested level a region can keep its previous permutation while the requested one loads.
-// If that fails, the function tries the level shown last without starting another read.
+// If that fails, the function tries the previous cached level without starting another read.
 // First-person models use the first permutation of every region.
 // Returns false if neither level can be drawn.
 // @retail 0x4c190
@@ -1167,14 +1170,14 @@ void object_render_batch_prepare(bool ignores_first_person, long query_mode, lon
 		// even if the cache or the choice of loaded sections gives them another level.
 		bool fallback;
 		signed char *sections = batch->sections[slot];
-		bool built = object_choose_loaded_detail_level(&batch->region_counts[slot], object_index,
+		bool has_usable_level = object_choose_loaded_detail_level(&batch->region_counts[slot], object_index,
 			batch->uses_first_person_models, batch->render_model_indices[slot],
 			&batch->detail_level, previous, sections, &fallback);
 		reuse &= !fallback;
 		bool level_changed = batch->detail_level != initial_level;
 		if (reuse && level_changed)
 			reuse = false;
-		if ((index > 0 && batch->detail_level != initial_level) || !built)
+		if ((index > 0 && batch->detail_level != initial_level) || !has_usable_level)
 		{
 			++failed;
 			continue;

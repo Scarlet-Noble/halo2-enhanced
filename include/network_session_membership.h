@@ -97,8 +97,9 @@ long __fastcall session_summary_find_party_by_clan(s_session_summary *summary, c
 /* Return the highest playlist level in this party, or NONE if no player has one. */
 long __fastcall session_summary_get_party_highest_level(s_session_summary *summary, long party_index);
 
-/* Returns the level at which a player is matched, or NONE if the level is unknown. For any playlist but the
-   first, the player's level can rise to the lowest level that can match the highest level in the same party. */
+/* Returns the level at which a player is matched, or NONE if the level is unknown.
+   A hopper is a matchmaking playlist. For every playlist except the first, the player's level can
+   rise to the lowest level that can match the highest level in the same party. */
 long __fastcall session_summary_get_adjusted_level(
 	s_session_summary *summary, long player_index, long hopper_index);
 
@@ -107,7 +108,8 @@ long __fastcall session_summary_get_adjusted_level(
    represents with a clear presence bit. */
 bool __fastcall session_summary_valid(const s_session_summary *summary);
 
-/* Return true if the summary adds the party and all its players and records the time of arrival.
+/* Return true if the summary adds the party and all its players. Record the network time
+   when the host adds the party to the summary.
    Return false and leave the summary unchanged if it lacks room or already lists the party or
    any of these players. */
 bool __fastcall session_summary_add_party(
