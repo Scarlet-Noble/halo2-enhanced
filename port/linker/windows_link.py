@@ -137,6 +137,8 @@ class WindowsLink:
         for key, names in sorted(here.items()):
             for mark, own in marked_names(windows_elf_name(name) for name in names):
                 for name in own:
+                    if name not in doubles and not self.link.whole_game:
+                        continue            # (a link of a part of the game: the file that has it is not among its files)
                     if name not in doubles or doubles[name][1] != key:
                         raise NotMade("%s marks %s as its own in place of the game's, and no game object defines that name" % (
                             self.files.source_of.get(os.path.basename(key), key), name))
