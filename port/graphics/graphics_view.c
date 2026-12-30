@@ -27,13 +27,18 @@ int port_view_degrees(void)
 	{
 		char const *v = getenv("HALO2_PORT_FIELD_OF_VIEW");
 		char path[1024];
+		char line[32], *end;
 		FILE *file;
-		int kept;
 		port_view_now = v && atoi(v) > 0 ? port_view_within(atoi(v)) : 0;
 		if (port_view_now && port_own_file(path, sizeof(path), "field_of_view.txt") && (file = fopen(path, "r")) != NULL)
 		{
-			if (fscanf(file, "%d", &kept) == 1)
-				port_view_now = port_view_within(kept);
+			/* (no fscanf: the host layer for Windows has none) */
+			if (fgets(line, sizeof(line), file))
+			{
+				long const kept = strtol(line, &end, 10);
+				if (end != line)
+					port_view_now = port_view_within((int)kept);
+			}
 			fclose(file);
 		}
 	}
