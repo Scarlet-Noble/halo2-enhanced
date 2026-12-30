@@ -126,7 +126,7 @@ s_bolt_light const g_bolt_lights[] =
 	{ "\\grunt", 0.75f, { 0.30f, 0.62f, 0.78f }, 'bipd', "body", k_function_alive, k_glow_flags | k_glow_casts_none, 0.6f },
 	{ "\\jackal", 1.0f, { 0.35f, 1.0f, 0.85f }, 'bipd', "shield_light", k_function_shield, k_glow_flags | k_glow_casts_none, 0.9f },
 	/* the burst of a shield: a part of its effect */
-	{ "\\elite_shield_depletion", 3.0f, { 0.47f, 0.73f, 1.0f }, 'effe', NULL, 0, k_glow_flags, 1.8f, 0.0f, 0.3f },
+	{ "\\elite_shield_depletion", 3.0f, { 0.47f, 0.73f, 1.0f }, 'effe', NULL, 0, k_glow_flags, 0.8f, 0.0f, 0.3f },
 	{ "\\characters\\jackal\\shield_depletion", 1.8f, { 0.60f, 1.0f, 0.75f }, 'effe', NULL, 0, k_glow_flags | k_glow_casts_none, 1.4f, 0.0f, 0.25f },
 };
 enum { k_bolt_lights = sizeof(g_bolt_lights) / sizeof(g_bolt_lights[0]), k_light_tag_size = 228, k_most_tags = 0x4000,
