@@ -101,6 +101,8 @@ double __cdecl strtod(const char *text, char **end);
 unsigned long __cdecl strtoul(const char *text, char **end, int base);
 long __cdecl strtol(const char *text, char **end, int base);
 int __cdecl atoi(const char *text);
+long __cdecl atol(const char *text);
+double __cdecl atof(const char *text);
 int __cdecl abs(int value);
 void __cdecl qsort(void *items, size_t count, size_t size, int(__cdecl *compare)(const void *, const void *));
 void __cdecl exit(int status);
@@ -687,7 +689,7 @@ double __cdecl ldexp(double x, int power);
 
 /* C99's that msvcrt.dll does not export on 32-bit Windows, built here on
    the ones above and on the compiler: most float forms go through double
-   (exact for floor, ceil, fmax and sqrt; within float's last digit for
+   (exact for floor, ceil, fmin, fmax and sqrt; within float's last digit for
    the others), lrint rounds in the current rounding mode (to nearest,
    ties to even, unless changed) with SSE2's conversion, and fmin and
    fmax give the other value when one is NaN */
@@ -721,6 +723,7 @@ static inline double port_host_log2(double x) { return log(x) * 1.44269504088896
 static inline float port_host_log2f(float x) { return (float)port_host_log2(x); }
 static inline double port_host_fmin(double x, double y) { return x != x ? y : y != y ? x : x < y ? x : y; }
 static inline double port_host_fmax(double x, double y) { return x != x ? y : y != y ? x : x > y ? x : y; }
+static inline float port_host_fminf(float x, float y) { return (float)port_host_fmin(x, y); }
 static inline float port_host_fmaxf(float x, float y) { return (float)port_host_fmax(x, y); }
 long port_host_lrint(double x);
 long port_host_lrintf(float x);
@@ -741,6 +744,7 @@ long port_host_lrintf(float x);
 #define log2f port_host_log2f
 #define fmin port_host_fmin
 #define fmax port_host_fmax
+#define fminf port_host_fminf
 #define fmaxf port_host_fmaxf
 #define lrint port_host_lrint
 #define lrintf port_host_lrintf
