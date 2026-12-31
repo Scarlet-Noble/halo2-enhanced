@@ -1,6 +1,7 @@
 """port/window/demo_test.py: the checks of demo.py, with stand-ins for the link and the game, so that the game is neither
 built nor run: its options and refusals, the way into the first level, which card draws, the sound's settings.
-test.py calls demo_checks."""
+test.py calls demo_checks. A check is (PASS or FAIL, "demo", what was checked). test.py counts them and prints those
+that fail."""
 
 import contextlib
 import io
@@ -14,13 +15,13 @@ import demo
 import demo_cards
 import demo_drives
 import demo_library
-from demo_library import EM_386, EM_X86_64
+from demo_library import EM_386, EM_X86_64, WINDOW_LIBRARY_NAME, WINDOW_LIBRARY_SETTING
 import demo_run
 import demo_sound
 from demo_log_test import demo_logs
 from demo_run_test import (demo_end, demo_kept_drives, demo_ways_out, demo_window_opens, demo_windows_folder,
-                           demo_windows_run, made_up_elf, said_line, WINDOW_LIBRARY_NAME, WINDOW_LIBRARY_SETTING)
-from test_tools import CLEARED, copy_demo, literal, OUT, ROOT, run, WINDOW
+                           demo_windows_run, dry_command, dummy_dry_run, made_up_elf, said_line)
+from test_tools import CLEARED, copy_demo, demo_check, literal, OUT, ROOT, run, WINDOW
 
 sys.path.insert(0, str(ROOT / "port"))
 import test_discs  # noqa: E402  (port/test_discs.py)
@@ -44,18 +45,9 @@ def demo_environment():
 
 
 def dry_taken(p):
-    """its line on what it takes out of the run's environment"""
+    """Return the line of a dry run's output that names what demo.py takes out of the run's environment.
+    Return an empty string if there is no such line."""
     return next((line for line in p.stdout.splitlines() if "taken out of the run's environment" in line), "")
-
-
-def dry_command(data):
-    """Build the demo command that prints its settings for this data folder."""
-    return [sys.executable, "port/window/demo.py", "--dry-run", "--data", str(data)]
-
-
-def dummy_dry_run(data):
-    """Build a dry-run command with a video driver that needs no display."""
-    return dry_command(data) + ["--driver", "dummy"]
 
 
 def demo_checks(log):
@@ -75,7 +67,7 @@ def demo_checks(log):
     p = run(dummy, log, env=dict(env, DISPLAY=":port-window-test-no-such-display"))
     lines = p.stdout.splitlines()
     fake = OUT / "demo-fake-tree"
-    checks += demo_controls(log, lines) + demo_dry_run(log, dummy, env, p) + demo_builds(log, data, env, p)
+    checks += demo_controls(log, lines) + demo_dry_run(log, dummy, env, p) + demo_builds(log, dry, dummy, env, p)
     checks += demo_options(log, dummy, env, lines) + demo_in_tree(log, env, data, lines, fake)
     checks += demo_level(log, env, data)
     checks += demo_end(log, env, data, fake)
@@ -146,7 +138,7 @@ def demo_dry_run(log, dry, env, p):
     return checks
 
 
-def demo_builds(log, data, env, p):
+def demo_builds(log, dry, dummy, env, p):
     """the one link command: how long the run goes on, and how the program is built"""
     checks = []
     command = said_line(p, "  command: ")
@@ -155,16 +147,16 @@ def demo_builds(log, data, env, p):
                    "shows nothing)"))
     # a player's own start has no limit of an hour (a game
     # would end there, in the middle of play); a dry run opens nothing
-    played = run(dry_command(data), log, env=dict(env, DISPLAY=":port-window-test-no-such-display"))
+    played = run(dry, log, env=dict(env, DISPLAY=":port-window-test-no-such-display"))
     command = said_line(played, "  command: ")
     checks.append(("PASS" if played.returncode == 0 and "--run 86400" in command else "FAIL", "demo",
                    "with a display and no --seconds the run goes on until the player ends it (a day at most)"))
-    # the game's files and the port's own optimised, by the link's two options, and neither of
-    # them with --unoptimised
-    plain = run(dummy_dry_run(data) + ["--unoptimised"], log, env=env)
+    # the game's files and the port's own optimized, by the link's two options, and neither of
+    # them with --unoptimized
+    plain = run(dummy + ["--unoptimized"], log, env=env)
     plain_command = said_line(plain, "  command: ")
     folders = [run([sys.executable, "port/window/demo.py", "--dry-run", "--windows-folder",
-                    str(OUT / "demo-no-such-folder")] + words, log, env=env) for words in ([], ["--unoptimised"])]
+                    str(OUT / "demo-no-such-folder")] + words, log, env=env) for words in ([], ["--unoptimized"])]
     folder_commands = [said_line(made, "  command: ") for made in folders]
     checks.append(("PASS" if " --game-opt 2 --port-opt 3 " in command and plain.returncode == 0 and
                    "port/link.py" in plain_command and "-opt" not in plain_command and
@@ -172,8 +164,8 @@ def demo_builds(log, data, env, p):
                    " --game-opt 2 --port-opt 3 " in folder_commands[0] and
                    "port/link.py" in folder_commands[1] and "-opt" not in folder_commands[1] and
                    not (OUT / "demo-no-such-folder").exists() else "FAIL", "demo",
-                   "demo.py's dry run asks the link for the optimised build (--game-opt 2 --port-opt 3), and for "
-                   "neither with --unoptimised; --windows-folder's dry run the same"))
+                   "demo.py's dry run asks the link for the optimized build (--game-opt 2 --port-opt 3), and for "
+                   "neither with --unoptimized; --windows-folder's dry run the same"))
     checks.append(("PASS" if command and "--flag" not in command else "FAIL", "demo",
                    "demo.py's link command adds no compile flag of its own (port/compat gives the game's min and max)"))
     return checks
@@ -235,45 +227,20 @@ def demo_options(log, dry, env, lines):
 
 
 def demo_in_tree(log, env, data, lines, fake):
-    """Check that demo.py builds in the source tree and refuses to run unless the graphics device calls the window.
-    Replace the test tree at FAKE and leave it in place for the following checks."""
-    checks = []
-
-    def dry_in_tree():
-        """Ask the copy of demo.py whether the current graphics source can show frames."""
-        return subprocess.run(dummy_dry_run(data), cwd=fake, capture_output=True, text=True, errors="replace", env=env)
-
-    in_tree = demo.device_hands_frames(ROOT)
-    said = next((line for line in lines if line.startswith("port window demo: ")), "")
-    checks.append(("PASS" if ("built in this tree" in said) == in_tree and
-                   ("not runnable in this tree" in said) == (not in_tree) and
-                   in_tree == any("port_window_present(" in f.read_text(errors="replace")
-                                  for f in (ROOT / "port" / "graphics").glob("*.c")) else "FAIL", "demo",
-                   "demo.py's dry run says whether this tree can run it: %s (the graphics device here %s the window)"
-                   % ("built in this tree" if in_tree else "not runnable here", "calls" if in_tree else
-                      "does not call")))
+    """Check that demo.py builds in the tree it lies in: this one, and a made-up one with a copy of it.
+    LINES: what its dry run printed here. Replace the test tree at FAKE and leave it in place for the following checks."""
     if fake.exists():
         shutil.rmtree(fake)
-    (fake / "port" / "graphics").mkdir(parents=True)
     copy_demo(fake)
-    (fake / "port" / "graphics" / "graphics_present.c").write_text("void port_target_present(void)\n{\n}\n")
-    p = subprocess.run([sys.executable, "port/window/demo.py", "--data", str(data), "--driver", "dummy",
-                        "--seconds", "1"], cwd=fake, capture_output=True, text=True, errors="replace", env=env)
-    log.append("$ (in %s) demo.py --data ... --driver dummy --seconds 1\n%s%s" % (fake, p.stdout, p.stderr))
-    refused = p.returncode == 2 and "does not hand its frames to the window" in p.stderr and not p.stdout and \
-        not (fake / "build").exists()
-    p = dry_in_tree()
-    dry_said = p.returncode == 0 and "not runnable in this tree" in p.stdout
-    (fake / "port" / "graphics" / "graphics_present.c").write_text(
-        "void port_target_present(void)\n{\n\tport_window_present(0, 0, 0, 0, 0);\n}\n")
-    p = dry_in_tree()
-    checks.append(("PASS" if refused and dry_said and p.returncode == 0 and
-                   "built in this tree" in p.stdout.splitlines()[0] and
-                   not demo.device_hands_frames(OUT / "demo-no-such-tree") else "FAIL", "demo",
-                   "in a tree whose graphics device does not call the window demo.py refuses to run (exit 2, one "
-                   "line, nothing built, no scratch tree) and its dry run says so; with the call it builds in "
-                   "that tree; no call is found where there is no device"))
-    return checks
+    p = run(dummy_dry_run(data), log, cwd=fake, env=env)
+    in_trees = [(lines, ROOT), (p.stdout.splitlines(), fake)]
+    return [demo_check(
+        "demo.py's dry run says that the game is built in this tree, and its files go into that tree's build folder; the "
+        "same in a made-up tree, where a dry run leaves nothing behind",
+        p.returncode == 0 and not (fake / "build").exists() and all(
+            said[:1] == ["port window demo: the whole game in a window, built in this tree"] and
+            "  %s=%s" % (demo_run.WINDOW_STATE_SETTING, tree / "build" / "port" / demo.TAG / demo_run.WINDOW_STATE_FILE) in said
+            for said, tree in in_trees))]
 
 
 def made_up_card(folder, number, kind, maker, driver):
@@ -319,7 +286,8 @@ def demo_card_lists(log, env, data):
                    "game is (%s)" % (why or os.path.relpath(str(program), str(ROOT)))))
     if not program or pl.returncode:
         return checks
-    # (env has no card setting, so that demo.py's own choice shows: the program asked is given the tests' root)
+    # HALO2_PORT_ROOT, which demo_environment leaves out, is put back: the launch check of port/test_settings.py refuses
+    # a program of the build folder that starts without it. env has no card setting, so that demo.py's own choice shows
     here = dict(env, LD_LIBRARY_PATH=str(base), **{demo_drives.ROOT_SETTING: os.environ[demo_drives.ROOT_SETTING]})
     checks += demo_card_list(here) + demo_card_choice() + demo_card_runs(log, here, data, base)
     checks += demo_card_drivers(base) + demo_card_advice() + demo_card_line(base)
@@ -355,7 +323,7 @@ def demo_card_list(here):
 
 
 def demo_card_choice():
-    """the device a run takes, by the graphics device's own rule"""
+    """the first device a run tries, by the graphics device's own rule"""
     checks = []
     own, package, virtual, soft = MADE_UP_CARDS
     twin = (2, "Made-up Graphics")
@@ -541,30 +509,28 @@ def demo_start_up_values(work):
     """where the physics library's start-up values come from (made-up files only: an empty file stands for the executable)"""
     checks = []
     exe = work / "made-up.xbe"
-    none = demo.start_up_values(None, {}, str(work / "data"), True)
-    named = demo.start_up_values(str(exe), {}, str(work / "data"), True)
-    relative = demo.start_up_values(os.path.relpath(exe), {}, str(work / "data"), True)
-    missing = demo.start_up_values(str(work / "no-such.xbe"), {}, str(work / "data"), True)
-    from_env = demo.start_up_values(None, {demo.XBE_SETTING: str(exe)}, str(work / "data"), True)
-    no_loader = demo.start_up_values(str(exe), {}, str(work / "data"), False)
+    none = demo.start_up_values(None, {}, str(work / "data"))
+    named = demo.start_up_values(str(exe), {}, str(work / "data"))
+    relative = demo.start_up_values(os.path.relpath(exe), {}, str(work / "data"))
+    missing = demo.start_up_values(str(work / "no-such.xbe"), {}, str(work / "data"))
+    from_env = demo.start_up_values(None, {demo.XBE_SETTING: str(exe)}, str(work / "data"))
     (work / "data" / demo.XBE_NAME).write_bytes(b"")
-    beside = demo.start_up_values(None, {}, str(work / "data"), True)
+    beside = demo.start_up_values(None, {}, str(work / "data"))
     checks.append(("PASS" if none[0] == {} and "none found" in none[1] and "--xbe" in none[1] and
                    named[0] == relative[0] == {demo.XBE_SETTING: str(exe.resolve())} and isinstance(missing, str) and
                    from_env[0] == {} and "from the environment" in from_env[1] and
-                   no_loader[0] == {} and "no loader" in no_loader[1] and
                    beside[0] == {} and beside[1].startswith("from %s at the root of the data folder" % demo.XBE_NAME) and
                    "none found" not in beside[1] else "FAIL", "demo",
                    "the physics library's start-up values: --xbe's file set as %s, a file that is not there "
                    "refused, the environment's passed through, the loader's own find at the data folder's root "
-                   "named, none found said, a tree with no loader said" % demo.XBE_SETTING))
+                   "named, none found said" % demo.XBE_SETTING))
     return checks
 
 
 def demo_start_up_dry_run(log, env, dry, work):
     """the dry run's word on those values: with --xbe, with the environment's, with neither"""
     checks = []
-    exe, loader = work / "made-up.xbe", demo.loader_in_tree(ROOT)
+    exe = work / "made-up.xbe"
     p = run(dry + ["--xbe", str(exe)], log, env=env)
     p_bad = run(dry + ["--xbe", str(work / "no-such.xbe")], log, env=env)
     p_quiet = run(dry, log, env=env)
@@ -574,19 +540,13 @@ def demo_start_up_dry_run(log, env, dry, work):
     prefix = "  the physics library's start-up values: "
     env_said = said_line(p_env, prefix)
     said = said_line(p_quiet, prefix)
-    has_lib = (ROOT / "port" / "library").is_dir() and any(
-        demo.XBE_SETTING in f.read_text(errors="replace") for f in (ROOT / "port" / "library").glob("*.c"))
-    checks.append(("PASS" if loader == has_lib and p.returncode == 0 and
-                   (("  %s=%s" % (demo.XBE_SETTING, exe.resolve()) in p.stdout.splitlines()) == loader) and
-                   p_bad.returncode == 2 and "--xbe must name" in p_bad.stderr and
-                   (("none found" in said) if loader else ("no loader" in said)) and
-                   p_env.returncode == 0 and demo.XBE_SETTING not in env_taken and
-                   not any(x.startswith("  %s=" % demo.XBE_SETTING) for x in env_lines) and
-                   (("from the environment" in env_said) if loader else ("no loader" in env_said)) else "FAIL", "demo",
-                   "demo.py's dry run with --xbe: %s; a file that is not there refused; the environment's %s passed "
-                   "through as it is; without either, the dry run says %s" % ("%s set (this tree has the loader)" % demo.XBE_SETTING if loader else
-                           "nothing set (this tree has no loader)", demo.XBE_SETTING,
-                           "none was found" if loader else "there is no loader")))
+    checks.append(demo_check(
+        "demo.py's dry run with --xbe sets %s; a file that is not there refused; the environment's %s passed through as it "
+        "is; without either, the dry run says none was found" % (demo.XBE_SETTING, demo.XBE_SETTING),
+        p.returncode == 0 and "  %s=%s" % (demo.XBE_SETTING, exe.resolve()) in p.stdout.splitlines() and
+        p_bad.returncode == 2 and "--xbe must name" in p_bad.stderr and "none found" in said and
+        p_env.returncode == 0 and demo.XBE_SETTING not in env_taken and
+        not any(x.startswith("  %s=" % demo.XBE_SETTING) for x in env_lines) and "from the environment" in env_said))
     return checks
 
 
@@ -640,7 +600,8 @@ def demo_sound_runs(log, env):
     These are dry runs. Nothing plays."""
     data = OUT / "demo-sound-data"
     (data / "maps").mkdir(parents=True, exist_ok=True)
-    dry = dummy_dry_run(data)
+    dry = dry_command(data)
+    dummy = dummy_dry_run(data)
     quiet = {name: value for name, value in env.items() if not name.startswith("HALO2_PORT_SOUND")}
     _, limits, clock, _ = tree_sound()
     checks = [("PASS" if limits and demo_sound.queue_limits(ROOT) == limits else "FAIL", "demo",
@@ -650,21 +611,21 @@ def demo_sound_runs(log, env):
                not demo_sound.sound_clock(ROOT, {"HALO2_PORT_SOUND_TICK_MS": "0"}) else "FAIL", "demo",
                "demo.py reads whether the tree's sound device renders on its own clock (%s here), and takes "
                "the clock's setting at 0 as off" % ("yes" if clock else "no"))]
-    checks += demo_sound_choice(log, data, env) + demo_sound_queue(log, dry, quiet)
-    checks += demo_sound_trees(log, data, quiet) + demo_sound_own_queue(log, data, quiet)
+    checks += demo_sound_choice(log, dry, dummy, env) + demo_sound_queue(log, dummy, quiet)
+    sound = dummy + ["--sound"]
+    checks += demo_sound_trees(log, sound, quiet) + demo_sound_own_queue(log, sound, quiet)
     shutil.rmtree(data)
     return checks
 
 
-def demo_sound_choice(log, data, env):
+def demo_sound_choice(log, dry, dummy, env):
     """whether a run plays, and through which output"""
     checks = []
-    dry = dry_command(data)
     loud = dict(env, HALO2_PORT_SOUND_OUTPUT="pulse", HALO2_PORT_SOUND_WAV=str(OUT / "demo-no-such.wav"),
                 HALO2_PORT_SOUND_QUEUE_MS="300")
     shown = dict(loud, DISPLAY=":port-window-test-no-such-display")
     runs = [run(words, log, env=given) for words, given in (
-        (dummy_dry_run(data), loud), (dry + ["--no-sound"], shown), (dry, dict(shown, HALO2_PORT_SOUND_OUTPUT="off")))]
+        (dummy, loud), (dry + ["--no-sound"], shown), (dry, dict(shown, HALO2_PORT_SOUND_OUTPUT="off")))]
     checks.append(("PASS" if all(p.returncode == 0 and not any(name.startswith("HALO2_PORT_SOUND") for name in dry_settings(p)) and
                                  all(name in dry_taken(p) for name in ("HALO2_PORT_SOUND_OUTPUT", "HALO2_PORT_SOUND_WAV",
                                                                     "HALO2_PORT_SOUND_QUEUE_MS")) and
@@ -741,7 +702,37 @@ def demo_sound_queue(log, dry, quiet):
     return checks
 
 
-def demo_sound_trees(log, data, quiet):
+@contextlib.contextmanager
+def sound_test_tree(name, host_output):
+    """Give the path of a new folder NAME for as long as the with block runs. It has a copy of demo.py and the two sound
+    sources that it looks into: a host_output.c with the text HOST_OUTPUT, and a mixer.c with the setting by which demo.py
+    knows a mixer that has a clock of its own. A folder of that name from before is replaced."""
+    tree = OUT / name
+    shutil.rmtree(tree, ignore_errors=True)
+    folder = tree / "port" / "sound"
+    folder.mkdir(parents=True)
+    try:
+        copy_demo(tree)
+        (folder / "host_output.c").write_text(host_output)
+        (folder / "mixer.c").write_text(MIXER_WITH_CLOCK)
+        yield tree
+    finally:
+        shutil.rmtree(tree)
+
+
+def run_sound_check(log, tree, sound, env, *, name="", extra=None):
+    """Run the sound dry run in the test tree and log its extra options and output."""
+    options = ""
+    if extra is not None:
+        sound = sound + extra
+        options = " " + " ".join(extra)
+    p = subprocess.run(sound, cwd=tree, capture_output=True, text=True, errors="replace", env=env)
+    where = "%s, %s" % (tree, name) if name else tree
+    log.append("$ (in %s) demo.py --dry-run --sound%s\n%s%s" % (where, options, p.stdout, p.stderr))
+    return p
+
+
+def demo_sound_trees(log, sound, quiet):
     """the queue with another tree's sound: that one's limits are taken (a queue
     with a lead takes up to 10000), the default is at most 2000 without the
     device's clock and at most 1000 with it; a tree whose limits cannot be read
@@ -787,22 +778,15 @@ def demo_sound_trees(log, data, quiet):
                    "--sound-queue and the environment's queue still rule"))
     # the same through demo.py's own dry run, in a made-up tree whose sound
     # has the clock, and then without it
-    tree = OUT / "demo-sound-clock-tree"
-    shutil.rmtree(tree, ignore_errors=True)
-    (tree / "port" / "sound").mkdir(parents=True)
-    copy_demo(tree)
-    (tree / "port" / "sound" / "host_output.c").write_text("enum { least_queue_ms = 10, most_queue_ms = 10000 };\n")
-    (tree / "port" / "sound" / "mixer.c").write_text(MIXER_WITH_CLOCK)
+    output = "enum { least_queue_ms = 10, most_queue_ms = 10000 };\n"
     queues = []
-    for name, extra in (("clock", {}), ("clock off", {"HALO2_PORT_SOUND_TICK_MS": "0"}), ("no clock", None)):
-        if extra is None:
-            (tree / "port" / "sound" / "mixer.c").unlink()
-            extra = {}
-        p = subprocess.run(dummy_dry_run(data) + ["--sound"], cwd=tree, capture_output=True, text=True, errors="replace",
-                           env=dict(quiet, **extra))
-        log.append("$ (in %s, %s) demo.py --dry-run --sound\n%s%s" % (tree, name, p.stdout, p.stderr))
-        queues.append(dry_settings(p).get("HALO2_PORT_SOUND_QUEUE_MS") if p.returncode == 0 else "exit %d" % p.returncode)
-    shutil.rmtree(tree)
+    with sound_test_tree("demo-sound-clock-tree", output) as tree:
+        for name, extra in (("clock", {}), ("clock off", {"HALO2_PORT_SOUND_TICK_MS": "0"}), ("no clock", None)):
+            if extra is None:
+                (tree / "port" / "sound" / "mixer.c").unlink()
+                extra = {}
+            p = run_sound_check(log, tree, sound, dict(quiet, **extra), name=name)
+            queues.append(dry_settings(p).get("HALO2_PORT_SOUND_QUEUE_MS") if p.returncode == 0 else "exit %d" % p.returncode)
     checks.append(("PASS" if queues == ["1000", "2000", "2000"] else "FAIL", "demo",
                    "demo.py --sound's dry run in a made-up tree: a queue of 1000 ms where its sound has the clock, "
                    "2000 ms with the clock's setting at 0 and where it has none (%s)" % ", ".join(map(str, queues))))
@@ -823,7 +807,7 @@ def check_queue_source():
     return checks
 
 
-def recognises_measured_queue():
+def recognizes_measured_queue():
     """Return True if demo.py recognizes the whole_game_queue_ms declaration correctly.
     With that name present, it returns the value of default_queue_ms or 0 if the
     number is missing. A similar name or a missing source file gives None."""
@@ -852,7 +836,7 @@ def check_queue_choices():
     checks = []
     limits = (40, 10000)
     defaults = [("auto", True, 250), ("pulse", False, 0), ("windows", True, 250), ("windows", False, 0)]
-    checks.append(("PASS" if recognises_measured_queue() and
+    checks.append(("PASS" if recognizes_measured_queue() and
                    all(demo_sound.sound_settings(output, None, {}, limits, clock, measured) ==
                        {"HALO2_PORT_SOUND_OUTPUT": output} for output, clock, measured in defaults) and
                    demo_queue("windows", None, {}, limits, True, None) == "1000" and
@@ -871,27 +855,19 @@ def check_queue_choices():
     return checks
 
 
-def check_queue_dry_runs(log, data, quiet):
+def check_queue_dry_runs(log, sound, quiet):
     """Check the reported queue and settings for the default and Windows outputs in a made-up tree."""
     checks = []
-    tree = OUT / "demo-sound-whole-run-tree"
-    shutil.rmtree(tree, ignore_errors=True)
-    (tree / "port" / "sound").mkdir(parents=True)
-    copy_demo(tree)
-    (tree / "port" / "sound" / "host_output.c").write_text(
-        "enum { default_queue_ms = 200, least_queue_ms = 40, most_queue_ms = 10000 };\n"
-        "enum { whole_game_queue_ms = default_queue_ms };\n")
-    (tree / "port" / "sound" / "mixer.c").write_text(MIXER_WITH_CLOCK)
+    output = ("enum { default_queue_ms = 200, least_queue_ms = 40, most_queue_ms = 10000 };\n"
+              "enum { whole_game_queue_ms = default_queue_ms };\n")
     said = []
-    for extra in ([], ["--", "--windows", "--windows-run", "900"], ["--sound-queue", "500"], ["windows"],
-                  ["windows", "--", "--windows-run=900"]):
-        p = subprocess.run(dummy_dry_run(data) + ["--sound"] + extra, cwd=tree, capture_output=True, text=True,
-                           errors="replace", env=quiet)
-        log.append("$ (in %s) demo.py --dry-run --sound %s\n%s%s" % (tree, " ".join(extra), p.stdout, p.stderr))
-        settings = dry_settings(p)
-        said.append((p.returncode, settings.get("HALO2_PORT_SOUND_QUEUE_MS"), settings.get("HALO2_PORT_SOUND_OUTPUT"),
-                     said_line(p, "  the sound: ")))
-    shutil.rmtree(tree)
+    with sound_test_tree("demo-sound-whole-run-tree", output) as tree:
+        for extra in ([], ["--", "--windows", "--windows-run", "900"], ["--sound-queue", "500"], ["windows"],
+                      ["windows", "--", "--windows-run=900"]):
+            p = run_sound_check(log, tree, sound, quiet, extra=extra)
+            settings = dry_settings(p)
+            said.append((p.returncode, settings.get("HALO2_PORT_SOUND_QUEUE_MS"), settings.get("HALO2_PORT_SOUND_OUTPUT"),
+                         said_line(p, "  the sound: ")))
     own_line = "  the sound: on, through the host's %s output, with the output's own default queue (200 ms, " \
                "measured for the whole game)"
     automatic = (0, None, "auto", own_line % "auto")
@@ -906,9 +882,9 @@ def check_queue_dry_runs(log, data, quiet):
     return checks
 
 
-def demo_sound_own_queue(log, data, quiet):
+def demo_sound_own_queue(log, sound, quiet):
     """Check that demo.py leaves the queue unset when the host output supplies a default
-    measured for the whole game. This also applies to the Windows program because the
-    measured default keeps the sound from running out under Wine.
+    measured for the whole game. This also applies to the Windows program.
+    An explicit queue or one from the environment overrides the default.
     Check the whole_game_queue_ms name in host_output.c, the queue choices and the dry runs."""
-    return check_queue_source() + check_queue_choices() + check_queue_dry_runs(log, data, quiet)
+    return check_queue_source() + check_queue_choices() + check_queue_dry_runs(log, sound, quiet)

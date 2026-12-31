@@ -76,25 +76,27 @@ PORT_IMPORT long __stdcall NtClose(void *handle);
 #define PART_IMAGE 0x1000000       /* MEM_IMAGE */
 #define PART_NAME 2                /* the name of the file a part shows */
 
-/* the most new processes made; one is the rule */
-#define PORT_AGAIN_MOST 20
 /* Capacity of the program name and command line, including the terminator. */
 #define PORT_AGAIN_WCHARS 32768
-/* a process ended while still stopped (nobody asks for its status) */
+/* the status of a process ended while still stopped, which nobody asks for.
+   This program also ends with it if the second one's status cannot be read
+   (port_again_stand_by) */
 #define PORT_NOT_BEGUN 1
 
 /* ---- what sits in a place ---- */
 
-/* what sits in a range, in words: the first part of it that has a name,
-   a library's or a file's, without its folder (letters outside ASCII
-   become a "?"), or else that there is other memory or nothing there.
-   (Wine calls a free stretch up there reserved, so the first part that
-   is not free may be nothing at all.) The name is asked of
-   ntdll.dll, as the crash report asks it (windows/start_crash.h): kernel32.dll's
-   call for it came with Windows 7, and a program that imports it does not
-   start on an older one. */
-static void port_holder_in(void *process, const void *start, size_t length, char *words, size_t size)
+/* Describe what occupies this range in the current process. Report the
+   first library or file by name, dropping the folder and replacing characters
+   outside printable ASCII with '?'. Otherwise report other memory or an
+   empty range.
+
+   Keep looking past unnamed reservations because Wine can mark free
+   space as reserved. Ask ntdll.dll for the name, as the crash report
+   does (windows/start_crash.h). Importing the equivalent kernel32.dll
+   call would prevent the program from starting before Windows 7. */
+void PORT_HOST_CALL port_host_place_holder(const void *start, size_t length, char *words, size_t size)
 {
+	void *process = GetCurrentProcess();
 	uintptr_t at = (uintptr_t)start, end = at + length;
 	struct port_memory_part part;
 	/* the name's length and room in bytes, where it is, and the name */
@@ -127,11 +129,6 @@ static void port_holder_in(void *process, const void *start, size_t length, char
 	snprintf(words, size, part.kind == PART_IMAGE ? "the library %s sits there" : "the file %s sits there", name);
 }
 
-void PORT_HOST_CALL port_host_place_holder(const void *start, size_t length, char *words, size_t size)
-{
-	port_holder_in(GetCurrentProcess(), start, length, words, size);
-}
-
 /* whether a range is one reservation from its start to its end, as the
    process that started this one makes them */
 int port_host_pages_given(const void *start, size_t length)
@@ -150,7 +147,9 @@ int port_host_pages_given(const void *start, size_t length)
    unless the job rules let the parent exit early.
    When the window closes, the system ends the process as soon as its
    handler returns. Under Wine a process can lose its exit status if
-   it exits while one of its threads is starting or ending. */
+   it exits while one of its threads is starting or ending.
+   The handler is port_again_event. port_again_events is 1 once the handler
+   has begun. It does not count the events. */
 static int port_again_events;
 /* the job the second process is in (port_again_job) */
 static void *port_again_job_handle;
@@ -171,7 +170,8 @@ static int __stdcall port_again_event(unsigned long event)
 	return 1;
 }
 
-/* Wait up to one second for the parent's console event handler to start.
+/* Wait for the parent's console event handler to start. Try up to
+   1,000 waits of one millisecond each.
    When Ctrl+C ends the child, it also starts a handler thread in the
    parent. That thread must run before the parent exits. Limit the wait
    because the child can also return the Ctrl+C exit status on its own. */
@@ -193,12 +193,14 @@ static int port_again_job_rules(unsigned long flags)
 	return !port_again_job_handle || SetInformationJobObject(port_again_job_handle, JOB_RULES, &rules, sizeof(rules));
 }
 
-/* a job whose processes the system ends when its last handle is closed.
-   This process keeps the only handle while the second runs. At the text
-   window's closing and the like it lifts the rule. Where there is none to
-   be had, or the second process cannot be put into it (a Windows before 8
-   takes a process into one job only, and whatever started this one may
-   have put it into another), the program goes on all the same */
+/* Create a Windows job that ends its processes when the last handle
+   closes. The parent keeps the only handle. port_again_stand_by puts
+   the child in the job before it runs. The parent tries to lift the rule
+   when the console closes, the user signs out or the system shuts down.
+   If that fails, the event handler waits for the parent process to end.
+   The program continues if it cannot create the job or add the child.
+   Before Windows 8 a process can belong to only one job. The program
+   that starts the parent may already have put it in another job. */
 static void port_again_job(void)
 {
 	port_again_job_handle = CreateJobObjectW(NULL, NULL);
@@ -279,8 +281,8 @@ static int port_start_again(const struct port_host_place *places, int count, con
 	port_again_job();
 	for (tries = 1; tries <= PORT_AGAIN_MOST; tries++)
 	{
-		snprintf(setting, sizeof(setting), PORT_AGAIN_SETTING "=%d %s", tries, holder);
-		_putenv(setting);
+		snprintf(setting, sizeof(setting), "%d %s", tries, holder);
+		setenv(PORT_AGAIN_SETTING, setting, 1);
 		/* the call may write in the line it is given */
 		for (i = 0; i < PORT_AGAIN_WCHARS - 1 && given[i]; i++)
 			line[i] = given[i];
@@ -299,7 +301,7 @@ static int port_start_again(const struct port_host_place *places, int count, con
 	if (port_again_job_handle)
 		NtClose(port_again_job_handle);
 	port_again_job_handle = NULL;
-	_putenv(PORT_AGAIN_SETTING "=");
+	unsetenv(PORT_AGAIN_SETTING);
 	return tries - 1;
 }
 
@@ -325,8 +327,9 @@ void __cdecl port_windows_places(void)
 	}
 	for (i = 0; i < count - 1 && places[i].held; i++)
 		;
-	/* a process started from here that lacks one all the same makes no
-	   other; nor does one the system gives no such address */
+	/* A child that still lacks a range does not start another child.
+	   The original process also gives up if the missing range extends
+	   past the highest address the system allows. */
 	if (before || port_host_highest_address() < (uintptr_t)places[i].start + places[i].length - 1)
 		return;
 	port_host_place_holder(places[i].start, places[i].length, holder, sizeof(holder));

@@ -1,4 +1,5 @@
-"""Supply small games, scripts and programs that take the place of the game's test harnesses.
+"""Supply the checks with small programs that take the place of the game, its run harnesses and Wine.
+The scripts that these programs play are here too.
 Start with GAME_C, GUARD_PLAY and GUARD_SCRIPT for a game, the program that starts it and a script.
 build_game compiles a C source string into the run image for each requested tag.
 CLOCK_C lets the runner's watch advance the games' clocks.
@@ -9,16 +10,27 @@ import os
 import shutil
 import textwrap
 
+from runner.gamepads import INPUT_STATES, READ_BUTTONS
 from tests.common import Skip, compile_stand_in, raise_build_failure
+
+# The options that STAND_IN, GUARD_PLAY and TAP_PLAY take, so that these name them in the same order in help and errors.
+HARNESS_ARGUMENTS = textwrap.dedent('''\
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--script")
+    ap.add_argument("--name")
+    ap.add_argument("--tag")
+    ap.add_argument("--seconds")
+    ap.add_argument("--no-trace", action="store_true")
+    ap.add_argument("--every")
+''')
+PICTURE_ARGUMENTS = HARNESS_ARGUMENTS + 'ap.add_argument("--png", action="store_true")\n'
+OUTPUT_ARGUMENT = 'ap.add_argument("--out")\n'
 
 # a stand-in for port/play/run.py: writes the report and the frame folder a run writes, for one script, under --out; it
 # starts no game
-STAND_IN = textwrap.dedent('''\
-    import argparse, json, os, sys
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--script"); ap.add_argument("--name"); ap.add_argument("--tag")
-    ap.add_argument("--seconds"); ap.add_argument("--no-trace", action="store_true")
-    ap.add_argument("--every"); ap.add_argument("--png", action="store_true"); ap.add_argument("--out")
+STAND_IN = PICTURE_ARGUMENTS + OUTPUT_ARGUMENT + textwrap.dedent('''\
+    import json, os, sys
     ap.add_argument("--clean", action="store_true")
     ap.add_argument("--env", action="append"); ap.add_argument("--link-arg", action="append")
     a = ap.parse_args()
@@ -31,12 +43,12 @@ STAND_IN = textwrap.dedent('''\
            {"line": 3, "script second": 11, "run second": 13.0, "what": "start-button up", "note": ""},
            {"line": 4, "script second": 30, "run second": 32.0, "what": "a-button down", "note": ""},
            {"line": 5, "script second": 48, "run second": 50.0, "what": "a-button down", "note": ""}]
-    frames = [{"number": 150, "second": 30.5, "lit": 900, "pixels": 1000, "colours": 12, "crc": "0badf00d",
+    frames = [{"number": 150, "second": 30.5, "lit": 900, "pixels": 1000, "colors": 12, "crc": "0badf00d",
                "size": "40 x 25"},
-              {"number": 170, "second": 55.0, "lit": 800, "pixels": 1000, "colours": 9, "crc": "12345678",
+              {"number": 170, "second": 55.0, "lit": 800, "pixels": 1000, "colors": 9, "crc": "12345678",
                "size": "40 x 25"}]
     reached = {"frames": 200, "frames_last_changed": 59.0, "seconds": 60.0}
-    stop = {"signal": 11, "at": {"text": "signin_screen_join_pressed+0x10 (src/signin_screen.cpp)"},
+    stop = {"signal": 11, "at": {"text": "signin_screen_join_pressed+0x10 (src/menus_and_screens/signin_screen.cpp)"},
             "what": "a fault", "chain": [{"text": "x+0x1"}]}
     rep = {"settings": {}, "frames": frames, "summary": {"gamepad": pad, "reached": reached, "stop": stop}}
     with open(os.path.join(d, "report.json"), "w") as f:
@@ -49,8 +61,8 @@ SCRIPT = textwrap.dedent('''\
     30    press a-button 3        # main menu [0x6]: A
     48    press a-button 3        # settings, profiles [0xc1]: A
 ''')
-# the clock of every stand-in game that has a course of its own. The runner's watch moves it on by what a look takes, and
-# looks again only when the game waits for a later time (watch_clock.py), so on a busy PC the watch misses nothing
+# the clock of every stand-in game that has a course of its own. The runner's watch moves it on by what a look takes.
+# It waits up to 120 real seconds for the game to request a later time (watch_clock.py).
 CLOCK_C = textwrap.dedent('''\
     #include <signal.h>
     #include <stdlib.h>
@@ -101,15 +113,11 @@ GAME_C = CLOCK_C + SIMPLE_SCREEN_C + textwrap.dedent('''\
 # port/play/run.py does, stops its run on SIGTERM; with MENUS_TEST_SAVES
 # it also makes its scratch root's drive u, with a file on it that is no
 # save, and names it to the game. It ends with its game, and ends its game and itself when its own parent (the runner)
-# is gone or MENUS_TEST_LIMIT seconds (90 by default) have passed, so a test that fails or is stopped leaves
-# no stand-in behind;
-# it never waits on the game without a time limit
-GUARD_PLAY = textwrap.dedent('''\
-    import argparse, os, signal, subprocess, sys, time
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--script"); ap.add_argument("--name"); ap.add_argument("--tag")
-    ap.add_argument("--seconds"); ap.add_argument("--no-trace", action="store_true")
-    ap.add_argument("--every"); ap.add_argument("--png", action="store_true"); ap.add_argument("--out")
+# is gone or 90 seconds have passed, so a test that fails or is stopped leaves no stand-in behind;
+# it never waits on the game without a time limit. On SIGTERM it leaves a file with the name of the game's image and
+# .stopped added, by which a check sees that the run was stopped
+GUARD_PLAY = PICTURE_ARGUMENTS + OUTPUT_ARGUMENT + textwrap.dedent('''\
+    import os, signal, subprocess, time
     a, _ = ap.parse_known_args()
     parent = os.getppid()
     if os.environ.get("MENUS_TEST_SAVES"):
@@ -133,7 +141,7 @@ GUARD_PLAY = textwrap.dedent('''\
                 pass
         os._exit(code)
     signal.signal(signal.SIGTERM, lambda signum, frame: end(1, True))
-    deadline = time.time() + float(os.environ.get("MENUS_TEST_LIMIT", "90"))
+    deadline = time.time() + 90
     while game.poll() is None:
         if os.getppid() != parent or time.time() > deadline:
             end(2)
@@ -147,12 +155,9 @@ GUARD_SCRIPT = textwrap.dedent('''\
 ''')
 # a stand-in for port/play/run.py for the taps: starts the stand-in game and writes the report a run writes, with the
 # runtime's steps at the script's lines; it notes its --script and --env for the check, ends its game and ends
-TAP_PLAY = textwrap.dedent("""\
-    import argparse, json, os, signal, subprocess, sys, time
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--script"); ap.add_argument("--name"); ap.add_argument("--tag")
-    ap.add_argument("--seconds"); ap.add_argument("--no-trace", action="store_true")
-    ap.add_argument("--every"); ap.add_argument("--out"); ap.add_argument("--env", action="append", default=[])
+TAP_PLAY = HARNESS_ARGUMENTS + OUTPUT_ARGUMENT + textwrap.dedent("""\
+    import json, os, signal, subprocess, time
+    ap.add_argument("--env", action="append", default=[])
     a, _ = ap.parse_known_args()
     with open(a.script) as f:
         first = f.read()
@@ -250,7 +255,9 @@ LOBBY_GAME_C = CLOCK_C + SIMPLE_SCREEN_C + SESSION_C + textwrap.dedent('''\
 # a stand-in game for the game-start guard check: a lobby whose countdown starts at 1 s (its time globals counting the
 # menus' level's ticks), the session manager in its start game state at 1.5 s and in game at 2 s with a new level's tick
 # 0, a pause screen in channel 5's window 1 at 2.5 s with a choice dialog (id 0xaf) over it at 3 s, and the campaign
-# options (0xda) at 4 s; it ends after 34 s or as soon as its parent is gone
+# options (0xda) at 4 s; it ends after 34 s or as soon as its parent is gone. It also has what the runner reads of
+# teams and options: two built-in variants, the lobby's options screen (0xde) and a Slayer variant until 1 s, a CTF
+# variant from then on, the first player's handicap from 2.5 s and a finish countdown from 3 s
 GAME_START_C = CLOCK_C + WINDOW_MANAGER_C + SESSION_C + textwrap.dedent('''\
     /* a stand-in game for port/menus/test.py's game-start check */
     enum { PLAYER_WINDOW = 0xdc, OPTIONS_WINDOW = 0x2bc, DIALOG_ID = 0x610 };
@@ -367,10 +374,11 @@ GAME_START_C = CLOCK_C + WINDOW_MANAGER_C + SESSION_C + textwrap.dedent('''\
 ''')
 # This game shows the main menu and counts how many frames the up button stays down on the d-pad.
 # The hold starts at 1 s and lasts the number of seconds in MENUS_TEST_HOLD. The game samples the button
-# every 0.3 s, so the first sample during the hold is at 1.2 s. It counts frames as input_read_gamepads does.
-# It writes the highest count and the number of moves controller_button_is_repeating gives at slow frame rates.
-# If MENUS_TEST_SAVES names a folder, the game creates a save there at 0.6 s as the runtime does for a new
-# profile. It removes the save at 3 s.
+# every 0.3 s, so the first sample during the hold is at 1.2 s. Its frame count wraps to zero after 255.
+# input_read_gamepads caps the count at 255. The stand-in writes the highest count and counts a move
+# on the first frame and every frame from the third on until the count wraps or the hold ends.
+# If MENUS_TEST_SAVES names a folder, the game creates a directory with an empty savename.port there at 0.6 s.
+# The runner counts it as a save. If the hold lasts more than 1 s, the game removes the file and directory at 3 s.
 HELD_GAME_C = CLOCK_C + SIMPLE_SCREEN_C + textwrap.dedent("""\
     /* a stand-in game for port/menus/test.py: a d-pad press held down */
     #include <stdio.h>
@@ -421,13 +429,33 @@ HELD_SCRIPT = textwrap.dedent("""\
     1     tap dpad-up             # main menu [0x6]: focus up
 """)
 # The scripted games give each screen a list of rows and a focused item that the runner can read.
+# Their START, A, B and UP are not defined here. The check gives BUTTON_DEFINES to build_game for them.
+# Each is the place of that button's count in g_input_globals.
+BUTTON_DEFINES = [(name, INPUT_STATES + READ_BUTTONS[button]) for name, button in (
+    ("START", "start-button"), ("A", "a-button"), ("B", "b-button"), ("UP", "dpad-up"))]
 MENU_C = CLOCK_C + WINDOW_MANAGER_C + textwrap.dedent("""\
     #include <string.h>
-    struct widget { long v, type, flags, value0c; struct widget *parent, *child, *next, *previous;
-                    char rest[0x70 - 0x20]; long at70; };
+    enum { LIST_OF_WIDGETS = 1, WIDGET_ITEM = 2 };
+    struct widget {
+        long v, type, flags, value0c;
+        struct widget *parent, *child, *next, *previous;
+        char rest[SCREEN_ID - 0x20];
+        union {
+            struct record_pool *pool;
+            long record_index;
+            long screen_id;
+        };
+    };
     static struct widget shown, list, items[5];
-    static struct { char name[0x20]; long maximum, size; char gap[0x10]; long high; char gap2[8]; void *data;
-                    unsigned long *bitmap; } pool;
+    static struct record_pool {
+        char name[0x20];
+        long maximum, size;
+        char gap[0x10];
+        long high;
+        char gap2[8];
+        void *data;
+        unsigned long *bitmap;
+    } pool;
     static short data[8][2];
     static unsigned long bitmap[1];
     volatile unsigned char g_input_globals[0x1b0];
@@ -445,24 +473,25 @@ MENU_C = CLOCK_C + WINDOW_MANAGER_C + textwrap.dedent("""\
         pool.bitmap = bitmap;
         bitmap[0] = ((1ul << rows) - 1) << 1;
         shown.child = &list;
-        list.type = 1;
+        list.type = LIST_OF_WIDGETS;
         list.parent = &shown;
         list.child = items;
-        list.at70 = (long)&pool;
+        list.pool = &pool;
         for (i = 0; i < 5; i++) {
-            items[i].type = 2;
+            items[i].type = WIDGET_ITEM;
             items[i].parent = &list;
             items[i].next = i < 4 ? &items[i + 1] : 0;
-            items[i].at70 = i < rows ? (data[i + 1][0] << 16) | (i + 1) : -1;
+            items[i].record_index = i < rows ? (data[i + 1][0] << 16) | (i + 1) : -1;
         }
         *(struct widget **)(g_window_manager + SHARED_WINDOW + WINDOW_FOCUS) = &items[at - 1];
-        shown.at70 = screen;
+        shown.screen_id = screen;
         *(struct widget **)(g_window_manager + SHARED_WINDOW) = &shown;
     }
 """)
 # a stand-in game that plays a whole path: the title (9), start opens the main menu (6), A the settings (0x13), B goes
 # back, and one d-pad tap, at 0.85, 1.35, 1.85 and 2.35 s. MENUS_TEST_MODE 'unread' leaves
-# the last tap uncounted, 'ends' shows a dialog (8) after it
+# the last tap uncounted, 'ends' shows a dialog (8) after it. After B, 'row' puts the focus on the main menu's
+# second row, and 'rows' gives that menu four rows in place of five
 WHOLE_GAME_C = MENU_C + textwrap.dedent("""\
     static void press(int place, int screen, int rows, int at)
     {
@@ -512,7 +541,7 @@ WHOLE_PLAY = textwrap.dedent("""\
     stop = {"signal": 11, "at": {"text": "somewhere"}, "what": "a fault"} if mode == "fault" else {"time limit": True}
     # a kept picture of 100 pixels after each press, the last one black only in 'black' mode
     frames = [{"number": i + 1, "second": 0.9 + i * 0.5, "lit": 0 if mode == "black" and i == 3 else 99,
-               "pixels": 100, "colours": 9, "crc": "0"} for i in range(4)]
+               "pixels": 100, "colors": 9, "crc": "0"} for i in range(4)]
     rep = {"settings": {}, "frames": frames, "summary": {"gamepad": pad, "stop": stop, "reached": {
            "frames": 10, "frames_last_changed": 3.0, "seconds": 3.1}}}
     with open(os.path.join(d, "report.json"), "w") as f:
@@ -530,7 +559,9 @@ WHOLE_SCRIPT = textwrap.dedent("""\
 
 def build_game(d, text, tags=("menus",), defines=()):
     """Compile the C source in TEXT and return the path to the first tag's executable under D/port.
-    Copy that executable into each remaining tag's directory."""
+    Copy that executable into each remaining tag's directory.
+    DEFINES gives (name, integer) pairs for the preprocessor. Raise Skip if clang is missing or cannot build
+    a 32-bit program, and AssertionError if only this source does not build."""
     clang = shutil.which("clang")
     if not clang:
         raise Skip("no clang")
@@ -545,16 +576,18 @@ def build_game(d, text, tags=("menus",), defines=()):
     return images[0]
 
 
-# This game follows a script as the runtime does. It reads times in seconds and accepts "+0" lines
-# added while it runs. It pauses for 2.5 seconds after Start on the title screen and for a second
-# after each other press. It misses a timed hold that begins and ends during a pause. A tap waits
-# until the game reads it once.
-# The game ends after MENUS_TEST_SECONDS. If it reaches MENUS_TEST_DIES, it kills itself at that second.
+# The part that READY_GAME_C and WINDOWS_GAME_C share: a game that follows a script as the runtime does.
+# Each of the two adds its own log_press and main. The game reads times in seconds and accepts "+0" lines
+# added while it runs. It pauses for 2.5 seconds after any press on the title screen and for one second
+# after a press on any other screen. It misses a timed hold that begins and ends during a pause.
+# A tap waits until the game reads it once.
+# Before reading more input, the game checks whether MENUS_TEST_SECONDS has elapsed and ends if so.
+# Otherwise it kills itself if MENUS_TEST_DIES has elapsed. Neither check runs during a pause.
 # If MENUS_TEST_PICTURES names a file, the game draws into it by its own clock. This keeps a picture
 # ready when the watch looks, however busy the PC is.
 FOLLOW_SCRIPT_C = MENU_C + textwrap.dedent("""\
     #include <stdio.h>
-    char port_graphics[0x10000];        /* the graphics device's record, with its count of frames */
+    char port_graphics[0x10000];        /* the graphics device's record. Its frame count stays at zero. */
     /* renames a file with these bytes into place, as port/graphics does with a picture and its note */
     static void put(const char *name, const void *data, int size)
     {
@@ -667,7 +700,7 @@ READY_GAME_C = FOLLOW_SCRIPT_C + textwrap.dedent("""\
 # a stand-in for port/play/run.py and link.py that starts READY_GAME_C on the script it is given and reports what the
 # game read, and how the run ended
 READY_PLAY = textwrap.dedent("""\
-    import argparse, json, os, signal, subprocess, sys
+    import argparse, json, os, signal, subprocess
     ap = argparse.ArgumentParser()
     for o in ("--name", "--tag", "--out", "--script", "--seconds"):
         ap.add_argument(o)
@@ -687,7 +720,7 @@ READY_PLAY = textwrap.dedent("""\
         "kind": "interrupt" if status == -signal.SIGTERM else "signal", "words": "status %s" % status}}
     # (a picture right before each press and one right after it)
     seconds = [q["run second"] + off for q in pad for off in (-0.1, 0.1)]
-    frames = [{"number": i + 1, "second": at, "lit": 99, "pixels": 100, "colours": 9, "crc": "0"}
+    frames = [{"number": i + 1, "second": at, "lit": 99, "pixels": 100, "colors": 9, "crc": "0"}
               for i, at in enumerate(seconds)]
     os.makedirs(os.path.join(d, "frames"), exist_ok=True)
     for frame in frames:
@@ -763,6 +796,7 @@ WINDOWS_GAME_C = FOLLOW_SCRIPT_C + textwrap.dedent("""\
         return play(fopen(getenv("HALO2_PORT_GAMEPAD_SCRIPT") + 2, "r"), stderr);
     }
 """)
+# WHERE for WINDOWS_GAME_C: the address at which it maps its image
 WINDOWS_GAME_AT = 0x1000000
 # a stand-in for the wine command: a prefix made, a version, and the image "run" by starting the stand-in game on it
 WINE_SH = textwrap.dedent("""\

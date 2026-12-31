@@ -1,8 +1,9 @@
-/* port/runtime/gamepad_reports.c: gamepads on Windows that its gamepad
-   library (gamepad_windows.c) does not present and that the port reads as what
-   they are to Windows: devices that describe their own reports. What a report
-   of a kind of pad says and what its motors want is in a file for each kind,
-   gamepad_playstation.c and gamepad_nintendo.c; this one has what they share.
+/* port/runtime/gamepad_reports.c finds the gamepads on Windows that the
+   system's gamepad library does not present, reads their reports and gives
+   them ports. To Windows they are devices that describe their own reports.
+   gamepad_windows.c reads the library's pads. What a report of a kind of pad
+   says and what its motors want is in a file for each kind,
+   gamepad_playstation.c and gamepad_nintendo.c. This one has what they share.
    These files build only on Windows. On Linux the kernel's drivers turn
    these pads into event devices (gamepad_evdev.c).
 
@@ -43,7 +44,7 @@
 #include "host_settings.h"
 
 #define PORT_REPORT_UNREAD 500       /* reports in another form before a word about it */
-#define PORT_REPORT_FINE 0x00110000l /* the library's word for "done" */
+#define PORT_REPORT_FINE 0x00110000l /* hid.dll's status for success */
 #define PORT_REPORT_BEGINS_MS 5000   /* how long a new pad is waited for by those that came with it */
 #define PORT_REPORT_SILENT_MS 2000   /* so long without a report from one that has many a second: it is gone */
 #define PORT_HID_GENERIC_DESKTOP 1   /* usage page for axes and the direction pad */
@@ -158,7 +159,7 @@ void port_report_places(const struct port_report_pad *pad, unsigned places, unsi
 
 /* ---- a pad and its port ---- */
 
-/* whether a pad was plugged in a moment ago */
+/* whether the pad is open and its reader started less than PORT_REPORT_BEGINS_MS ago */
 static int port_report_is_new(const struct port_report_pad *pad)
 {
 	return pad->open && port_monotonic_ms() - pad->opened < PORT_REPORT_BEGINS_MS;
@@ -184,7 +185,17 @@ static int port_report_is_early(const struct port_report_pad *pad)
 	return 0;
 }
 
-/* a port for a pad that has none: whether it has one now. Table locked */
+/* hands a state to the pad's port */
+static void port_report_give(const struct port_report_pad *pad, const struct port_report_state *state)
+{
+	port_gamepad_set_state(pad->port, state->buttons, state->analog, state->stick[0], state->stick[1], state->stick[2],
+		state->stick[3]);
+}
+
+/* Try to give a port to a pad that has none: its last one if that is free,
+   otherwise any other. Returns 1 if the pad has a port now. A pad without a
+   last port has to wait in line while port_report_is_early returns 1.
+   The caller holds the table lock. */
 static int port_report_claim(struct port_report_pad *pad)
 {
 	pad->in_line = pad->last_port < 0 && port_report_is_early(pad);
@@ -196,13 +207,17 @@ static int port_report_claim(struct port_report_pad *pad)
 	if (pad->port < 0)
 		return 0;
 	pad->last_port = pad->port;
+	/* (a press given before port_gamepad_device waits for the game's read) */
+	if (pad->by_press)
+		port_report_give(pad, &pad->press);
 	port_gamepad_device(pad->port);
 	return 1;
 }
 
 /* Send the pad's state to the game when it gets a port or its state
    changes. If it has no port, try to claim one only when the duplicate
-   check allows it. Send nothing if it still has no port. */
+   check allows it. Send nothing if it still has no port. Forget the
+   press that was to bring it in, except while the pad waits in line. */
 static void port_report_publish(struct port_report_pad *pad, const struct port_report_state *state)
 {
 	int claimed_port = 0, warn_possible_duplicate = 0, may_play;
@@ -214,11 +229,12 @@ static void port_report_publish(struct port_report_pad *pad, const struct port_r
 	pad->in_line = 0;
 	if (pad->port < 0 && may_play)
 		claimed_port = port_report_claim(pad);
+	if (!pad->in_line)
+		pad->by_press = 0;
 	if (pad->port >= 0 && (claimed_port || memcmp(state, &pad->last, sizeof(*state)) != 0))
 	{
 		pad->last = *state;
-		port_gamepad_set_state(pad->port, state->buttons, state->analog, state->stick[0], state->stick[1], state->stick[2],
-			state->stick[3]);
+		port_report_give(pad, state);
 	}
 	if (claimed_port && pad->other_half)
 		fprintf(stderr, "port runtime: gamepads: the two halves of a gamepad (%04lx:%04lx and %04lx:%04lx) play in port %d\n",
@@ -245,18 +261,31 @@ static void port_report_leaves(struct port_report_pad *pad)
 	pad->gone = port_monotonic_ms();
 }
 
+/* Checks a complete pad's state for a duplicate and tries to publish the state.
+   If the comparison confirms a duplicate, the pad releases any port it has
+   so the library pad can try to claim it. */
+static void port_report_compare_and_publish(struct port_report_pad *front, const struct port_report_state *state)
+{
+	if (port_report_compare(front, state))
+		port_report_give_way(front);
+	port_report_publish(front, state);
+}
+
 /* Process a decoded state with the turn lock held. Join the halves
-   first if needed. Once the pad is complete, check for a duplicate,
-   give up the port to a matching library pad and try to publish the state. */
+   first if needed. Once the pad is complete, check for a duplicate
+   and try to send the state to the game. */
 static void port_report_take(struct port_report_pad *pad, struct port_report_state *state)
 {
 	struct port_report_pad *front = pad->kind->half ? port_report_join(pad, state) : pad;
 	if (front)
-	{
-		if (port_report_compare(front, state))
-			port_report_give_way(front);
-		port_report_publish(front, state);
-	}
+		port_report_compare_and_publish(front, state);
+}
+
+void port_report_judge_press(struct port_report_pad *pad)
+{
+	struct port_report_pad *const front = port_report_front(pad);
+	if (port_report_press_is_due(front))
+		port_report_compare_and_publish(front, &front->compared);
 }
 
 /* a pad out of its port, and a half apart from its other one. CLOSED: it was
@@ -287,7 +316,7 @@ int port_report_is_silent(struct port_report_pad *pad, long long now)
 	const unsigned heard = pad->heard;
 	const int was = pad->silent, stood_still = now - pad->looked_at > PORT_REPORT_SILENT_MS / 2;
 	pad->looked_at = now;
-	/* (the whole program did, as when the PC slept: the pad gets its time anew) */
+	/* After a long gap between checks, as when the PC sleeps, an active pad gets its time anew. */
 	if (heard && !was && stood_still)
 		pad->heard = (unsigned)now | 1;
 	else
@@ -309,7 +338,9 @@ int port_report_is_silent(struct port_report_pad *pad, long long now)
 
 /* ---- the pad's thread ---- */
 
-/* a pad that was pulled out, or switched off */
+/* Close a pad that was pulled out or switched off: stop sending to it, close
+   its file, take it out of its port and free its place in the table. The pad's
+   own thread calls this as its last step. */
 static void port_report_close(struct port_report_pad *pad)
 {
 	port_report_send_no_more(pad);
@@ -320,8 +351,11 @@ static void port_report_close(struct port_report_pad *pad)
 	pthread_mutex_unlock(&port_report_turn_lock);
 }
 
-/* a report of this number has come: the pad is within reach, and one of the steady
-   ones has to be followed by more. The turn lock held */
+/* Note that a report has come, so the pad is within reach. NUMBER is the
+   report's first byte. A steady report has to be followed by more, so its time
+   goes into heard. The lowest bit of that time is set, since 0 means that no
+   steady report is due. A short report after steady ones means that the pad
+   has started anew. The caller holds the turn lock. */
 static void port_report_heard(struct port_report_pad *pad, unsigned char number)
 {
 	if (number == pad->kind->steady[0] || number == pad->kind->steady[1])
@@ -345,9 +379,9 @@ static void *port_report_thread(void *argument)
 	int result, unread = 0;
 	for (;;)
 	{
-		/* the longest report the pad describes is what the library wants to
-		   be given; a pad without a cable may send a shorter one, whose rest
-		   is nothing */
+		/* hid.dll wants to be given the longest report that the pad
+		   describes. A pad without a cable may send a shorter one. The rest
+		   is then zero. */
 		got = 0;
 		memset(report, 0, pad->length);
 		if (!port_report_calls.read(pad->file, report, pad->length, &got, NULL))
@@ -513,12 +547,22 @@ void port_report_pads_search(void *library)
 	{
 		const struct port_report_kind *kind = port_report_kind_of(pads[i].model);
 		struct port_report_pad *pad;
-		if (!kind || port_joypad_chosen(pads[i].model) || !port_report_load(library))
+		if (!kind || port_joypad_skip_reports(pads[i].model) || !port_report_load(library))
 			continue;
 		pad = port_report_new(&pads[i], kind, swap && swap[0] == '1');
 		if (pad && port_report_open(pad) == 0)
 			port_report_tell_kept(&pads[i], kind);
 	}
+}
+
+int port_report_pads_away(void)
+{
+	int k, away = 0;
+	pthread_mutex_lock(&port_report_lock);
+	for (k = 0; k < PORT_REPORT_PADS; k++)
+		away |= port_report_pads[k].name[0] && !port_report_pads[k].open && port_report_pads[k].last_port >= 0;
+	pthread_mutex_unlock(&port_report_lock);
+	return away;
 }
 
 void port_report_pads_beside(int others_play, long long newest)

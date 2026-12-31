@@ -21,7 +21,8 @@
 
 /* the library of the "library-" modes, a DLL of its own with no C library:
    its last call (reason 0, with the process ending) says so on the
-   program's standard error, which windows_start_tests.py looks for */
+   program's standard error. The start-up must prevent that call, so
+   windows_start_tests.py counts the line as a fault */
 __declspec(dllimport) void *__stdcall GetStdHandle(unsigned long which);
 __declspec(dllimport) long __stdcall NtWriteFile(void *file, void *event, void *routine, void *data, void *result,
 	const void *bytes, unsigned long size, void *place, void *key);
@@ -408,7 +409,7 @@ __attribute__((noinline)) static void port_call_driver(void *(__cdecl *fill)(voi
    port_deep writes to an invalid address itself.
    Each call keeps 20 KB of zeroed variables below its caller's return address.
    It uses the next call's result to prevent a tail call. Asking for the frame's
-   address gives it a frame pointer, as every function of the game has. */
+   address gives it a frame pointer, as most functions of the game have. */
 static void *(__cdecl *port_deep_fill)(void *, int, unsigned int);
 __attribute__((noinline)) static int port_deep(int level)
 {
@@ -429,8 +430,9 @@ __attribute__((noinline)) static int port_deep(int level)
 
 static volatile int port_overflow_never;
 
-/* each call keeps 1,000 bytes of variables and uses its callee's result
-   (no tail call), until the stack is gone */
+/* Each call declares a 1,000-byte array and uses its callee's result
+   (no tail call), until the stack is gone. The compiler can keep just
+   the two bytes the function uses. */
 __attribute__((noinline)) static int port_overflow(int level)
 {
 	volatile char room[1000];
@@ -591,6 +593,8 @@ static void *(__cdecl *port_library_memset(void))(void *, int, unsigned int)
 	return (void *(__cdecl *)(void *, int, unsigned int))GetProcAddress(LoadLibraryA(name), "memset");
 }
 
+/* Crashes inside the C library DLL: its memset writes to an invalid address. The "library-" modes below are about
+   another DLL, the test's own. */
 static int mode_crash_library(void)
 {
 	void *(__cdecl *volatile fill)(void *, int, unsigned int) = port_library_memset();
@@ -617,7 +621,8 @@ static int mode_crash_data(void)
 	return 1;
 }
 
-/* the callers lie further up the stack than the first 4096 words */
+/* Crashes four calls deep in port_deep. Each call keeps 20,000 bytes of variables, so the callers lie further up the
+   stack than its first 4096 words, the most that a thread's line can give (PORT_PLACE_WORDS_MOST in start_places.h). */
 static int mode_crash_deep(void)
 {
 	_flushall();
@@ -677,7 +682,7 @@ static void __cdecl port_asks_for_places(void *unused)
 	port_places_asked = 1;
 }
 
-/* the main thread and the marked one say where they are, and both go on */
+/* A third thread reports where the main thread and the marked one are, and both go on. */
 static int mode_standstill(void)
 {
 	int waited;
@@ -740,17 +745,40 @@ static int mode_play_line(void)
 	return 0;
 }
 
-/* one whose pictures had stopped once, came again and stopped once more, and that the player then ended in the system's list
-   of programs */
+/* A game whose files are not in order. The start first runs the program for a look at the game data
+   (HALO2_PORT_DATA_CHECK), and only that run says what is wrong. */
+static int mode_play_question(void)
+{
+	static const char line[] = "port link: game data: a stand-in's shared.map is cut short\n";
+	if (getenv("HALO2_PORT_DATA_CHECK"))
+		_write(2, line, sizeof(line) - 1);
+	return 0;
+}
+
+/* what the environment says that the game ends with (windows_start_tests.py's PLAY_RUNS) */
+static unsigned int port_play_status(void)
+{
+	const char *status = getenv("HALO2_PORT_TEST_STATUS");
+	return status ? (unsigned int)atoi(status) : 0;
+}
+
+/* A game that the system ends with port_play_status. The start first runs the program for a look at the game data, and that
+   run ends well by itself. */
+static int mode_play_status(void)
+{
+	if (!getenv("HALO2_PORT_DATA_CHECK"))
+		TerminateProcess((void *)-1, port_play_status());
+	return 0;
+}
+
+/* A game whose pictures stop, come again and stop once more. The player ends it then. */
 static int mode_play_standstill(void)
 {
-	static const char lines[] = "port link: no new picture for 10 s. Where the game's threads are:\n"
+	static const char lines[] = "port link: no new picture for 10 s\n"
 		"port link: a new picture again, after 12 s\n"
-		"port link: no new picture for 10 s. Where the game's threads are:\n";
+		"port link: no new picture for 10 s\n";
 	port_play_lines(lines, sizeof(lines) - 1);
-	if (!getenv("HALO2_PORT_DATA_CHECK"))
-		TerminateProcess((void *)-1, 1);
-	return 0;
+	return mode_play_status();
 }
 
 /* one that was running out of memory addresses and closed itself, by the way of its window's close */
@@ -766,15 +794,6 @@ static int mode_play_addresses(void)
 static int mode_play_crash(void)
 {
 	return getenv("HALO2_PORT_DATA_CHECK") ? 0 : port_crash();
-}
-
-/* the system ends the program */
-static int mode_play_status(void)
-{
-	const char *status = getenv("HALO2_PORT_TEST_STATUS");
-	if (!getenv("HALO2_PORT_DATA_CHECK") && status)
-		TerminateProcess((void *)-1, (unsigned int)atoi(status));
-	return 0;
 }
 
 static int mode_play_refused(void)
@@ -801,7 +820,8 @@ static void port_take_on_exit(void)
 	port_check(on_exit(port_on_exit, &port_marker) == 0, "on_exit takes a function");
 }
 
-/* the exit-time functions of a run that ends on another thread or at an event */
+/* Registers the exit-time functions of a run that ends on another thread or at an event. The last one registered runs
+   first: port_where, then SECOND_TO_RUN, then on_exit's function, then port_before. */
 static void port_take_exit_functions(void (__cdecl *second_to_run)(void))
 {
 	atexit(port_before);
@@ -870,7 +890,7 @@ static int mode_library_window(void)
 }
 
 /* These four modes test how windows/run_program.py closes a window.
-   window-open and window-short handle a close request as the game does.
+   window-open and window-short request an interrupt at once, as the game does when it closes without waiting.
    They wait up to 60 and 15 seconds, respectively.
    window-deaf and window-stuck ignore the request. In window-stuck,
    an exit-time function also fails to finish in time. */
@@ -1080,6 +1100,7 @@ static const struct { const char *name; int (*run)(void); } port_modes[] = {
 	{"play-fine", mode_play_fine},
 	{"play-advice", mode_play_advice},
 	{"play-line", mode_play_line},
+	{"play-question", mode_play_question},
 	{"play-standstill", mode_play_standstill},
 	{"play-addresses", mode_play_addresses},
 	{"play-crash", mode_play_crash},

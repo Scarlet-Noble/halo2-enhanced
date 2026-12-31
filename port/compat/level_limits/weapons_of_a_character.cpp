@@ -1,7 +1,7 @@
 // Tests how a cutscene chooses a weapon from a character's own list. It uses that list when neither a player nor
 // the first starting profile supplies a weapon. There is room for four choices.
 
-#include "../../../src/cutscene_player_weapon.cpp"
+#include "../../../src/scripts/cutscene_player_weapon.cpp"
 #include "../network_limits/limits.h"
 
 enum { PLACES = 4, FIRST_WEAPON = 1, WEAPONS = 40 };
@@ -14,7 +14,7 @@ static s_unit_definition *character;
 static long chosen, notes;
 
 void port_game_note(char const *) { notes++; }
-long __fastcall players_first_active_local_player(void) { return NONE; }
+long __fastcall first_user_with_a_player(void) { return NONE; }
 void __fastcall object_placement_set_defaults(void *, long definition, long, s_effect_owner const *)
 {
 	chosen = definition;

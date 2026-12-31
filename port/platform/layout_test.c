@@ -4,7 +4,9 @@
    the game's C++ in its Windows and Linux forms, and as the Linux host's C, which
    aligns a 64-bit integer to 4 bytes where the game's build aligns it to 8.
    A record whose fields move between them would have the game and the
-   runtime read different words. Compiling is the whole test. */
+   runtime read different words. Compiling is the whole test: SIZE and PLACE
+   each declare an array type, and a wrong size or place gives it the size -1,
+   which the compiler refuses. */
 #include <stddef.h>
 
 #include "xtl.h"
@@ -33,7 +35,15 @@ SIZE(ULARGE_INTEGER, 8);
 SIZE(SYSTEMTIME, 0x10);
 
 /* graphics_device.h, graphics_setup.h */
+SIZE(struct D3DResource, 0xc);
+PLACE(struct D3DResource, Common, 0);
+PLACE(struct D3DResource, Data, 4);
+PLACE(struct D3DResource, Lock, 8);
 SIZE(struct D3DPalette, 0xc);
+PLACE(struct D3DPalette, Data, 4);
+PLACE(struct D3DPixelContainer, Lock, 8);
+PLACE(struct D3DPixelContainer, Format, 0xc);
+PLACE(struct D3DPixelContainer, Size, 0x10);
 SIZE(struct D3DTexture, 0x14);
 SIZE(struct D3DBaseTexture, 0x14);
 SIZE(struct D3DSurface, 0x18);

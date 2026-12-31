@@ -4,7 +4,7 @@ The console's linker saw every caller of a function and chose the registers as i
 if the code can read it before writing it. A push that saves a register or makes room does not count. A bit of the result
 stands for each: bits 0 to 5 for the whole-number registers in call.h's order, bits 8 to 15 for xmm0 to xmm7.
 
-The code is what objdump prints. port/compat/console_code_registers_test.py has an example of each form that counts here."""
+The code is what objdump prints. port/compat/console_code_registers_test.py has examples of the forms handled here."""
 
 import re
 
@@ -23,9 +23,16 @@ CLEARS = ("xor", "xorps", "pxor", "sub", "sbb")
 HIDDEN = {"cdq": ("eax", "edx"), "cwde": ("eax", ""), "idiv": ("eax edx", "eax edx"), "div": ("eax edx", "eax edx"),
           "mul": ("eax", "eax edx"), "sahf": ("eax", ""), "lahf": ("", "eax"), "rep": ("ecx", ""), "repz": ("ecx", ""),
           "repnz": ("ecx", "")}
-# a register put into itself: bytes that only bring the loop behind them to a better address
+# Moving a register to itself pads the code to align the next loop.
 FILLS = re.compile(r"(\w+),(?:\1|\[\1(?:\+eiz\*1)?\+0x0\])")
 RESULT = BITS["eax"] | BITS["xmm0"]
+
+
+def direct_target(word, operands):
+    """Return the address of a direct call or jump, or None for any other instruction."""
+    if word[0] in "cj" and re.fullmatch(r"0x[0-9a-f]+", operands):
+        return int(operands, 16)
+    return None
 
 
 def bits(text):
@@ -37,7 +44,7 @@ def bits(text):
 
 
 def reads_and_writes(word, operands):
-    """the registers that an instruction reads and those that it writes; calls and jumps are not asked for"""
+    """the registers that an instruction reads and those that it writes. step handles direct calls and jumps."""
     first, _, rest = operands.partition(",")
     if word in ("mov", "lea") and FILLS.fullmatch(operands):
         return 0, 0
@@ -56,8 +63,10 @@ def reads_and_writes(word, operands):
 
 
 def pushes_for_itself(code):
-    """The places of the pushes that hand nothing over: those that save a register which a pop puts back, and those of ecx at
-    the start, by which the console's compiler makes room for a variable."""
+    """Return the indices of pushes that appear to save registers or make room for local variables.
+    Treat a push of a register in KEPT as a save if a pop names it anywhere in the function.
+    The console's compiler also pushes ecx at the start to make room for a variable.
+    """
     restored = KEPT & {operands for _, word, operands in code if word == "pop"}
     found, opening = set(), True
     for i, (_, word, operands) in enumerate(code):
@@ -111,16 +120,19 @@ class Registers:
         return needed[0]
 
     def step(self, word, operands, places, i):
-        """(registers read, registers written, where the code goes on) for one instruction"""
+        """Return (registers read, registers written, where the code goes on) for instruction i.
+        The third is a tuple of indices into the function's code. It is None for the jump of a switch,
+        whose cases can start after any jmp or ret."""
         if word == "ret":
             return 0, 0, ()
-        target = word[0] in "cj" and re.fullmatch(r"0x([0-9a-f]+)", operands)
-        if target and word == "call":
-            return self.taken_by(int(target.group(1), 16)), RESULT, (i + 1,)
-        if target:
-            to = places.get(int(target.group(1), 16))
-            on = () if word == "jmp" else (i + 1,)
-            return (self.taken_by(int(target.group(1), 16)), 0, on) if to is None else (0, 0, on + (to,))
+        target = direct_target(word, operands)
+        if target is not None:
+            if word == "call":
+                return self.taken_by(target), RESULT, (i + 1,)
+            not_taken = () if word == "jmp" else (i + 1,)
+            if target in places:
+                return 0, 0, not_taken + (places[target],)
+            return self.taken_by(target), 0, not_taken
         if word == "jmp":
             return bits(operands), 0, None
         return (*reads_and_writes(word, operands), (i + 1,))

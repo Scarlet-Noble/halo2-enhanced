@@ -42,13 +42,14 @@ class ObjectBodies:
         self.relocs, self.placed = collections.defaultdict(list), collections.defaultdict(list)
         for h in self.heads:
             if h.kind == SHT_REL:
-                self.relocs[h.of] += [(at, info & 255, info >> 8) for at, info in ELF_REL.iter_unpack(
+                # An ELF32 relocation packs the symbol index above the low byte that gives its type.
+                self.relocs[h.of] += [(at, info & 0xff, info >> 8) for at, info in ELF_REL.iter_unpack(
                     data[h.start:h.start + h.length])]
         for v in self.relocs.values():
             v.sort()
-        for name, value, size, bind, kind, shndx in self.symbols:
+        for _, value, size, _, kind, shndx in self.symbols:
             if kind in (STT_OBJECT, STT_FUNC) and size and 0 < shndx < shnum:
-                self.placed[shndx].append((value, size, name))
+                self.placed[shndx].append((value, size))
 
     def text(self, table, off):
         at = self.heads[table].start + off
@@ -92,7 +93,7 @@ class ObjectBodies:
         if self.heads[shndx].flags & SHF_EXECINSTR:
             # The assembler can resolve a local call without a relocation. Compare the target's contents
             # so that moving the two functions apart does not count as a change.
-            starts = {start for start, _, _ in self.placed[shndx]}
+            starts = {start for start, _ in self.placed[shndx]}
             i = raw.find(b"\xe8")
             while 0 <= i <= len(raw) - 5:
                 to = at + i + 5 + struct.unpack_from("<i", raw, i + 1)[0]
@@ -108,8 +109,21 @@ class ObjectBodies:
         definitions. This stops cycles and limits how far the comparison follows references."""
         if (shndx, start) in way or len(way) > MAX_REFERENCE_DEPTH:
             return "again", off
-        length = max(n for at, n, _ in self.placed[shndx] if at == start)
+        length = max(n for at, n in self.placed[shndx] if at == start)
         return off, self.holds(shndx, start, length, way + ((shndx, start),))
+
+    def text_at(self, section, at):
+        """The bytes of the string that starts there, without its end. Sections of wide strings have a 2 in their names."""
+        text = self.bytes_at(section, at, MAX_STRING_BYTES)
+        if self.names[section].startswith(".rodata.str2"):
+            end = next((i for i in range(0, len(text), 2) if text[i:i + 2] == b"\0\0"), len(text))
+            return text[:end]
+        return text.split(b"\0", 1)[0]
+
+    def constant_at(self, section, at):
+        """Describe a reference into a section of constants of one width: how far into which constant."""
+        width = int(re.match(r"\d+", self.names[section][len(CONSTANT_SECTION_PREFIX):]).group(0))
+        return "constant", at % width, self.bytes_at(section, at - at % width, width)
 
     def refers(self, symbol, addend, how, shndx, at, size, way):
         """Describe a relocation target for comparison. symbol is its symbol index and how is the relocation type.
@@ -128,15 +142,10 @@ class ObjectBodies:
         if flags & SHF_WRITE:
             return "its own variable", self.own, target_section_name, to
         if target_section_name.startswith(".rodata.str"):
-            text = self.bytes_at(target, to, MAX_STRING_BYTES)
-            if target_section_name.startswith(".rodata.str2"):
-                end = next((i for i in range(0, len(text), 2) if text[i:i + 2] == b"\0\0"), len(text))
-                return "text", text[:end]
-            return "text", text.split(b"\0", 1)[0]
+            return "text", self.text_at(target, to)
         if target_section_name.startswith(CONSTANT_SECTION_PREFIX):
-            width = int(re.match(r"\d+", target_section_name[len(CONSTANT_SECTION_PREFIX):]).group(0))
-            return "constant", to % width, self.bytes_at(target, to - to % width, width)
-        for start, length, _ in self.placed[target]:
+            return self.constant_at(target, to)
+        for start, length in self.placed[target]:
             if start <= to < start + length:
                 return self.local(target, start, to - start, way)
         # a table with no name of its own (a switch's): its first words
@@ -235,10 +244,10 @@ def list_bodies(link):
     Return unlisted names and names with more forms than listed."""
     columns = ("symbol", "mangled", "kind", "forms", "each form's size and files", "the link keeps", "in the known list")
     why = "a Linux-named object reaches its own copy of a class table another way than another file's" if not link.microsoft else \
-        "an optimised file's copy depends on what else the file holds; the unoptimised link lists them" if link.args.game_opt \
+        "an optimized file's copy depends on what else the file holds; the unoptimized link lists them" if link.args.game_opt \
         else ""
     if why:
-        link.list("bodies.tsv", columns, ())
+        link.write_list("bodies.tsv", columns, ())
         link.tell("bodies", "one name, two bodies: not looked for (%s)" % why)
         return []
     objects = [(key, ROOT / key) for key in link.keys() if key in link.tables]
@@ -254,7 +263,7 @@ def list_bodies(link):
             files += " (+%d)" % (len(keys) - 4)
         return "%d bytes in %d: %s" % (size, len(keys), files)
 
-    link.list("bodies.tsv", columns, (
+    link.write_list("bodies.tsv", columns, (
         (plain.get(name, name), name, kind, len(forms), "; ".join(format_form(size, keys) for size, keys in forms),
          link.file_of(keeps), words.get(("body", name), "")) for name, kind, forms, keeps in rows))
     link.tell("bodies", "one name, two bodies: of %d names two or more objects define for the linker to keep one, %d whose "
@@ -276,9 +285,9 @@ def list_signatures(link):
     # reach.py writes one row per differing form. Add the reference form against which it compares them.
     words, new, gone = names_against_known(dict((key, n + 1) for key, n in found.items()), known, link.whole_game)
     plain = demangle_all(sorted(set(r[1] for r in rows) | set(n for _, n in gone)))
-    link.list("signatures.tsv", ("kind", "symbol", "mangled", "held to", "it says", "others say", "those files",
-                                 "in the known list"),
-              ([r[0], plain.get(r[1], r[1])] + r[1:] + [words.get((r[0], r[1]), "")] for r in rows))
+    link.write_list("signatures.tsv", ("kind", "symbol", "mangled", "held to", "it says", "others say", "those files",
+                                       "in the known list"),
+                    ([r[0], plain.get(r[1], r[1])] + r[1:] + [words.get((r[0], r[1]), "")] for r in rows))
     kinds = collections.Counter(r[0] for r in rows)
     link.tell("loops", "one name, two signatures: %s; %d passed another way by a caller than by the definition, %d globals "
               "declared larger than defined (signatures.tsv); %s" % (

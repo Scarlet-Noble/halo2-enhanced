@@ -12,13 +12,15 @@
 
 /* ---- the game's memory ---- */
 
+#define PORT_LEVEL_BLOCK (PORT_VIDEO_CACHED + PORT_PHYSICAL_START)
 #define PORT_LEVEL_MAX_TABLE_ENTRIES 0x100000u
 #define PORT_LEVEL_BITMAP_BYTES 0x74
 
-/* Accept cached addresses in video memory. Also accept the adjoining
-   map data block below it when the tag table lies in that block.
-   Return NULL unless the entire requested range fits. */
-#define PORT_LEVEL_BLOCK 0x80061000u
+/* Returns a pointer to the bytes at an address of the game's, or NULL
+   unless the entire range lies in memory that is accepted here. Cached
+   addresses in video memory are accepted. The adjoining map data block
+   below it, from PORT_LEVEL_BLOCK up, is accepted too when the tag table
+   lies in that block. */
 unsigned char const *port_level_at(DWORD address, DWORD bytes)
 {
 	DWORD from = PORT_VIDEO_CACHED + PORT_VIDEO_PHYSICAL_START, end = PORT_VIDEO_CACHED + PORT_VIDEO_PHYSICAL_END;
@@ -37,11 +39,6 @@ DWORD port_level_dword(unsigned char const *at)
 	return value;
 }
 
-unsigned port_level_word(unsigned char const *at)
-{
-	return at[0] | (unsigned)at[1] << 8;
-}
-
 struct port_level_table port_level_table_of(unsigned char const *at)
 {
 	struct port_level_table t;
@@ -50,7 +47,8 @@ struct port_level_table port_level_table_of(unsigned char const *at)
 	return t;
 }
 
-/* a table's entry, or NULL past its end or outside the game's memory */
+/* A table's entry, or NULL past its end or outside the game's memory.
+   Tables with more than PORT_LEVEL_MAX_TABLE_ENTRIES entries also return NULL. */
 unsigned char const *port_level_entry_of(struct port_level_table t, DWORD index, DWORD bytes)
 {
 	if (index >= t.count || t.count > PORT_LEVEL_MAX_TABLE_ENTRIES)
@@ -61,7 +59,7 @@ unsigned char const *port_level_entry_of(struct port_level_table t, DWORD index,
 struct port_level_range port_level_range_of(unsigned char const *at)
 {
 	struct port_level_range r;
-	unsigned packed = port_level_word(at);
+	unsigned packed = port_word16(at);
 	r.first = packed & 0x1ff;
 	r.count = packed >> 9;
 	return r;
@@ -84,12 +82,12 @@ unsigned char const *port_level_tag(DWORD handle, DWORD *data)
 
 /* ---- the textures ---- */
 
-static int port_level_power(int size)
+static int port_level_is_power_of_two(int size)
 {
 	return size > 0 && !(size & (size - 1));
 }
 
-static int port_level_log(int size)
+static int port_level_floor_log2(int size)
 {
 	int log = 0;
 	while (size > 1)
@@ -100,6 +98,29 @@ static int port_level_log(int size)
 	return log;
 }
 
+/* Device codes from bitmap_layout.h. Linear textures store consecutive rows.
+   The two OWN_COLOR codes are for 32-bit bitmaps with the flag PORT_BITMAP_OWN_COLOR. */
+enum
+{
+	PORT_DEVICE_GRAY8 = 0x00,
+	PORT_DEVICE_ALPHA_GRAY8 = 0x01,
+	PORT_DEVICE_XRGB8888 = 0x07,
+	PORT_DEVICE_PALETTE = 0x0b,
+	PORT_DEVICE_DXT1 = 0x0c,
+	PORT_DEVICE_DXT3 = 0x0e,
+	PORT_DEVICE_DXT5 = 0x0f,
+	PORT_DEVICE_ARGB8888_LINEAR = 0x12,
+	PORT_DEVICE_GRAY8_LINEAR = 0x13,
+	PORT_DEVICE_ALPHA8 = 0x19,
+	PORT_DEVICE_ALPHA8_GRAY8 = 0x1a,
+	PORT_DEVICE_ALPHA_GRAY8_LINEAR = 0x1b,
+	PORT_DEVICE_XRGB8888_LINEAR = 0x1e,
+	PORT_DEVICE_ALPHA8_LINEAR = 0x1f,
+	PORT_DEVICE_ALPHA8_GRAY8_LINEAR = 0x20,
+	PORT_DEVICE_OWN_COLOR = 0x33,
+	PORT_DEVICE_OWN_COLOR_LINEAR = 0x36
+};
+
 /* Gives texture formats that make the same shader shape a common format.
    The shape depends on layout, power-of-two dimensions, mipmaps and channel
    divisors. Many differences between eight-bit formats do not affect it. */
@@ -107,10 +128,13 @@ static DWORD port_level_format(DWORD format)
 {
 	switch (format)
 	{
-	case 0x00: case 0x01: case 0x07: case 0x0b: case 0x0c: case 0x0e: case 0x0f: case 0x19: case 0x1a:
-		return 0x06;
-	case 0x13: case 0x1b: case 0x1e: case 0x1f: case 0x20:
-		return 0x12;
+	case PORT_DEVICE_GRAY8: case PORT_DEVICE_ALPHA_GRAY8: case PORT_DEVICE_XRGB8888:
+	case PORT_DEVICE_PALETTE: case PORT_DEVICE_DXT1: case PORT_DEVICE_DXT3: case PORT_DEVICE_DXT5:
+	case PORT_DEVICE_ALPHA8: case PORT_DEVICE_ALPHA8_GRAY8:
+		return D3DFMT_A8R8G8B8;
+	case PORT_DEVICE_GRAY8_LINEAR: case PORT_DEVICE_ALPHA_GRAY8_LINEAR: case PORT_DEVICE_XRGB8888_LINEAR:
+	case PORT_DEVICE_ALPHA8_LINEAR: case PORT_DEVICE_ALPHA8_GRAY8_LINEAR:
+		return PORT_DEVICE_ARGB8888_LINEAR;
 	default:
 		return format;
 	}
@@ -125,8 +149,9 @@ void port_level_header_swizzled(DWORD format, int type, int levels, DWORD *heade
 	*size = 0;
 }
 
-/* a linear texture's or a surface's (64 by 64, or sides that are no powers
-   of two) */
+/* Builds the header of a linear texture or a surface with one level. With
+   POWERS set it is 64 by 64 texels. Otherwise it is 60 by 60, so that its
+   sides are no powers of two. */
 void port_level_header_linear(DWORD format, int powers, DWORD *header, DWORD *size)
 {
 	DWORD side = powers ? 64 : 60;
@@ -144,7 +169,7 @@ void port_level_bind_texture(struct D3DBaseTexture *headers, DWORD stage, DWORD 
 	if (format)
 	{
 		header->Common = PORT_COMMON_TYPE_TEXTURE | 1;
-		header->Data = 0x61000u;
+		header->Data = PORT_PHYSICAL_START;
 		header->Format = format;
 		header->Size = size;
 		port_graphics.textures[stage] = header;
@@ -161,15 +186,16 @@ static struct port_level_table port_level_bitmap_table(DWORD tag)
 	return port_level_table_of(entry + 0x44);
 }
 
-/* Bitmap flags and formats from bitmap_sequences.h, device formats from bitmap_layout.h. */
+/* Bitmap flags and formats from bitmap_sequences.h. */
 enum
 {
 	PORT_BITMAP_LINEAR = 0x10,
 	PORT_BITMAP_OWN_COLOR = 0x20,
+	PORT_BITMAP_RGB565 = 6,
+	PORT_BITMAP_ARGB1555 = 8,
+	PORT_BITMAP_ARGB4444 = 9,
 	PORT_BITMAP_COLOR_8 = 10,
-	PORT_BITMAP_ALPHA_8_COLOR_8 = 11,
-	PORT_DEVICE_OWN_COLOR = 0x33,
-	PORT_DEVICE_OWN_COLOR_LINEAR = 0x36
+	PORT_BITMAP_ALPHA_8_COLOR_8 = 11
 };
 
 /* Builds a representative bitmap header using the rules in texture_cache_level_build_texture.
@@ -178,37 +204,38 @@ enum
 int port_level_bitmap(DWORD tag, DWORD index, DWORD *header, DWORD *size)
 {
 	unsigned char const *b = port_level_entry_of(port_level_bitmap_table(tag), index, PORT_LEVEL_BITMAP_BYTES);
-	int width, height, depth, type, format, flags, extra_levels, most, side, linear, device_format;
+	int width, height, depth, type, format, flags, extra_levels, most, side, linear, device_format, sides_are_powers;
 	if (!b)
 		return 0;
-	width = (short)port_level_word(b + 4);
-	height = (short)port_level_word(b + 6);
+	width = (short)port_word16(b + 4);
+	height = (short)port_word16(b + 6);
 	depth = (signed char)b[8];
-	type = (short)port_level_word(b + 0xa);
-	format = (short)port_level_word(b + 0xc);
-	flags = (int)port_level_word(b + 0xe);
+	type = (short)port_word16(b + 0xa);
+	format = (short)port_word16(b + 0xc);
+	flags = (int)port_word16(b + 0xe);
 	linear = (flags & PORT_BITMAP_LINEAR) != 0;
 	device_format = port_format_of_bitmap(format, linear);
 	if (width <= 0 || height <= 0 || device_format < 0)
 		return 0;
 	if ((flags & PORT_BITMAP_OWN_COLOR) && (format == PORT_BITMAP_COLOR_8 || format == PORT_BITMAP_ALPHA_8_COLOR_8))
 		device_format = linear ? PORT_DEVICE_OWN_COLOR_LINEAR : PORT_DEVICE_OWN_COLOR;
+	sides_are_powers = port_level_is_power_of_two(width) && port_level_is_power_of_two(height);
 	if (linear)
 	{
-		port_level_header_linear((DWORD)device_format, port_level_power(width) && port_level_power(height), header, size);
+		port_level_header_linear((DWORD)device_format, sides_are_powers, header, size);
 		return 1;
 	}
 	/* the levels after the first: as many as the bitmap says, no more than
 	   its sides have (the blocks' formats stop at a block) */
 	most = 0;
-	if (port_level_power(width) && port_level_power(height) && port_level_power(depth))
+	if (sides_are_powers && port_level_is_power_of_two(depth))
 	{
 		side = width > height ? width : height;
 		if (port_format_compressed((DWORD)device_format))
 			side /= 4;
-		most = port_level_log(side > depth ? side : depth);
+		most = port_level_floor_log2(side > depth ? side : depth);
 	}
-	extra_levels = (short)port_level_word(b + 0x14);
+	extra_levels = (short)port_word16(b + 0x14);
 	if (extra_levels > most)
 		extra_levels = most;
 	if (extra_levels < 0)
@@ -222,11 +249,11 @@ int port_level_bitmap(DWORD tag, DWORD index, DWORD *header, DWORD *size)
    each need their own group. All other formats share group 0. */
 static int port_level_precision_group(unsigned char const *b)
 {
-	switch ((short)port_level_word(b + 0xc))
+	switch ((short)port_word16(b + 0xc))
 	{
-	case 6: return 1;                    /* 5-6-5 */
-	case 8: return 2;                    /* 1-5-5-5 */
-	case 9: return 3;                    /* 4-4-4-4 */
+	case PORT_BITMAP_RGB565: return 1;
+	case PORT_BITMAP_ARGB1555: return 2;
+	case PORT_BITMAP_ARGB4444: return 3;
 	default: return 0;
 	}
 }
@@ -278,8 +305,10 @@ enum
 };
 
 /* Builds a header for an engine texture in the variant selected by way.
-   shader_load_textures handles the light map itself.
-   Returns 0 for no header, 1 for a texture or 2 to mark this stage in the pass's surfaces mask. */
+   mode is the texture's number in e_engine_texture.
+   Returns 0 for no header, 1 for a texture or 2 to mark this stage in the pass's surfaces mask.
+   The light map uses bitmap 0 of the first lighting record, or the default bitmap if that fails.
+   Unlike shader_load_textures, it skips the count, section checksum and current bitmap index checks. */
 int port_level_own(int mode, int way, DWORD *header, DWORD *size)
 {
 	unsigned char const *at;
@@ -294,9 +323,12 @@ int port_level_own(int mode, int way, DWORD *header, DWORD *size)
 	case PORT_LEVEL_DEPTH_LOOKUP_SECOND:
 		return port_level_global(0x14, 1, header, size);
 	case PORT_LEVEL_LIGHT: case PORT_LEVEL_LIGHT_BITMAP: case PORT_LEVEL_CROSSHAIR:
-		/* stand in for the light's texture or the crosshair with
-		   blocks with levels, as the ones met */
-		port_level_header_swizzled(0xc, 0, 6, header, size);
+			/* Build a representative header for the light or crosshair.
+			   This example uses a compressed texture with six levels.
+			   The game can also bind a render target.
+			   For shader selection, port_level_header_swizzled
+			   represents DXT1 as A8R8G8B8 and several levels as four. */
+		port_level_header_swizzled(PORT_DEVICE_DXT1, 0, 6, header, size);
 		return 1;
 	case PORT_LEVEL_LIGHTMAP:
 		at = port_level_at((DWORD)(uintptr_t)port_level_lightmap, 0x88);
@@ -306,20 +338,20 @@ int port_level_own(int mode, int way, DWORD *header, DWORD *size)
 		return port_level_global(0x64, 0, header, size);
 	case PORT_LEVEL_INTERFACE_PICTURE:
 		if (way == PORT_LEVEL_PICTURE_SWIZZLED)
-			port_level_header_swizzled(0x1a, 0, 1, header, size);
+			port_level_header_swizzled(PORT_DEVICE_ALPHA8_GRAY8, 0, 1, header, size);
 		else
-			port_level_header_linear(way == PORT_LEVEL_PICTURE_WORDS || way == PORT_LEVEL_SMALL ? 0x1d : 0x12,
-				way == PORT_LEVEL_SMALL, header, size);
+			port_level_header_linear(way == PORT_LEVEL_PICTURE_WORDS || way == PORT_LEVEL_SMALL ?
+				PORT_DEVICE_ARGB4444_LINEAR : PORT_DEVICE_ARGB8888_LINEAR, way == PORT_LEVEL_SMALL, header, size);
 		return 1;
 	case PORT_LEVEL_MATERIAL_BITMAP:
-		port_level_header_swizzled(0x1a, 0, 1, header, size);
+		port_level_header_swizzled(PORT_DEVICE_ALPHA8_GRAY8, 0, 1, header, size);
 		return 1;
 	case PORT_LEVEL_OBJECT_SHADOW_MAP:
-		port_level_header_linear(0x12, 1, header, size);
+		port_level_header_linear(PORT_DEVICE_ARGB8888_LINEAR, 1, header, size);
 		return 2;
 	case PORT_LEVEL_SHADOW_DEPTH:
-		/* the light's depths, read through the shadow compare: a square one's,
-		   or those of a target as large as the picture */
+		/* The light's depths, read through the shadow compare.
+		   The two headers represent sides that are powers of two and sides that are not. */
 		port_level_header_linear(PORT_SHADOW_FORMAT, way != PORT_LEVEL_TARGET, header, size);
 		return 1;
 	case PORT_LEVEL_CLEARED:
@@ -328,9 +360,9 @@ int port_level_own(int mode, int way, DWORD *header, DWORD *size)
 		/* (a few of its targets are swizzled, with sides that are powers of
 		   two: the water's own picture) */
 		if (way == PORT_LEVEL_TARGET)
-			port_level_header_swizzled(0x06, 0, 1, header, size);
+			port_level_header_swizzled(D3DFMT_A8R8G8B8, 0, 1, header, size);
 		else
-			port_level_header_linear(0x12, 0, header, size);
+			port_level_header_linear(PORT_DEVICE_ARGB8888_LINEAR, 0, header, size);
 		return 2;
 	}
 }

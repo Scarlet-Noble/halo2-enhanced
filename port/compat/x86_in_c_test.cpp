@@ -26,7 +26,8 @@ typedef unsigned char byte;
 #define TEXT(x) TEXT_OF(x)
 #define IN(name) TEXT(name.FORM)
 /* On 32-bit x86, compile the assembly from .inc files in namespace block.
-   Every build compiles the replacements from .call files in namespace call. */
+   Every build compiles the replacements from .call files in namespace call.
+   BESIDE runs the assembly form of a call on 32-bit x86 and does nothing elsewhere. */
 #if defined(__i386__)
 #define ON_A_PC 1
 #define BESIDE(what) block::what
@@ -152,7 +153,8 @@ static void report_result(const result *r)
 	failed |= r->wrong != 0 || r->inputs == 0;
 }
 
-/* ---- Each try generates inputs. The checksum reuses its buffer. The zero-based trial number i selects special cases. ---- */
+/* ---- Each try generates the inputs of one trial. On 32-bit x86 it compares both forms.
+   The zero-based trial number i selects special cases. ---- */
 
 #define ALIGNED __attribute__((aligned(16)))
 
@@ -195,7 +197,7 @@ static void try_bsf_bsr(result *r, long i)
 	SAME_BITS(highest_bit, (mask));
 }
 
-static void try_colours(result *r, long i)
+static void try_colors(result *r, long i)
 {
 	ALIGNED real a[16];
 	numbers(a, 4, i % 2);
@@ -212,6 +214,7 @@ static void try_pixel32_interpolate(result *r, long i)
 	SAME_BITS(pixel32, (t, second, first));
 }
 
+/* Keeps its buffer from one trial to the next and changes up to four bytes of it each time. */
 static void try_checksum(result *r, long i)
 {
 	static byte buffer[512];
@@ -221,68 +224,84 @@ static void try_checksum(result *r, long i)
 	SAME_BITS(checksum, (buffer + at, size));
 }
 
+/* Allow arbitrary float bits every eighth trial, starting with trial zero. */
+static bool use_wild_inputs(long i)
+{
+	return i % 8 == 0;
+}
+
 static void try_dot9(result *r, long i)
 {
 	ALIGNED real a[16], b[16];
-	numbers(a, 9, i % 8 == 0);
-	numbers(b, 9, i % 8 == 0);
+	numbers(a, 9, use_wild_inputs(i));
+	numbers(b, 9, use_wild_inputs(i));
 	SAME_REAL(dot9, (a, b));
 }
 
 static void try_squared_distance(result *r, long i)
 {
 	ALIGNED real a[16];
-	numbers(a, 6, i % 8 == 0);
+	numbers(a, 6, use_wild_inputs(i));
 	SAME_REAL(squared_distance, (a, a + 3));
 }
+
+/* Only the first part of each aligned buffer belongs to the transform. */
+enum
+{
+	k_matrix_floats = 1 + 9 + 3,       /* scale, three rows, translation */
+	k_orientation_floats = 4 + 3 + 1,  /* quaternion, translation, scale */
+	k_points_per_trial = 4,
+	k_point_coordinates = 3 * k_points_per_trial
+};
 
 static void try_transform_points(result *r, long i)
 {
 	ALIGNED real a[16], left[16], right[16];
-	numbers(a, 13, i % 8 == 0);
-	numbers(left, 12, i % 8 == 0);
+	numbers(a, k_matrix_floats, use_wild_inputs(i));
+	numbers(left, k_point_coordinates, use_wild_inputs(i));
 	memcpy(right, left, sizeof right);
-	const long count = next_word() % 5;
+	const long count = next_word() % (k_points_per_trial + 1);
 	/* Transform up to four points in place. Compare all four so a write
 	   beyond count also shows up. */
 	BESIDE(points(a, count, left, left));
 	call::points(a, count, right, right);
-	same_reals(r, left, right, 12);
+	same_reals(r, left, right, k_point_coordinates);
 }
 
 static void try_transform_product(result *r, long i)
 {
 	ALIGNED real a[16], b[16], left[16], right[16];
-	const bool overwrite_first = i % 3 == 1;
-	const bool overwrite_second = i % 3 == 2;
-	numbers(a, 13, i % 8 == 0);
-	numbers(b, 13, i % 8 == 0);
+	const long destination = i % 3;  /* Zero writes to a separate buffer. */
+	const bool overwrite_first = destination == 1;
+	const bool overwrite_second = destination == 2;
+	numbers(a, k_matrix_floats, use_wild_inputs(i));
+	numbers(b, k_matrix_floats, use_wild_inputs(i));
 	memcpy(left, overwrite_first ? a : b, sizeof left);
 	memcpy(right, left, sizeof right);
 	BESIDE(product(overwrite_first ? left : a, overwrite_second ? left : b, left));
 	call::product(overwrite_first ? right : a, overwrite_second ? right : b, right);
-	same_reals(r, left, right, 13);
+	same_reals(r, left, right, k_matrix_floats);
 }
 
 static void try_orientation_to_matrix(result *r, long i)
 {
 	ALIGNED real a[16], left[16], right[16];
-	numbers(a, 8, i % 8 == 0);
+	numbers(a, k_orientation_floats, use_wild_inputs(i));
 	/* Small quaternions exercise the identity rotation case near zero length. */
 	if (i % 5 == 0)
 		for (int k = 0; k < 4; k++)
 			a[k] *= 0.01f;
 	BESIDE(to_matrix(left, a));
 	call::to_matrix(right, a);
-	same_reals(r, left, right, 13);
+	same_reals(r, left, right, k_matrix_floats);
 }
 
 static void try_rotation_between(result *r, long i)
 {
 	ALIGNED real a[16], b[16], left[16], right[16];
-	numbers(a, 4, i % 8 == 0);
-	numbers(b, 4, i % 8 == 0);
-	const real t = number(i % 8 == 0);
+	numbers(a, 4, use_wild_inputs(i));
+	numbers(b, 4, use_wild_inputs(i));
+	const real t = number(use_wild_inputs(i));
 	BESIDE(between(a, b, t, left));
 	call::between(a, b, t, right);
 	same_reals(r, left, right, 4);
@@ -305,7 +324,7 @@ static void try_rotation_blend(result *r, long i)
 {
 	ALIGNED real left[16], right[16];
 	uint32_t from[2] = {next_word(), next_word()}, to[2] = {next_word(), next_word()};
-	const real t0 = number(i % 8 == 0), t1 = number(i % 8 == 0);
+	const real t0 = number(use_wild_inputs(i)), t1 = number(use_wild_inputs(i));
 	BESIDE(blend_macro(from, to, t0, t1, left));
 	call::blend_macro(from, to, t0, t1, right);
 	same_reals(r, left, right, 4);
@@ -314,10 +333,10 @@ static void try_rotation_blend(result *r, long i)
 static void try_rotation_blend_shorter(result *r, long i)
 {
 	ALIGNED real b[16], left[16], right[16];
-	numbers(left, 4, i % 8 == 0);
-	numbers(b, 4, i % 8 == 0);
+	numbers(left, 4, use_wild_inputs(i));
+	numbers(b, 4, use_wild_inputs(i));
 	memcpy(right, left, sizeof right);
-	const real t = number(i % 8 == 0);
+	const real t = number(use_wild_inputs(i));
 	BESIDE(shorter(left, b, t));
 	call::shorter(right, b, t);
 	same_reals(r, left, right, 4);
@@ -326,8 +345,8 @@ static void try_rotation_blend_shorter(result *r, long i)
 static void try_rotation_product(result *r, long i)
 {
 	ALIGNED real a[16], b[16], left[16], right[16];
-	numbers(a, 4, i % 8 == 0);
-	numbers(b, 4, i % 8 == 0);
+	numbers(a, 4, use_wild_inputs(i));
+	numbers(b, 4, use_wild_inputs(i));
 	BESIDE(multiply(a, b, left));
 	call::multiply(a, b, right);
 	same_reals(r, left, right, 4);
@@ -346,6 +365,7 @@ static void try_xmmintrin(result *r, long i)
 	BOTH(__builtin_ia32_minps(p.v, q.v), PORT_MINPS(p.v, q.v));
 	BOTH(__builtin_ia32_maxps(p.v, q.v), PORT_MAXPS(p.v, q.v));
 	x = p;
+	/* Newer versions of clang have no built-in function for this instruction. */
 	__asm__("sqrtss %0, %0" : "+x"(x.v));
 	BOTH(x.v, _mm_sqrt_ss(p).v);
 	BOTH(__builtin_ia32_rsqrtss(p.v), _mm_rsqrt_ss(p).v);
@@ -367,7 +387,7 @@ static const struct { const char *name; void (*try_one)(result *r, long i); } su
 	{"rsqrtss", try_rsqrtss},
 	{"rcpss", try_rcpss},
 	{"bsf, bsr", try_bsf_bsr},
-	{"colours", try_colours},
+	{"colors", try_colors},
 	{"pixel32_interpolate", try_pixel32_interpolate},
 	{"checksum", try_checksum},
 	{"dot9", try_dot9},

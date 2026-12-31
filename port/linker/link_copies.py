@@ -1,4 +1,6 @@
-"""Copies of the objects as the linkers take them: names without '@', and a few definitions and calls changed."""
+"""Copies of the objects as the linkers take them: names without '@', and a few definitions and calls changed.
+port/link.py calls read_objects, then name_for_the_linkers, then copy_objects. The steps between them fill in Renames.
+assembled makes an object from assembly text that the link writes itself."""
 
 import collections
 import json
@@ -134,7 +136,8 @@ def rename_objects(objs, keys, tables, mapping, outdir, jobs, weaken=None, own_m
 
 
 def copies_note(mapping, weaken, own_maps, aside, copied, kept, failed):
-    """What rename_objects did, in a line."""
+    """Return the summary line on what rename_objects did.
+    A name of own_maps that is also in aside is a file's private copy, so it does not count as a called name."""
     count = lambda sets: sum(len(names) for names in sets.values())
     calls = len(set(name for key, names in own_maps.items() for name in names if name not in aside.get(key, ())))
     return "%d names with '@' renamed%s%s%s in %d objects (link-objects/)%s%s" % (
@@ -190,6 +193,10 @@ def assembled(link, source, text):
     return None
 
 
+# The report uses "V" for every definition made weak here, including functions.
+REPORT_WEAK_DEFINITION = "V"
+
+
 def copy_objects(link):
     """Make the object copies and update the symbol tables used for reports.
     Reports keep the original names for private copies, counted calls and names containing '@' except renamed data."""
@@ -216,9 +223,8 @@ def copy_objects(link):
         for row in link.replaced:
             if row[3] == link.file_of(key) and row[5].startswith("replaced"):
                 row[5] = "not replaced: objcopy could not copy the game file's object"
-    # The report uses "V" for every definition made weak here, including functions.
     for key, names in renames.weak.items():
-        update_symbols(key, lambda n, t, s: (n, "V" if n in names and t in STRONG_TYPES else t, s))
+        update_symbols(key, lambda n, t, s: (n, REPORT_WEAK_DEFINITION if n in names and t in STRONG_TYPES else t, s))
     for key in tables if renames.data else ():
         update_symbols(key, lambda n, t, s: (renames.data.get(n, n), t, s))
     for key, calls in renames.calls.items():

@@ -14,14 +14,16 @@
 #include "disc_files.h"
 #include "host_paths.h"
 #include "runtime.h"
+#include "lost_files.h"
 
 #define PORT_PATH_SIZE 1024
+#define PORT_FIND_PATTERN_SIZE 256
 
 struct port_find
 {
 	struct port_disc_folder *directory; /* on any drive; d: can be the disc's image */
 	char folder[PORT_PATH_SIZE];
-	char pattern[256];
+	char pattern[PORT_FIND_PATTERN_SIZE];
 };
 
 /* Close the directory and free the search, whether or not it received a handle. */
@@ -70,14 +72,18 @@ static int port_find_matches(const char *pattern, const char *name)
 	return *pattern == 0;
 }
 
-/* the next name that matches, without regard to case ("*.*" is every
-   name, with a dot or not); 0 at the end */
+/* Puts the next name that matches the pattern in data, with its attributes
+   and the time of its last write. Returns 1, or 0 at the end. ASCII case does
+   not matter, and "*.*" is every name, with a dot or not. A name too long for
+   data is passed over. An entry that is there but whose status cannot be
+   read is given as a normal file with no time. */
 static int port_find_next(struct port_find *find, WIN32_FIND_DATA *data)
 {
 	const char *name;
 	while ((name = port_disc_folder_next(find->directory)) != NULL)
 	{
-		char path[PORT_PATH_SIZE + 256];
+		/* The slash takes the place of the folder's terminating zero. */
+		char path[sizeof(find->folder) + sizeof(data->cFileName)];
 		struct port_disc_status status;
 		if (strcmp(find->pattern, "*.*") != 0 && !port_find_matches(find->pattern, name))
 			continue;
@@ -147,6 +153,7 @@ static void *port_find_open(const char *console_pattern, WIN32_FIND_DATA *data)
 		port_set_error(PORT_ERROR_NOT_ENOUGH_MEMORY);
 		return NULL;
 	}
+	port_name_waits(port_path_drive(console_folder));
 	/* a pattern alone is on d:, as a name alone is */
 	if (port_host_path(console_folder[0] ? console_folder : "d:", find->folder, sizeof(find->folder)) != 0 ||
 		strlen(name) >= sizeof(find->pattern))

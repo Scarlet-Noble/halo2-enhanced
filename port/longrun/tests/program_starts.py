@@ -1,9 +1,10 @@
-"""Test how trouble.py sets up a run on Linux and Windows.
+"""Test how evening.py, trouble.py and keys.py start the program on Linux and Windows (starts/), and what they put before it.
 
-Start at program_starts(). It builds the stand-ins and runs the checks.
+Start at program_starts(), the last function. It builds the stand-ins and runs the checks.
 Small programs in host/ exercise the stand-in clock and sound card. Temporary drives exercise
-write restrictions and a full disk. The Windows tests check startup files, process selection,
-symbol lookup and the exports of the sound and gamepad libraries without running Wine."""
+write restrictions and a full disk. The Windows checks run without starting Wine. They check the start's settings and
+batch file, which process is the game's, the names in a map file, and what the sound and gamepad libraries export.
+The export checks need 32-bit Windows DLLs in a Wine installation directory."""
 
 import mmap
 import os
@@ -35,7 +36,13 @@ def built(folder, name):
     return program
 
 
+REQUESTED_WAIT_SECONDS = 0.1  # wait_ns in waits_by_the_clock.c
+WAIT_LIMIT_SECONDS = 2
+CLOCK_JUMP_TOLERANCE_SECONDS = 20
+
+
 def clock(folder):
+    """Check the clock jump and the duration of each wait on both sides of it."""
     ask = folder / "clock.txt"
     ask.write_text("0\n")
     p = subprocess.Popen([str(built(folder, "waits_by_the_clock"))], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
@@ -50,7 +57,8 @@ def clock(folder):
         rest = p.communicate()[0].split()
     # The program prints three waits and "go", then how far the clock jumped and the three waits again, in seconds.
     waits = [float(w) for w in first[:3] + rest[1:]]
-    return check(len(waits) == 6 and all(0.1 <= w < 2 for w in waits) and abs(float(rest[0]) - CLOCK_NIGHT) < 20,
+    return check(len(waits) == 6 and all(REQUESTED_WAIT_SECONDS <= w < WAIT_LIMIT_SECONDS for w in waits)
+                 and abs(float(rest[0]) - CLOCK_NIGHT) < CLOCK_JUMP_TOLERANCE_SECONDS,
                  "a night on the steady clock, and waits as long as before", "%s %s" % (first, rest))
 
 
@@ -89,14 +97,19 @@ def card(folder):
         ended = p.wait(20)
     except subprocess.TimeoutExpired:
         p.kill()
-        ended = p.wait()
+        # The cleanup kill gives the same status as the stand-in's kill.
+        p.wait()
+        ended = "timed out"
     return bad + check(early is None and ended == -signal.SIGKILL and not ask.exists(),
-                       "a program that is gone in the middle of a save", "%s, then %s" % (early, ended))
+                       "a program that is gone in the middle of a save, and not before",
+                       "before the save it had %s; it ended with %s; its request %s" % (
+                           "not ended" if early is None else "ended with %s" % early, ended,
+                           "is still there" if ask.exists() else "is gone"))
 
 
 def a_start(folder, case):
     """Delete the case's old drives and prepare a Run for CASE with one complete save. Leave the process unstarted."""
-    args = SimpleNamespace(image=pathlib.Path("/bin/sleep"), disk="1m", out=folder, pictures=False)
+    args = SimpleNamespace(image=pathlib.Path("/bin/sleep"), disk="1m", out=folder, pictures=False, graphics="vulkan")
     run = Run(args, case, None, None, folder / case, folder / (case + "-drives"), 1)
     shutil.rmtree(run.drives, ignore_errors=True)
     for part in ("u/a", "z"):
@@ -161,7 +174,8 @@ def closed_folder(folder):
     again = written()
     p.communicate()
     return check((shut, outside, again) == (["0", "0", "1"], True, ["1"] * 3),
-                 "the saves' folder closed for the program alone and open again, the cache's never closed", "%s %s %s" % (shut, outside, again))
+                 "the saves' folder closed for the program alone and open again, the cache's never closed",
+                 "%s %s %s" % (shut, outside, again))
 
 
 def small_disk(folder):
@@ -193,12 +207,18 @@ def small_disk(folder):
     return bad
 
 
+def symbol_address(index):
+    """Return the address of the four-byte global at INDEX in a simulated symbol table."""
+    return 0x500000 + index * 4
+
+
 def linux_names():
     """Check symbol addresses from a Linux image's symbol table, for '@' and each sign that link.py can write in its place.
     A member of a class with a global's name is another variable."""
     names, wrong = sorted(reading.NAMES), []
+    expected = {name: symbol_address(i) for i, name in enumerate(names)}
     for sign in "@" + LINK_NAME_CHARS:
-        table = "".join("%08x B %s\n" % (0x500000 + i * 4, n if n == reading.SOUND else ("?%s@@3HA" % n).replace("@", sign))
+        table = "".join("%08x B %s\n" % (symbol_address(i), n if n == reading.SOUND else ("?%s@@3HA" % n).replace("@", sign))
                         for i, n in enumerate(names))
         table = ("00400000 B ?%s@c_other@@2HA\n" % reading.TIME).replace("@", sign) + table
         with mock.patch.object(reading.subprocess, "run", return_value=SimpleNamespace(stdout=table)):
@@ -206,7 +226,7 @@ def linux_names():
                 got = reading.symbols("image-run.elf", names)
             except SystemExit as e:
                 got = e
-        if got != {n: 0x500000 + i * 4 for i, n in enumerate(names)}:
+        if got != expected:
             wrong.append("with '%s': %s" % (sign, got))
     return check(not wrong, "the names of a Linux image from its symbol table", "; ".join(wrong))
 
@@ -216,9 +236,9 @@ def windows_names(folder):
     Then distinguish a process running an executable from one that only maps it for reading."""
     image, names = folder / "image.exe", sorted(set(trouble.NAMES))
     image.with_suffix(".map").write_text(" Address         Publics by Value              Rva+Base       Lib:Object\n\n" + "".join(
-        " 0003:%08x       %s 00000000%08x     one.obj\n" % (i * 4, "?%s@@3HA" % n if i % 2 else "_" + n, 0x500000 + i * 4)
+        " 0003:%08x       %s 00000000%08x     one.obj\n" % (i * 4, "?%s@@3HA" % n if i % 2 else "_" + n, symbol_address(i))
         for i, n in enumerate(names)))
-    bad = check(windows_symbols(image, names) == {n: 0x500000 + i * 4 for i, n in enumerate(names)},
+    bad = check(windows_symbols(image, names) == {n: symbol_address(i) for i, n in enumerate(names)},
                 "the names of a Windows image from its map file")
     program = folder / "one image.exe"
     shutil.copy(os.path.realpath(sys.executable), program)
@@ -250,7 +270,7 @@ def windows_process(folder):
         time.sleep(0.2)
         with mock.patch.object(wine, "below", lambda top: [waits.pid, plays.pid]), \
                 mock.patch.object(wine, "image_at", lambda pid, image: 0x400000), mock.patch.object(wine, "Memory", Begun):
-            return check(run.attach().pid == plays.pid and run.game[0] == plays.pid,
+            return check(run.attach().pid == plays.pid and run.game_process == plays.pid,
                          "of two processes of the program the one is taken in which the game has begun")
     finally:
         for p in (waits, plays):
@@ -261,7 +281,7 @@ def windows_process(folder):
 def windows_settings(folder, case):
     """Check the run's Wine prefix, environment, Windows paths and exit status."""
     source_prefix, drive = folder / "wine", "Z:" + str(folder).replace("/", "\\")
-    args = SimpleNamespace(out=folder / "out", data="/games", xbe="/games/one.xbe", pictures=False,
+    args = SimpleNamespace(out=folder / "out", data="/games", xbe="/games/one.xbe", pictures=False, graphics="software",
                            windows=True, wine_prefix=source_prefix,
                            image=folder / "image.exe")
     run_seconds = 100
@@ -270,9 +290,10 @@ def windows_settings(folder, case):
     own_prefix(source_prefix, run.prefix)
     env, batch = run.environment(), (run.folder / "start.bat").read_text()
     paths = {"HALO2_PORT_ROOT": drive + "\\" + case + "-drives", "HALO2_PORT_DRIVE_D": "Z:\\games", "WINEPREFIX": str(run.prefix),
-             "HALO2_PORT_WINDOWS_SECONDS": str(run_seconds + 30)}
+             "HALO2_PORT_WINDOWS_SECONDS": str(run_seconds + 30), "HALO2_PORT_GRAPHICS": args.graphics}
     not_windows = [name for name in env if name.startswith("SDL_") or name in ("DISPLAY", "HALO2_PORT_WINDOW_DRIVER")]
     bad = check(paths.items() <= env.items() and not not_windows and ("LD_PRELOAD" in env) == (case == "sleep-night") and
+                env.get("HALO2_PORT_CAMPAIGN_PLAYERS") == ("4" if case == "level4" else None) and
                 drive + "\\image.exe" in batch,
                 "%s: the settings of the Windows program, its paths as it sees them and a time limit" % case)
     none = run.status()
@@ -304,8 +325,10 @@ def program_starts(folder):
     if not shutil.which("clang"):
         return check(False, "clang builds the stand-ins")
     stand_ins.build(folder)
-    bad = clock(folder) + card(folder) + folders(folder) + closed_folder(folder) + small_disk(folder) + linux_names() + windows_names(folder) + windows_process(folder)
+    bad = clock(folder) + card(folder) + folders(folder) + closed_folder(folder) + small_disk(folder)
+    bad += linux_names() + windows_names(folder) + windows_process(folder)
     (folder / "wine" / "drive_c").mkdir(parents=True)
     for name in ("system.reg", "user.reg", "userdef.reg", ".update-timestamp"):
         (folder / "wine" / name).write_text(name)
-    return bad + windows_settings(folder, "closes-menus") + windows_settings(folder, "sleep-night") + windows_libraries(folder)
+    return bad + windows_settings(folder, "closes-menus") + windows_settings(folder, "sleep-night") + \
+        windows_settings(folder, "level4") + windows_libraries(folder)

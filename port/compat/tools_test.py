@@ -12,6 +12,7 @@ import contextlib
 import hashlib
 import io
 import locale
+import os
 import struct
 import subprocess
 import sys
@@ -23,8 +24,10 @@ from unittest.mock import Mock, patch
 
 import assembly_carry_test as assembly
 import console_code_test as console_code
+import console_results_test
 import evaluation_order_test as evaluation
 import float_order
+import float_unit
 import float_unit_test as floats
 import game_tests
 import host_differences_test
@@ -32,8 +35,11 @@ import kept_objects
 import limits
 import msvc_runtime_test as runtime
 import narrow_parameters
+import replaced_names_test
 import two_forms_test as two_forms
 import type_reports
+import x86_in_c_test
+from registers import BITS  # console_code_test.py puts console_code/ on the path
 
 
 class SourceTests(unittest.TestCase):
@@ -55,8 +61,19 @@ mov ecx, 2
 add eax, ecx
 mov ebx, esi
 #NO_APP"""
+        # None means that the value survives. The search skips esi because the compiler sets it to esp.
         self.assertEqual(assembly.judge(listing), [
             ("example", "eax", None), ("example", "ecx", "the compiler writes it in between: mov ecx, 2")])
+
+    def test_effect_pairs(self):
+        empty, read, write, call = (evaluation.Effects() for _ in range(4))
+        read.reads.add((None, "x"))
+        write.writes.add((None, "x"))
+        call.calls.add(("f", ()))
+        reader = evaluation.Reader({}, set(), "test")
+        reader.note(SimpleNamespace(file="test.cpp", line=1), "+", [empty, read, write, call, read])
+        self.assertEqual([(left, right) for *_, left, right in reader.pairs],
+                         [(read, write), (read, call), (write, call), (write, read), (call, read)])
 
     def test_call_effects(self):
         # The two functions call one another. A write through their argument
@@ -75,7 +92,20 @@ mov ebx, esi
         self.assertEqual(program.shared((set(), set(), {("caller", ())}), read), set())
         self.assertEqual(program.shared(({(None, "y")}, set(), set()), (set(), {(None, "x")}, set())), set())
 
+    def test_recursion_takes_on_other_calls(self):
+        # The function calls itself with its two arguments exchanged, and then another one that writes through the first.
+        # The write reaches both arguments only if the call to itself is looked at again.
+        first, second = ("given", 0), ("given", 1)
+        program = evaluation.Program({
+            "exchange": (set(), set(), [("exchange", ((0, second), (1, first))), ("write", ((0, first),))]),
+            "write": (set(), {(first, "field x")}, []),
+        }, {}, set())
+        write = (set(), set(), {("exchange", ((0, first), (1, second)))})
+        read = ({(first, "field x"), (second, "field x")}, set(), set())
+        self.assertEqual(program.shared(write, read), read[0])
+
     def test_conflict_description(self):
+        # The description names at most four places in sorted order, so z is left out.
         self.assertEqual(evaluation.shown([]), "")
         places = [(None, "z"), (("given", 0), "field x"), (("local", "s"), ""), (None, "a"), (None, "b")]
         self.assertEqual(evaluation.shown(places), "a, b, the variable s, what it is given, field x")
@@ -101,6 +131,20 @@ mov ebx, esi
         self.assertEqual(rows[1:-1], ["  f.cpp:4 parameter 1 char as short"])
         self.assertIn("1 of 1 files do not compile", rows[-1])
 
+    def test_call_groups(self):
+        # Two pointer types at one site. A repeated line adds nothing to either group.
+        functions = SimpleNamespace(read_names=lambda addresses: None, name=lambda address: "long __cdecl step(long)")
+        call = "port runtime: call at f:4 of 0x00000001 through '%s'\n"
+        log = call % "void (*)(long)" + (call % "long (*)(char)") * 2
+        summary = list(type_reports.report_calls(log, functions, False))
+        listed = list(type_reports.report_calls(log, functions, True))
+        count = len(summary)
+        self.assertEqual(listed[:count], summary)
+        self.assertIn("parameter 1 long as char", summary[1])
+        self.assertEqual(listed[count], "every place of such a call with each pointer type used there: 2")
+        self.assertEqual(listed[count + 1:], ["  f:4 through long (*)(char): long __cdecl step(long)",
+                                              "  f:4 through void (*)(long): long __cdecl step(long)"])
+
     def test_stack_reports(self):
         functions = SimpleNamespace(read_names=lambda addresses: None, around=lambda address: 16, name=lambda start: "step")
         write = ("port runtime: a write past the variables of the function at 0x%08x: "
@@ -109,6 +153,16 @@ mov ebx, esi
         rows = list(type_reports.report_stack(log, functions))
         self.assertEqual(rows[1:], ["  in step (+0x3)", "  the host library's report, without an address",
                                     "  at 0x00000000, outside the program's named code"])
+
+    def test_llvm_names_and_offsets(self):
+        types = float_order.Types('%"two fields" = type { i8, float }')
+        address = '[3 x %"two fields"], ptr %p, i32 -1, i32 %index, i32 1'
+        self.assertEqual(types.place(address), ("%p", -20, [("%index", 8)]))
+        packed = '<{ i8, [2 x double] }>, ptr %p, i32 0, i32 1, i32 1'
+        self.assertEqual(types.place(packed), ("%p", 9, []))
+        for pointer in ('@"global name"', '%"local name"', '@a.b$1', '%0'):
+            load = float_order.LOAD.match('  %"a value" = load float, ptr ' + pointer)
+            self.assertEqual(load.groups(), ('%"a value"', pointer))
 
     def test_fields_in_descending_order(self):
         lines = ["  %p = load ptr, ptr %base", "  %q = getelementptr float, ptr %p, i32 1",
@@ -131,6 +185,54 @@ mov ebx, esi
 
 
 class DriverTests(unittest.TestCase):
+    def test_rounding_source_and_cache_key(self):
+        # A wrapper supplies the cache key. Its included game file supplies the rounding flags.
+        with tempfile.TemporaryDirectory() as folder:
+            wrapper = Path(folder, "wrapper.cpp")
+            other = Path(folder, "other.cpp")
+            game = Path(folder, "src/game.cpp")
+            game.parent.mkdir()
+            game.touch()
+            other.touch()
+            wrapper.write_text('#include "src/game.cpp"\n')
+            command = ["clang++", str(other), str(wrapper), str(Path(folder, "missing.cpp"))]
+            with patch.object(float_unit, "of_the_game", lambda path: path == str(game)):
+                self.assertEqual(float_unit.game_file(["clang++", str(game)]), str(game))
+                self.assertEqual(float_unit.game_file(command), str(game))
+                self.assertIsNone(float_unit.game_file(command[-1:]))
+            # Even if an option happens to name a file, it cannot supply the game's flags.
+            with patch.object(os.path, "isfile", return_value=True):
+                self.assertIsNone(float_unit.game_file(["-DNAME=other.cpp"]))
+            with patch.dict(os.environ, HALO2_PORT_KEPT_OBJECTS=folder), \
+                    patch.object(kept_objects, "KeptObject") as kept:
+                self.assertEqual(float_unit.compile_or_find(command, False), 0)
+                self.assertEqual(kept.call_args.args[2], str(wrapper))
+
+    def test_light_projection_mode_report(self):
+        # Existing commands select the test by its file name.
+        stem = "light_kind_without_a_case"
+        result = subprocess.CompletedProcess([], 0, "", "")
+        with patch.object(sys, "argv", ["console_results_test.py", stem]), \
+                patch.object(game_tests, "build_and_run", return_value=result) as run, \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(console_results_test.main(), 0)
+        self.assertEqual(run.call_count, 2)
+        for level in ("-O0", "-O2"):
+            self.assertIn("light projection mode without a case, " + level, output.getvalue())
+
+    def test_playlist_name_lifetime(self):
+        compiler = Mock()
+        compiler.command.return_value = ["clang++"]
+        get = "matchmaking_hopper_get_name"
+        copy = "call x86_thiscallcc void %"
+        end = "@llvm.lifetime.end.p0(i64 32,"
+        row = "define void @bind_item_row@c_playlist_saved_game_file_list {\n%s\n}"
+        with patch.object(game_tests, "run") as run:
+            for steps, expected in (([], False), ([copy, get, copy, end], True),
+                                    ([copy, get, end], False), ([get, copy, end, copy], False)):
+                run.return_value.stdout = row % "\n".join(steps) if steps else ""
+                self.assertEqual(console_results_test.playlist_name_lives(compiler, "."), expected)
+
     def test_cache_names(self):
         # Empty parts still contribute a separator. A non-UTF-8 file name must round trip.
         data = b"a\0\0\xff"
@@ -154,6 +256,15 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(game_tests.run(command, text=False).stdout, b"\xff")
         self.assertEqual(game_tests.run(command).stdout, b"\xff".decode(locale.getpreferredencoding(False), "replace"))
 
+    def test_replacement_build_failure(self):
+        compiler = SimpleNamespace(command=lambda source, folder: ["clang", source])
+        # The report keeps the last 600 characters of the output: 595 times x and the word error.
+        steps = [subprocess.CompletedProcess([], 0), subprocess.CompletedProcess([], 1, "x" * 600, "error")]
+        with patch.object(game_tests, "Compiler", return_value=compiler), patch.object(subprocess, "run", side_effect=steps), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(replaced_names_test.main(), 1)
+        self.assertEqual(output.getvalue(), "FAIL: a step of the build: " + "x" * 595 + "error\n")
+
     def test_host_math_order(self):
         # The order within each precision determines the random seed for each function.
         with tempfile.TemporaryDirectory() as folder:
@@ -176,15 +287,15 @@ class DriverTests(unittest.TestCase):
         # Its console address is 1 and its port address is 2.
         # A console record holds the calls, the variables, the count of floating-point operations and
         # the stack words popped. The default search needs at least two of those operations.
-        # The row uses "i" for int, "A" for the port's cdecl and 0x0 for no argument in a register.
+        # The row uses "i" for int, "A" for the port's cdecl and 0x2 for the console's argument in ecx.
         name = "?twice@@YAHH@Z"
         console = SimpleNamespace(starts=[1], name={1: name}, facts={1: (set(), {}, 1, 1)},
-                                  registers=SimpleNamespace(taken_by=lambda start: 0),
+                                  registers=SimpleNamespace(taken_by=lambda start: BITS["ecx"]),
                                   works_on=lambda start: {}, parts=[], base=0, size=0)
         self.assertEqual(console_code.choose(console, {name: (2, 4)}, False, []), [])
         console.facts[1] = (set(), {}, 2, 1)
         chosen = console_code.choose(console, {name: (2, 4)}, False, [])
-        self.assertIn('{"twice", (void *)0x2, 0x1, "i", \'i\', \'A\', 1, 0x0, NULL, 0}', console_code.table(console, chosen))
+        self.assertIn('{"twice", (void *)0x2, 0x1, "i", \'i\', \'A\', 1, 0x2, NULL, 0}', console_code.table(console, chosen))
 
     def test_implicit_pointers(self):
         self.assertEqual(console_code.Signature("?get@Thing@@QAEHXZ").arguments, "P")
@@ -193,10 +304,11 @@ class DriverTests(unittest.TestCase):
 
     def test_console_result_helpers(self):
         source = Path(__file__).with_name("console_results_helpers_test.cpp")
+        folders = [word for folder in game_tests.source_tree.include_folders()
+                   for word in ("-iquote", game_tests.ROOT / folder)]
         with tempfile.TemporaryDirectory() as folder:
             program = Path(folder, "helpers")
-            subprocess.run(["clang++", "-std=c++11", "-fms-extensions", "-iquote", game_tests.ROOT / "include",
-                            source, "-o", program], check=True)
+            subprocess.run(["clang++", "-std=c++11", "-fms-extensions", *folders, source, "-o", program], check=True)
             subprocess.run([program], check=True)
 
     def test_stack_fill_is_a_call(self):
@@ -209,22 +321,96 @@ class DriverTests(unittest.TestCase):
             code = subprocess.check_output(["objdump", "-dr", obj], text=True)
             self.assertRegex(code, r"\bcall\b.*\n.*port_fill_stack")
 
+    @staticmethod
+    def two_part_stream(first, second):
+        """Return the records for parts a and b. Each holds the letter, 1 for a known console result,
+        the console result and the result of this build."""
+        return struct.pack("8I", ord("a"), 1, *first, ord("b"), 1, *second)
+
+    def run_two_forms(self, run, parts, status):
+        """Run a two-part test at both levels and return the report and number of decoded streams."""
+        compiler = SimpleNamespace(levels={"-O0": ["-O0"], "-O2": ["-O2"]})
+        with patch.multiple(game_tests, Compiler=lambda: compiler, tests_in=lambda folder: [Path("f.cpp")],
+                            words_of=lambda test, mark: parts, build_and_run=run), \
+                patch.object(two_forms, "numbers", wraps=two_forms.numbers) as decode, \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(two_forms.main(), status)
+        return output.getvalue(), decode.call_count
+
     def test_two_forms_decodes_each_run_once(self):
         # Both parts share one output stream per build. Only the second part depends on GAME_BUILD.
         def run(compiler, sources, flags, stem, text):
             on = int(flags[-1].split("=")[1])
-            data = struct.pack("8I", ord("a"), 1, 4, 4, ord("b"), 1, 1, on)
-            return subprocess.CompletedProcess([], 0, data)
+            return subprocess.CompletedProcess([], 0, self.two_part_stream((4, 4), (1, on)))
 
-        compiler = SimpleNamespace(levels={"-O0": ["-O0"], "-O2": ["-O2"]})
-        parts = ["a agree: first", "b differ: second"]
-        with patch.multiple(two_forms.game_tests, Compiler=lambda: compiler, tests_in=lambda folder: [Path("f.cpp")],
-                            words_of=lambda test, mark: parts, build_and_run=run), \
-                patch.object(two_forms, "numbers", wraps=two_forms.numbers) as decode, \
-                contextlib.redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(two_forms.main(), 0)
-        self.assertEqual(decode.call_count, 4)
-        self.assertIn("two forms: 4 of 4 pass", output.getvalue())
+        output, decoded = self.run_two_forms(run, ["a agree: first", "b differ: second"], 0)
+        self.assertEqual(decoded, 4)
+        self.assertIn("two forms: 4 of 4 pass", output)
+
+    def test_two_forms_failure_order(self):
+        # Both builds fail at the second level. Report the first failure under each part.
+        error = Mock()
+        error.decode.return_value = "first failure"
+
+        def run(compiler, sources, flags, stem, text):
+            if "-O2" in flags:
+                return subprocess.CompletedProcess([], 2, b"", error if flags[-1].endswith("1") else b"second failure")
+            return subprocess.CompletedProcess([], 0, self.two_part_stream((4, 4), (5, 5)))
+
+        output, decoded = self.run_two_forms(run, ["a agree: first", "b agree: second"], 1)
+        self.assertEqual(decoded, 2)
+        error.decode.assert_called_once_with(errors="replace")
+        self.assertEqual([line.split(":")[0] for line in output.splitlines()], [
+            "ok   first, -O0", "FAIL first, -O2", "first failure",
+            "ok   second, -O0", "FAIL second, -O2", "first failure", "two forms"])
+
+    def test_stale_operand_in_call(self):
+        source = x86_in_c_test.source_program()
+        instructions = ["bsr eax, value", "mov result, eax"]
+        block, names = source.numbered(instructions)
+        with tempfile.TemporaryDirectory() as folder:
+            file = Path(folder, "bits.cpp")
+            assembly = "__asm { " + " ; ".join(instructions) + " }"
+            file.write_text("int highest(int value) { int result; " + assembly + " return result; }\n")
+            found = {block: (file, assembly, instructions, names)}
+            self.assertEqual(x86_in_c_test.names_do_not_matter(source, found), [])
+            # Keep the old input in the replacement even though the parameter was renamed.
+            source.CALLS = [("highest_bit", block, "$2 = x86_bsr(value, $2);")]
+            self.assertIn("a renamed variable is not in the call", x86_in_c_test.names_do_not_matter(source, found))
+
+    def test_x86_arguments(self):
+        # Only optimized PC bodies get the exhaustive run. Vectors always print checksums.
+        success = subprocess.CompletedProcess([], 0, "", "")
+        for kind, level, processor, every, extra in (
+                ("bodies", "2", "pc", True, ["every"]), ("bodies", "2", "pc", False, []),
+                ("bodies", "0", "pc", True, []), ("bodies", "2", "arm", True, []),
+                ("vectors", "0", "pc", False, ["sums"]), ("vectors", "2", "arm", True, ["sums"])):
+            with patch.object(subprocess, "run", return_value=success) as run:
+                x86_in_c_test.build_and_run(kind, level, processor, 9, every, [])
+            self.assertEqual(run.call_args.args[0][1:], ["9"] + extra)
+
+    def test_arm_columns(self):
+        with patch.object(floats, "results_on_arm", lambda folder, kind, sse: (kind, sse)):
+            self.assertEqual(floats.on_arm(floats.ROOT), [
+                ("arm", 0, ("arm", True)), ("arm", 1, ("arm", False)),
+                ("arm64-32", 0, ("arm64-32", True)), ("arm64-32", 1, ("arm64-32", False))])
+
+    def test_arm_rounding_modes(self):
+        probe = game_tests.load("probe", floats.ROOT / "port/probe.py")
+        rules = game_tests.load("console_floats", floats.HERE / "not_x86/console_floats.py")
+        answers = game_tests.load("answers", floats.HERE / "not_x86/same_answers.py")
+        modes = []
+
+        def compile_patterns(command, obj, env):
+            modes.append(rules.Floats(command).rounding_option)
+            return SimpleNamespace(returncode=0)
+
+        probe.arm_object = compile_patterns
+        success = SimpleNamespace(returncode=0, stdout="")
+        with tempfile.TemporaryDirectory() as folder, patch.object(floats, "run", return_value=success), \
+                patch.object(game_tests, "load", lambda name, path: probe if name == "port_probe" else answers):
+            floats.on_arm(Path(folder))
+        self.assertCountEqual(modes, ["--sse", "--whole"] * 2)
 
     def test_pattern_arguments(self):
         types = ["float *", "double", "v3 *", "float", "s_fields *", "float const *", "float"]
@@ -263,7 +449,8 @@ class DriverTests(unittest.TestCase):
         self.assertTrue(runtime.refuses_delete(1, "00000012", refused)[0])
 
     def test_print_columns(self):
-        # The Linux program supplies both columns in one run. Windows supplies only the first.
+        # For integers the Linux program supplies both columns in one run. Windows supplies only the first.
+        # For floats both programs supply only the first column.
         host, windows = Mock(), Mock()
         host.print_programs.return_value = [("", "linux")]
         host.start.return_value = (0, "1.0\n7\t7\n", "")

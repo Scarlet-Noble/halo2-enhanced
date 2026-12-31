@@ -2,15 +2,16 @@
    graphics card's image takes, a host C test of port/speed/test.py's. It takes
    graphics_texels.c in whole.
 
-   Each level has random bytes, a random kind and size: in the swizzled order,
-   in rows with room between them, or in compressed blocks, whose last ones may
-   lie half outside. Its bytes over their divisors must be the numbers
+   Each level has random bytes, a random kind and size. Its texels are in
+   swizzled order (interleaved column and row bits), in rows with padding
+   or in compressed blocks that may extend past the edges.
+   Its bytes over their divisors must be the numbers
    port_sampler_decode gives, to the bit; no byte past the level may be
    written; and the same texels four together (port_texels_fours) must be each
    texel, the one after it, the one below and the one below and after. A kind
    that has no such bytes, and a divisor one too small, must be refused.
 
-   Argument 1: how many levels; 2: another row of random numbers. With "time" in
+   Argument 1: how many levels; 2: which of the test's random sequences (0, 1, ...). With "time" in
    place of them it prints how long each kind takes a texel, the long way and
    this one.
 
@@ -29,13 +30,15 @@ static unsigned test_random(void)
 }
 
 #define TEST_SIDE 512
+#define TEST_GUARD_BYTES 16
 static BYTE test_memory[2 * (TEST_SIDE + 16) * (TEST_SIDE + 16) * 4];
 static DWORD test_palette[256];
-static BYTE __attribute__((aligned(16))) test_out[TEST_SIDE * TEST_SIDE * 4 + 16];
-static BYTE test_fours[TEST_SIDE * TEST_SIDE * 16 + 16];
+static BYTE __attribute__((aligned(16))) test_out[TEST_SIDE * TEST_SIDE * 4 + TEST_GUARD_BYTES];
+static BYTE test_fours[TEST_SIDE * TEST_SIDE * 16 + TEST_GUARD_BYTES];
 static float test_values[TEST_SIDE * TEST_SIDE * 4];
 
-/* the kinds with bytes, and what each channel is over */
+/* The kinds of texel that can go straight to bytes. BYTES is the size of a texel, 0 for compressed blocks.
+   OVER has the divisor of each channel: red, green, blue, alpha. */
 static struct { int kind; int bytes; float over[4]; } const test_kinds[] = {
 	{ PORT_TEXEL_ARGB8888, 4, { 255, 255, 255, 255 } }, { PORT_TEXEL_XRGB8888, 4, { 255, 255, 255, 255 } },
 	{ PORT_TEXEL_ARGB4444, 2, { 15, 15, 15, 15 } }, { PORT_TEXEL_ARGB1555, 2, { 31, 31, 31, 255 } },
@@ -46,8 +49,8 @@ static struct { int kind; int bytes; float over[4]; } const test_kinds[] = {
 	{ PORT_TEXEL_DXT3, 0, { 255, 255, 255, 255 } }, { PORT_TEXEL_DXT5, 0, { 255, 255, 255, 255 } } };
 #define TEST_KINDS (sizeof(test_kinds) / sizeof(test_kinds[0]))
 
-/* a sampler WIDTH by HEIGHT of a texture of the kind WHICH; behind its level a
-   smaller one, but for a texture in rows */
+/* Set up a WIDTH by HEIGHT texture sampler of kind WHICH. A smaller mip level
+   follows the first unless the texture is stored in rows. */
 static void test_sampler(struct port_sampler *s, unsigned which, int swizzled, DWORD width, DWORD height)
 {
 	memset(s, 0, sizeof(*s));
@@ -83,35 +86,36 @@ static double test_now(void)
 /* how long each kind takes a texel, decoded and straight to bytes */
 static void test_time(void)
 {
+	enum { side = 256, texels = side * side, decode_runs = 8, byte_runs = 64 };
 	struct port_sampler s;
 	unsigned i;
 	int k;
 	for (i = 0; i < TEST_KINDS; i++)
 	{
 		double begun, decoded, given;
-		test_sampler(&s, i, test_kinds[i].bytes != 0, 256, 256);
+		test_sampler(&s, i, test_kinds[i].bytes != 0, side, side);
 		begun = test_now();
-		for (k = 0; k < 8; k++)
+		for (k = 0; k < decode_runs; k++)
 			port_sampler_decode(&s, 0, 0, test_values);
 		decoded = test_now();
-		for (k = 0; k < 64; k++)
+		for (k = 0; k < byte_runs; k++)
 			port_sampler_bytes(&s, 0, 0, test_kinds[i].over, test_out);
 		given = test_now();
-		printf("kind %d: decoded %.2f ns a texel, straight to bytes %.2f\n", test_kinds[i].kind, (decoded - begun) / 8 / 65536,
-			(given - decoded) / 64 / 65536);
+		printf("kind %d: decoded %.2f ns a texel, straight to bytes %.2f\n", test_kinds[i].kind,
+			(decoded - begun) / decode_runs / texels, (given - decoded) / byte_runs / texels);
 	}
 }
 
-/* sixteen bytes behind what is written, which must stay as they are */
+/* Fill the 16 bytes after the output before conversion. test_guard_broken checks them afterward. */
 static void test_guard(BYTE *past)
 {
-	memset(past, 0x5a, 16);
+	memset(past, 0x5a, TEST_GUARD_BYTES);
 }
 
 static int test_guard_broken(BYTE const *past)
 {
 	unsigned k;
-	for (k = 0; k < 16; k++)
+	for (k = 0; k < TEST_GUARD_BYTES; k++)
 		if (past[k] != 0x5a)
 			return 1;
 	return 0;
@@ -177,9 +181,10 @@ int main(int argc, char **argv)
 	{
 		struct port_sampler s;
 		unsigned which = test_random() % TEST_KINDS;
-		int const swizzled = test_kinds[which].bytes && test_random() % 3, whole = swizzled || !test_kinds[which].bytes;
-		DWORD width = whole ? 1u << test_random() % 9 : 1 + test_random() % 200;
-		DWORD height = whole ? 1u << test_random() % 9 : 1 + test_random() % 60, level, face;
+		int const swizzled = test_kinds[which].bytes && test_random() % 3;
+		int const power_of_two_dimensions = swizzled || !test_kinds[which].bytes;
+		DWORD width = power_of_two_dimensions ? 1u << test_random() % 9 : 1 + test_random() % 200;
+		DWORD height = power_of_two_dimensions ? 1u << test_random() % 9 : 1 + test_random() % 60, level, face;
 		float other[4];
 		test_sampler(&s, which, swizzled, width, height);
 		level = test_random() % s.mip_levels;

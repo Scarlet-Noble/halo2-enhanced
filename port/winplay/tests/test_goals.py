@@ -10,14 +10,14 @@ from winplay import geometry
 from winplay.player import choosing, common, level, way_files
 from winplay.tests.support import capture, check, put_back, scratch_folder
 from winplay.tests.stage import Stage
-from winplay.tests.worlds import DEFAULT_BOXES, level_report_text, stand_in_ways
+from winplay.tests.worlds import DEFAULT_BOXES, last_rows, level_report_text, stand_in_ways
 from winplay.tests.level_worlds import LevelWorld, StandWorld, StructureWorld, level_world_run, still_answer
 from winplay.tests.fight_worlds import FightWatcher, SquadWorld, fire_world_run
 
 
 GOAL_BOXES = {9: DEFAULT_BOXES[9], 7: ((1.5, -1.0, 0.8), 0.0, (0.6, 0.6, 2.0), common.VOLUME_NONE),
               12: DEFAULT_BOXES[12]}
-FURTHER = ((3.0, 5.0, 0.8), 0.0, (1.0, 1.0, 2.0), common.VOLUME_NONE)       # a box of a volume that a check adds
+FURTHER = ((3.0, 5.0, 0.8), 0.0, (1.0, 1.0, 2.0), common.VOLUME_NONE)       # (center, turn, extents, object) of a volume a check adds
 
 
 def way_text(text, name="ways.txt"):
@@ -89,7 +89,9 @@ def deferred_waits():
 
 @check
 def way_distance_limits():
-    """Ignore high points and admit a join exactly at both limits."""
+    """Check how the distance from the unit to a way in the way file is measured.
+    A place of the way more than WAY_HIGH above the unit does not count. A way with no other place is infinitely far.
+    The unit can still join a way at a place exactly WAY_JOIN away and exactly WAY_HIGH up."""
     lv = still_answer()
     lv.frame = ([0, 0, 0], 0.0)
     lv.ways = {"ways": {1: [[0, 0, 2], [common.WAY_JOIN, 0, common.WAY_HIGH]], 2: [[0, 0, 2]]}}
@@ -100,12 +102,13 @@ def way_distance_limits():
 
 @check
 def level_goals():
-    """Without goals the answer goes for the nearest of the volumes the scripts wait for, and stands at one that never passes;
-    with them only for the goals' own, by their order, any one volume of a group, and on to the next as soon as its script
-    asks."""
+    """Check which volumes the player goes for with goals and without.
+    With goals it goes only for their volumes, in their order, and on to the next as soon as its script asks. Any one
+    volume of a group will do. Without goals it goes for the nearest volume the scripts wait for, and stands at one that
+    never passes."""
     boxes, waits = {20: FURTHER}, dict(also=(42, 7))        # (the nearer wait, script 42's, never passes)
     w, lv, went = goal_run("9/20 12", boxes, **waits)
-    assert [k for k, _ in w.passed] == [9, 12] and went == [9, 12], (w.passed, went)
+    assert w.passed_waits() == [9, 12] and went == [9, 12], (w.passed, went)
     w2, a2 = level_world_run(limit=200.0, boxes=GOAL_BOXES, ways=dict(lv.ways, goals=[]), **waits)
     went2 = [h["index"] for h in a2.level.summary()["hops"]]
     assert not w2.passed and went2 == [7], (w2.passed, went2)
@@ -116,6 +119,7 @@ def level_goals():
 def level_way_of_each():
     """Of two way files the one that names the level's count of trigger volumes is used, with its own start frame, and keeps
     its place among them when it is read again; one whose level is not there stays unused. Two for one level are refused."""
+    # Import here so test_view registers its checks in the runner's file order.
     from winplay.tests.test_view import read_settings
 
     texts = {"first.txt": "level 52\nstart 5 5 5 90\nway 9  1 1 0\n", "second.txt": "level 30\nstart 0 0 1.6 0\ngoals 9 12\n"}
@@ -148,8 +152,10 @@ def level_way_of_each():
 
 @check
 def level_goals_structure():
-    """A structure among the goals is gone for between the volumes, by the level's own table, or by the volume that the goal
-    names where two bring that structure. Only the goal naming a volume stays done after a later goal."""
+    """Check how the player reaches a goal that asks for another structure, the part of a level that is loaded.
+    It goes for the change in the goal's turn, between the volumes. The level's own table has a row (volume, from, to) for
+    each change. Where two volumes bring the same structure, the goal can name one of them. Only a goal that names its
+    volume stays done after a later goal."""
     run = lambda goals, table: goal_run(goals, {3: FURTHER}, 300.0, waits=(9, 12), kind=StructureWorld, table=table)
     w, _, went = run("9 s1 12", ((7, 0, 5), (3, 0, 1)))
     assert went == [9, 3, 12] and w.now == 1, (went, w.now)
@@ -166,10 +172,7 @@ def level_goal_too_early():
     a later request. It does not stop to wait for the previous script or another volume.
     If no script requests an intermediate goal, the player counts it as complete when already inside
     its box. Otherwise the player waits for a request."""
-    class LongStand(StandWorld):
-        def __init__(self, start, boxes, waits, scene_end, also, **kw):
-            StandWorld.__init__(self, start, boxes, waits, 170.0, 99.0, scene_end=scene_end, also=also, **kw)
-    long = dict(waits=(9, "machine", 15), also=(42, 12), kind=LongStand)
+    long = dict(waits=(9, "machine", 15), also=(42, 12), kind=StandWorld, seconds=170.0, stay=99.0)
     w, lv, went = goal_run("9 12\nafter 12  global 3 not 0  most 60", {15: GOAL_BOXES[7]}, 180.0, **long)
     note, stood = lv.earlies[0], [(s["from"], s["to"]) for s in lv.stands]
     assert went == [9, 12] and note["volume"] == 12 and 60.0 <= note["to"] - note["from"] <= 65.0 and \
@@ -181,7 +184,7 @@ def level_goal_too_early():
         boxes = {15: GOAL_BOXES[7], 13: ((x, 1.0, 0.3), 0.0, (3.0, 3.0, 3.0), common.VOLUME_NONE)}
         _, lv, went = goal_run("9 13 12", boxes, 120.0, **long)
         said = any("stands in volume 13, and no script asks for it" in r["what"] for r in lv.rows)
-        assert went == ([9, 12] if inside else [9]) and said == inside, (x, went, [r["what"] for r in lv.rows][-6:])
+        assert went == ([9, 12] if inside else [9]) and said == inside, (x, went, last_rows(lv, 6))
     return "gone for %.0f s after it was asked for" % (note["to"] - note["from"])
 
 
@@ -189,17 +192,17 @@ def level_goal_too_early():
 def level_saved_wait():
     """Check how the player recognizes a wait that a save already passed.
     The run starts or resumes inside volume 9 after its script moves on to waiting for a squad to die.
-    The player counts volume 9 as passed and follows its "onward" route. The squad appears only at the
-    end of that route. Once the squad dies, the player continues to the next volume.
+    The player counts volume 9 as passed and follows its "onward" route. The squad moves into range
+    near the end of that route. Once the squad dies, the player continues to the next volume.
     The player cannot infer a pass outside the box, without the "onward" line or while a script still
     waits for the volume."""
     class BehindWorld(SquadWorld):
-        """The squad behind a door: none of its units is there until the player's unit has been at the way's end."""
+        """The squad behind a door stays far away until the player's unit comes within 0.8 of the way's end."""
 
-        def __init__(self, start, boxes, waits, **world):
+        def __init__(self, start, boxes, waits, *, place, **world):
             SquadWorld.__init__(self, start, boxes, waits, **world)
             self.waits, self.opened, self.behind = [12], None, None
-            self.eye[:2] = at
+            self.eye[:2] = place
 
         def read(self):
             if self.opened is None:
@@ -210,17 +213,16 @@ def level_saved_wait():
             SquadWorld.read(self)
 
     def go(place, rules={9: (25, 20.0)}):
-        at[:] = place
         routes = {25: [[3.0, 2.5, 0.0], [2.0, 3.5, 0.0], [0.5, 4.5, 0.0]]}
         ways = stand_in_ways(routes, start=(0.0, 0.0, 1.0, 0.0), onwards=rules)
-        return fire_world_run(watcher=FightWatcher, kind=BehindWorld, foe_until=1e9, fight=True, foe=(0.0, 7.5, 1.0),
+        return fire_world_run(watcher=FightWatcher, kind=BehindWorld, place=place,
+                              foe_until=1e9, fight=True, foe=(0.0, 7.5, 1.0),
                               foe_shield=0.0, shield=0.0, limit=260.0, ways=ways)
-    at = [3.0, 2.0]
     w, lv = go([3.0, 2.0])
     told = [r for r in lv.rows if "the save had passed that wait" in r["what"]]
     assert len(told) == 1 and "in volume 9's box" in told[0]["what"] and w.opened is not None and \
-        w.foe_gone is not None and [p[0] for p in w.passed] == [12] and lv.summary()["stands"][0]["onward"] == 25, (
-            told, w.opened, w.foe_gone, w.passed, [r["what"] for r in lv.rows][-12:])
+        w.foe_gone is not None and w.passed_waits() == [12] and lv.summary()["stands"][0]["onward"] == 25, (
+            told, w.opened, w.foe_gone, w.passed, last_rows(lv))
     for place, rules in (([0.0, 0.0], {9: (25, 20.0)}), ([3.0, 2.0], {})):
         w2, lv2 = go(place, rules)
         assert w2.opened is None and not w2.passed and not [r for r in lv2.rows if "had passed" in r["what"]], (
@@ -241,7 +243,8 @@ AFTER_BOXES = {9: DEFAULT_BOXES[9], 12: ((0.5, -1.5, 0.8), 0.0, (0.4, 0.4, 2.0),
 def after_run(limit=200.0, most=300.0, kind=LateWorld, **more):
     """Run a level with script waits for volume 9 and the nearer volume 12. Return the world, the level
     answer and its summary. The wait for 12 never passes. The "after" rule delays pursuit of 12 until
-    global 3 becomes nonzero or most seconds pass. Set most to None to run without a way file."""
+    global 3 becomes nonzero or most seconds pass. Set most to None to run without a way file.
+    The arguments in more add entries to the way file. Without a way file they are ignored."""
     ways = None
     if most is not None:
         ways = stand_in_ways({}, afters={12: {"tests": [(3, "not", 0)], "most": most}})
@@ -273,6 +276,7 @@ def level_after():
 @check
 def level_after_look():
     """Check that the player faces the point on the "look" line while a script global delays volume 12."""
+    turn_complete_by = 70.0
     turned = {}
     for looks in (True, False):
         class RestWorld(LateWorld):
@@ -280,8 +284,8 @@ def level_after_look():
             seen = turned.setdefault(looks, [])
 
             def read(self):
-                if self.t >= 70.0:
-                    self.seen.append(abs(geometry.off(self.yaw, geometry.bearing(self.unit(), (-3.0, -4.0)))))
+                if self.t >= turn_complete_by:
+                    self.seen.append(abs(geometry.angle_change(self.yaw, geometry.bearing(self.unit(), (-3.0, -4.0)))))
                 LateWorld.read(self)
         after_run(130.0, kind=RestWorld, start=(0.0, 0.0, 0.0, 0.0), looks={12: [-3.0, -4.0, 0.0]} if looks else {})
     assert max(turned[True]) <= common.LEVEL_FIGHT_AIM + 2.0 and max(turned[False]) > 60.0, {
@@ -308,12 +312,15 @@ def level_after_again():
     """Check when an "after" rule applies again to a volume the player has passed.
     Passing the volume clears the delay for other scripts too. Returning to a checkpoint keeps that result
     if the checkpoint comes after the pass. An earlier checkpoint restores the delay.
-    When play resumes from a save with no recorded pass, the delay still applies near the route to the volume.
-    It no longer applies near the route that leads on from there."""
+    When play resumes from a save with no recorded pass, the delay still applies unless the route that leads
+    on from the volume is within WAY_JOIN and closer than the route to the volume."""
     lv = still_answer()
     routes = {12: [[1.0, 0.0, 0.0], [3.0, 2.0, 0.0]], 25: [[3.5, 2.5, 0.0], [6.0, 5.0, 0.0]]}
     lv.ways = stand_in_ways(routes, afters={12: {"tests": [(3, "not", 0)], "most": 50.0}})
     lv.watch_value, lv.frame = lambda spec: 0, ((0.0, 0.0, 0.0), 0.0)
+    lv.ways_off = "another level"
+    assert not lv.too_early(43, 12, 250.0) and not lv.early
+    lv.ways_off = None
     lv.passed = [(40, 12)]
     assert not lv.too_early(43, 12, 250.0) and not lv.early
     lv.passed = [(40, 9)]

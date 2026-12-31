@@ -23,8 +23,11 @@ extern "C" void __cdecl _Exit(int);
 static DWORD frame; /* where the test clock is */
 static LPDIRECTSOUND device;
 
-/* The clock goes on by COUNT frames, which are the span NAME. The device renders
-   them at its next call. */
+/* Prints the span NAME and advances the test clock by COUNT frames.
+   The frames wait for a call that mixes them. A pause mixes even a
+   partial step. A volume change mixes the pending frames first if at least
+   sound_step_frames are due or a flush with no release waits. Otherwise the pending frames
+   use the new volume. Setting the same volume mixes nothing. */
 static void advance(const char *name, unsigned count)
 {
     printf("SPAN %s %lu %u\n", name, frame, count);
@@ -32,37 +35,21 @@ static void advance(const char *name, unsigned count)
     test_at_frame(frame);
 }
 
-/* The same with the game's work call, which renders them and tells the game of
-   the packets that ended. */
+/* Advances the clock by COUNT frames under the span NAME and calls
+   DirectSoundDoWork to render them and report completed packets to the game. */
 static void render(const char *name, unsigned count)
 {
     advance(name, count);
     DirectSoundDoWork();
 }
 
-static WAVEFORMATEX pcm(unsigned bits, unsigned channels, DWORD rate)
-{
-    WORD align = bits / 8 * channels;
-    WAVEFORMATEX wave = {WAVE_FORMAT_PCM, (WORD)channels, rate, rate * align, align, (WORD)bits, 0};
-    return wave;
-}
-
-static LPDIRECTSOUNDBUFFER buffer(WAVEFORMATEX *wave, void *data, unsigned bytes, DWORD flags = 0)
-{
-    DSBUFFERDESC desc = buffer_desc(wave, 0);
-    desc.dwFlags = flags;
-    LPDIRECTSOUNDBUFFER b = NULL;
-    device->CreateSoundBuffer(&desc, &b, NULL);
-    IDirectSoundBuffer_SetBufferData(b, data, bytes);
-    return b;
-}
-
-/* The sound once in a buffer and once in a stream, whole, with the places both
-   tell at its end. */
+/* Plays the SIZE bytes at DATA once from a buffer and once from a stream, COUNT
+   frames each. Checks that both report the end: the buffer has stopped with its
+   cursor at SIZE, and the packet has succeeded with SIZE bytes. */
 static void play_both(WAVEFORMATEX *wave, BYTE *data, DWORD size, unsigned count,
                       const char *buffer_name, const char *stream_name)
 {
-    LPDIRECTSOUNDBUFFER b = buffer(wave, data, size);
+    LPDIRECTSOUNDBUFFER b = open_buffer(device, wave, data, size);
     b->Play(0, 0, 0);
     render(buffer_name, count);
     CHECK(test.buffer_end, !buffer_status(b) && test_cursor(b) == size);
@@ -76,13 +63,15 @@ static void play_both(WAVEFORMATEX *wave, BYTE *data, DWORD size, unsigned count
     s->Release();
 }
 
-/* 8 and 16 bits, and the game's compressed blocks of 64 frames, two of them in
-   different levels. Each in one and in two channels. */
+/* Plays 8 and 16 bits and the game's compressed blocks of 64 frames, each in one
+   and in two channels. The two blocks start at different levels. A compressed
+   byte holds two codes of four bits. The bytes here move the sample by one for
+   each code: 0x11 up in the first channel, 0x99 down in the second. */
 static void formats()
 {
     BYTE bytes[] = {0, 255, 128, 127, 1, 254, 11, 128, 255, 127, 0, 0};
-    WAVEFORMATEX mono8 = pcm(8, 1, 48000), stereo8 = pcm(8, 2, 48000);
-    WAVEFORMATEX mono16 = pcm(16, 1, 48000), stereo16 = pcm(16, 2, 48000);
+    WAVEFORMATEX mono8 = pcm_format(8, 1), stereo8 = pcm_format(8, 2);
+    WAVEFORMATEX mono16 = pcm_format(16, 1), stereo16 = pcm_format(16, 2);
     play_both(&mono8, bytes, 3, 3, "mono8_buffer", "mono8_stream");
     play_both(&stereo8, bytes, 6, 3, "stereo8_buffer", "stereo8_stream");
     play_both(&mono16, bytes, 6, 3, "mono16_buffer", "mono16_stream");
@@ -112,12 +101,13 @@ static void formats()
 
 /* A sound at half the output's rate, where every second frame lies between two
    samples: looped, paused, resumed, stopped, and played once more from its
-   second sample. Then one at 44,100 a second. */
+   second sample. Then 147 samples at 44,100 a second, which last exactly 160
+   output frames. */
 static void transport()
 {
-    WAVEFORMATEX wave = pcm(16, 1, 24000);
+    WAVEFORMATEX wave = pcm_format(16, 1, 24000);
     short points[] = {0, 1000, 3000};
-    LPDIRECTSOUNDBUFFER b = buffer(&wave, points, sizeof(points));
+    LPDIRECTSOUNDBUFFER b = open_buffer(device, &wave, points, sizeof(points));
     b->Play(0, 0, play_looping);
     advance("loop", 7);
     IDirectSoundBuffer_Pause(b, DSBPAUSE_PAUSE);
@@ -133,10 +123,10 @@ static void transport()
     CHECK(test.oneshot_cursor, !buffer_status(b) && test_cursor(b) == sizeof(points));
     IDirectSoundBuffer_Release(b);
 
-    wave = pcm(16, 1, 44100);
+    wave = pcm_format(16, 1, 44100);
     short ramp[147];
     for (unsigned i = 0; i < 147; ++i) ramp[i] = i * 128;
-    b = buffer(&wave, ramp, sizeof(ramp));
+    b = open_buffer(device, &wave, ramp, sizeof(ramp));
     b->Play(0, 0, 0);
     render("rate44100", 160);
     CHECK(test.rate_cursor, !buffer_status(b) && test_cursor(b) == sizeof(ramp));
@@ -144,38 +134,43 @@ static void transport()
 }
 
 /* The voice's volume, its headroom and a bin's: down to -64 dB, which is
-   silence. */
+   silence. A step of the oscillators that is due is rendered with the old
+   volume before a new one, and anything less with the new one. */
 static void levels()
 {
-    WAVEFORMATEX wave = pcm(16, 1, 48000);
+    WAVEFORMATEX wave = pcm_format(16, 1);
     short tone[] = {20000, -20000};
-    LPDIRECTSOUNDBUFFER b = buffer(&wave, tone, sizeof(tone));
+    LPDIRECTSOUNDBUFFER b = open_buffer(device, &wave, tone, sizeof(tone));
     b->Play(0, 0, play_looping);
     b->SetVolume(-600);
     IDirectSoundBuffer_SetHeadroom(b, 1);
     device->SetMixBinHeadroom(1, 2);
-    advance("tone", 8);
+    advance("tone", sound_step_frames);
     b->SetVolume(-6399);
     render("quiet", 2);
     b->SetVolume(-6400);
     render("floor", 2);
     b->SetVolume(-10000);
     render("mute", 2);
+    advance("within_a_step", sound_step_frames - 1);
+    b->SetVolume(-600);
+    DirectSoundDoWork();
     IDirectSoundBuffer_Release(b);
     device->SetMixBinHeadroom(1, 0);
 }
 
-/* Each bin alone on two speakers, lists of several as the game gives them, a send
-   into another buffer's input, and a sound of two channels, whose sides take the
-   list's bins in turn. */
+/* Tests the fold: how each bin's sound reaches the two speakers of the recording.
+   First each bin alone, then lists of several as the game gives them, a send into
+   another buffer's input, and a sound of two channels, whose sides take the list's
+   bins in turn. */
 static void folds()
 {
-    WAVEFORMATEX wave = pcm(16, 1, 48000);
+    WAVEFORMATEX wave = pcm_format(16, 1);
     short value = 10000;
-    LPDIRECTSOUNDBUFFER b = buffer(&wave, &value, sizeof(value));
+    LPDIRECTSOUNDBUFFER b = open_buffer(device, &wave, &value, sizeof(value));
     b->Play(0, 0, play_looping);
     DWORD indices[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, _mixbin_reverb, _mixbin_impulse, 27};
-    const char *names[] = {"left", "right", "centre", "lfe", "rear_l", "rear_r", "alt_l", "alt_r",
+    const char *names[] = {"left", "right", "center", "lfe", "rear_l", "rear_r", "alt_l", "alt_r",
                            "alt_rear_l", "alt_rear_r", "room_send", "impulse_send", "unconnected_submix"};
     DSMIXBINVOLUMEPAIR pair = {};
     DSMIXBINS bins = {1, &pair};
@@ -198,13 +193,13 @@ static void folds()
     bins = (DSMIXBINS){1, &pair};
     DSBUFFERDESC desc = buffer_desc(NULL, 0);
     desc.dwFlags = DSBCAPS_FXIN2;
-    desc.dwInputMixBin = 15;
+    desc.dwInputMixBin = _mixbin_first_reverb_output;
     LPDIRECTSOUNDBUFFER bus = NULL;
     device->CreateSoundBuffer(&desc, &bus, NULL);
-    pair.dwMixBin = 6;
+    pair.dwMixBin = _mixbin_front_left;
     bus->SetMixBins(&bins);
     bus->SetVolume(-600);
-    pair.dwMixBin = 15;
+    pair.dwMixBin = _mixbin_first_reverb_output;
     pair.lVolume = -2000;
     b->SetMixBins(&bins);
     bus->Play(0, 0, 0);
@@ -217,9 +212,9 @@ static void folds()
     IDirectSoundBuffer_Release(bus);
     IDirectSoundBuffer_Release(b);
 
-    wave = pcm(16, 2, 48000);
+    wave = pcm_format(16, 2);
     short stereo[] = {4000, -1000};
-    b = buffer(&wave, stereo, sizeof(stereo));
+    b = open_buffer(device, &wave, stereo, sizeof(stereo));
     DSMIXBINVOLUMEPAIR sends[] = {{0, 0}, {0, 0}, {1, -2000}, {1, -6400}};
     bins = (DSMIXBINS){4, sends};
     b->SetMixBins(&bins);
@@ -250,7 +245,7 @@ static void WINAPI refill(void *context, void *token, DWORD result)
 
 static void packets()
 {
-    WAVEFORMATEX wave = pcm(16, 1, 24000);
+    WAVEFORMATEX wave = pcm_format(16, 1, 24000);
     refill_log log = {};
     log.stream = open_stream(device, &wave, 2, refill, &log);
     short a[] = {0, 2000}, b[] = {6000, 8000}, c[] = {-4000, -2000, 1000};
@@ -294,7 +289,7 @@ static void WINAPI refill_short(void *context, void *, DWORD result)
 
 static void short_packets()
 {
-    WAVEFORMATEX wave = pcm(16, 1, 72000);
+    WAVEFORMATEX wave = pcm_format(16, 1, 72000);
     short_queue queue = {};
     queue.stream = open_stream(device, &wave, 1, refill_short, &queue);
     short data[][2] = {{1000}, {2000, 6000}, {-500}, {-1500}, {12345}};
@@ -318,10 +313,11 @@ static void short_packets()
    next call. */
 static void timed_flush()
 {
-    WAVEFORMATEX wave = pcm(16, 1, 48000);
+    WAVEFORMATEX wave = pcm_format(16, 1);
     LPDIRECTSOUNDSTREAM s = open_stream(device, &wave, 1);
-    short data[600];
-    for (unsigned i = 0; i < 600; ++i) data[i] = 4000;
+    enum { packet_samples = 600 };
+    short data[packet_samples];
+    for (unsigned i = 0; i < packet_samples; ++i) data[i] = 4000;
     DWORD done, status;
     XMEDIAPACKET p = {data, sizeof(data), &done, &status, NULL, NULL};
     s->SetVolume(-2000);
@@ -331,12 +327,30 @@ static void timed_flush()
     envelope.dwRelease = 1;
     IDirectSoundStream_SetEG(s, &envelope);
     IDirectSoundStream_FlushEx(s, 0, DSSTREAMFLUSHEX_ASYNC | DSSTREAMFLUSHEX_ENVELOPE);
-    render("flush_deadline", 516);
-    CHECK(test.flush_boundary, done == 1024 && (LONG)status < 0 && status != XMEDIAPACKET_STATUS_PENDING);
+    enum { release_frames = 512, extra_frames = 4 };
+    render("flush_deadline", release_frames + extra_frames);
+    CHECK(test.flush_boundary, done == release_frames * sizeof(data[0]) && (LONG)status < 0 &&
+          status != XMEDIAPACKET_STATUS_PENDING);
     s->Process(&p, NULL);
     IDirectSoundStream_FlushEx(s, 0, DSSTREAMFLUSHEX_ASYNC);
     CHECK(test.zero_flush, stream_status(s) == DSSTREAMSTATUS_READY && !done &&
           (LONG)status < 0 && status != XMEDIAPACKET_STATUS_PENDING);
+    s->Release();
+}
+
+/* A pause counts from its own frame. The frames before it are rendered first, even fewer than the step that a new
+   volume waits for (levels). */
+static void pause_at_once()
+{
+    WAVEFORMATEX wave = pcm_format(16, 1);
+    LPDIRECTSOUNDSTREAM s = open_stream(device, &wave, 1);
+    short data[2 * sound_step_frames];
+    for (unsigned i = 0; i < 2 * sound_step_frames; ++i) data[i] = 4000;
+    XMEDIAPACKET p = {data, sizeof(data), NULL, NULL, NULL, NULL};
+    s->Process(&p, NULL);
+    advance("before_pause", sound_step_frames - 1);
+    IDirectSoundStream_Pause(s, DSSTREAMPAUSE_PAUSE);
+    render("after_pause", 2);
     s->Release();
 }
 
@@ -345,9 +359,9 @@ static void timed_flush()
    for the commit, and a stream that plays into a placed voice. */
 static void positions()
 {
-    WAVEFORMATEX wave = pcm(16, 1, 48000);
+    WAVEFORMATEX wave = pcm_format(16, 1);
     short value = 10000;
-    LPDIRECTSOUNDBUFFER b = buffer(&wave, &value, sizeof(value), DSBCAPS_CTRL3D);
+    LPDIRECTSOUNDBUFFER b = open_buffer(device, &wave, &value, sizeof(value), DSBCAPS_CTRL3D);
     IDirectSound_SetPosition(device, 10, 2, 3, DS3D_IMMEDIATE);
     IDirectSound_SetOrientation(device, 0, 0, 2, 0, 3, 0, DS3D_IMMEDIATE);
     device->SetDistanceFactor(3.048f, DS3D_IMMEDIATE);
@@ -405,11 +419,11 @@ static void positions()
 /* Three sounds whose sum is more than 16 bits hold, and then just within. */
 static void sum_voices()
 {
-    WAVEFORMATEX wave = pcm(16, 1, 48000);
+    WAVEFORMATEX wave = pcm_format(16, 1);
     short a[] = {30000, -30000, 30000, -30000}, b[] = {30000, -30000, 30000, -30000};
     short c[] = {0, 0, -30000, 30000};
-    LPDIRECTSOUNDBUFFER first = buffer(&wave, a, sizeof(a));
-    LPDIRECTSOUNDBUFFER second = buffer(&wave, b, sizeof(b));
+    LPDIRECTSOUNDBUFFER first = open_buffer(device, &wave, a, sizeof(a));
+    LPDIRECTSOUNDBUFFER second = open_buffer(device, &wave, b, sizeof(b));
     LPDIRECTSOUNDSTREAM s = open_stream(device, &wave, 1);
     XMEDIAPACKET p = {c, sizeof(c), NULL, NULL, NULL, NULL};
     s->Process(&p, NULL);
@@ -449,6 +463,7 @@ int main(int argc, char **argv)
     packets();
     short_packets();
     timed_flush();
+    pause_at_once();
     positions();
     sum_voices();
     advance("release", 2);

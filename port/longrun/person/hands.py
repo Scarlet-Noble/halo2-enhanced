@@ -1,4 +1,8 @@
-"""The player's hands: a press, the wait for the screen it is meant for, and the way through a list."""
+"""The player's hands: a press, the wait for the screen it is meant for, and the way through a list.
+
+A method that waits is a generator, so call it with "yield from". Each bare yield hands control back to the loop that runs the
+steps (Run.play in starts/linux.py). That loop looks at the game again before the next step. The look also sets self.now, the
+seconds since the start (Notes.look)."""
 
 from person import screens
 from person.reading import CAMPAIGN, MENU, SHARED
@@ -15,13 +19,14 @@ class Hands:
         self.pad_file, self.gamepads = pad_file, gamepads
         self.presses = self.lost = 0
         if gamepads:
-            gamepads.read = self.was_read
+            gamepads.was_read = self.was_read
 
     def was_read(self, pad, button):
         """Whether the game has BUTTON down on any port. Beside the keyboard a gamepad's port is not its number."""
         return any(self.game.held(port, button) for port in (1, 2, 3, 4))
 
     def say(self, *lines):
+        """Give the gamepad script LINES to make, and write them down."""
         if self.gamepads:
             self.gamepads.do(*lines)
         else:
@@ -39,23 +44,26 @@ class Hands:
         self.say("+0 %stap %s" % (self.pad_prefix(pad), button))
 
     def wait(self, seconds):
+        """Let SECONDS of the run go by."""
         end = self.now + seconds
         while self.now < end:
             yield
 
     def tick_wait_over(self, start, advance):
-        """Stop waiting when the game pauses, its tick goes backwards or it advances by enough ticks."""
+        """Return whether a wait for ADVANCE ticks from tick START is over.
+        It is over when they have passed, when the game is paused or when its tick is below START."""
         return self.game.paused or not start <= (self.game.tick or 0) < start + advance
 
     def settle(self, seconds=1.5):
         """Wait SECONDS by the clock and as many of the game's own time, for up to 15 seconds more.
         A screen takes no press as it comes in, and a slow machine gives the game few ticks in a second of the clock.
-        Behind the pause screen the game's time stands, and the clock alone counts."""
+        When the game is paused, its time stands still and the clock alone counts."""
         tick = self.game.tick or 0
         yield from self.wait(seconds)
         yield from self.until(lambda: self.tick_wait_over(tick, RATE * seconds), 15)
 
     def until(self, true, seconds):
+        """Wait until TRUE() holds, or for SECONDS. Return whether it holds."""
         end = self.now + seconds
         while not true():
             if self.now >= end:
@@ -70,7 +78,7 @@ class Hands:
         A pause or a tick below the starting tick also ends the extra wait."""
         tick = self.game.tick or 0
         if not (yield from self.until(true, seconds)):
-            yield from self.until(lambda: true() or self.tick_wait_over(tick, 60), 60)
+            yield from self.until(lambda: true() or self.tick_wait_over(tick, 2 * RATE), 60)
         return true()
 
     def asked_for(self):
@@ -100,6 +108,11 @@ class Hands:
                 self.lost += 1
                 self.note("LOST press %d of %s on pad %d" % (turn + 1, button, pad))
         raise GaveUp("screen %s did not come after %s" % ("/".join("0x%x" % i for i in ids), button))
+
+    def start_profile_save(self):
+        """Back out to the profile editor, then press B again to start saving without waiting for completion."""
+        yield from self.press("b-button", screens.EDIT)
+        self.tap("b-button")
 
     def row(self, target, pad=1, most=14):
         """Move to target with pad, using the frontmost list on each attempt. Check again after 0.8 seconds
@@ -167,7 +180,8 @@ class Hands:
         raise GaveUp("no way back to the main menu")
 
     def out_of_game(self):
-        """The next press on the way out of a game: an answer to its dialog, the pause screen's last row, the end of a scene."""
+        """The next press on the way out of a game: an answer to its dialog, the row in PAUSE_LEAVE_ROW,
+        the end of a scene."""
         g, asked = self.game, self.asked_for()
         pause = screens.PAUSE if g.state == CAMPAIGN else screens.SHARED_PAUSE
         if asked:
@@ -184,10 +198,9 @@ class Hands:
             self.tap("start-button")
 
     def back(self):
-        """Tries to back out of the front screen with B.
-        Tries signed-in pads 3 and 2, then pad 1, stopping when the screen changes."""
+        """Back out of the front screen with B: the players beside the first, then the first, until the screen changes."""
         before = self.game.top()
-        for pad in (3, 2, 1):
+        for pad in (4, 3, 2, 1):
             if pad == 1 or self.game.slots[pad - 1] is not None:
                 self.tap("b-button", pad)
                 yield from self.wait(3)

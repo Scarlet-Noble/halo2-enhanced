@@ -1,11 +1,12 @@
-/* port/graphics/vulkan/draw_sets.h: what a draw hands its shaders. Its constants
-   go into a uniform slot; its descriptor set names that slot, the corners'
-   buffer, the textures and the images it draws on. Beside them stand the
-   framebuffer of a colour image with a depth buffer, and a corner's place on the
-   software rasteriser's step.
+/* port/graphics/vulkan/draw_sets.h: prepares the constants and descriptor set for a draw.
+   Start at port_vk_pixel_set to see how the set names the uniform slot, the corner buffer,
+   the textures and the images the draw uses as inputs. port_vk_pixel_uniforms fills the
+   constants for the slot.
+   This file also pairs a color image with a depth buffer in a framebuffer and snaps
+   corner coordinates to the software rasterizer's grid.
    Part of graphics_vulkan.c. */
 
-/* a colour image's framebuffer with the depth buffer's image beside it, made
+/* a color image's framebuffer with the depth buffer's image beside it, made
    again where the last one had another depth buffer; 1 when it is there */
 static int port_vk_both_framebuffer(struct port_vulkan_image *image, struct port_vulkan_image *depth)
 {
@@ -27,8 +28,8 @@ static int port_vk_both_framebuffer(struct port_vulkan_image *image, struct port
 	info.renderPass = image->stencil_bytes ? port_vk_stencil_pass : port_vk_passes[PORT_VK_KEPT][PORT_VK_KEPT];
 	info.attachmentCount = 2;
 	info.pAttachments = views;
-	info.width = image->width * image->scale;
-	info.height = image->height * image->scale;
+	info.width = image->width * port_vk_image_scale(image);
+	info.height = image->height * port_vk_image_scale(image);
 	info.layers = 1;
 	if (vkCreateFramebuffer(port_vk_device, &info, NULL, &image->both_framebuffer) != VK_SUCCESS)
 	{
@@ -39,12 +40,15 @@ static int port_vk_both_framebuffer(struct port_vulkan_image *image, struct port
 	return 1;
 }
 
+/* Only snap coordinates strictly inside this range, in both scalar and vector code. */
+#define PORT_VK_SNAP_LIMIT 32768.0f
+
 /* Snaps a window coordinate to the software rasterizer's grid of PORT_RASTER_STEP steps per pixel,
    with a pixel center at step zero (port_raster_snap_corners). Multiplying by w and dividing again on the card
    can change the last bit. Starting on the grid keeps that rounding from moving an edge to the next step. */
 static float port_vk_on_step(float value)
 {
-	if (!(fabsf(value) < 32768.0f))
+	if (!(fabsf(value) < PORT_VK_SNAP_LIMIT))
 		return value;
 	return (float)lrintf((value - 0.5f) * (float)PORT_RASTER_STEP) / (float)PORT_RASTER_STEP + 0.5f;
 }
@@ -55,20 +59,19 @@ static float port_vk_on_step(float value)
    a step. Every coordinate for which the rasterizer supplies no step also fails this range test. */
 static inline float port_vk_from_step(float value, long step)
 {
-	if (!(fabsf(value) < 32768.0f))
+	if (!(fabsf(value) < PORT_VK_SNAP_LIMIT))
 		return value;
 	return (float)step / (float)PORT_RASTER_STEP + 0.5f;
 }
 
-/* Does the shader read four colour bytes per texel? This includes target images,
-   their snapshots and depth words read as colour. Raw depth textures hold floats. */
+/* Does the shader read four color bytes per texel? This includes target images,
+   their snapshots and depth words read as color. Raw depth textures hold floats. */
 static int port_vk_texture_of_bytes(struct port_vulkan_texture const *texture)
 {
 	return texture && (texture->target || texture->snapshot || texture->texel_bytes == 4 ||
 		(texture->depth_copy && !texture->raw_depths));
 }
 
-enum { PORT_VK_BUMP_ENV_MAP = 6 };    /* PORT_U_PUSH holds this stage's bump environment matrix. */
 
 /* Fills one uniform slot with the draw's shader constants. Each PORT_U_ offset in graphics_shader.h
    counts vectors of four floats. It uses the texture images' channel divisors when available and 255 otherwise. */
@@ -78,7 +81,11 @@ static void port_vk_pixel_uniforms(struct port_pixel_state const *pixel, struct 
 	static float const bytes[4] = { 255.0f, 255.0f, 255.0f, 255.0f };
 	DWORD matrices[PORT_TEXTURE_STAGES][4];
 	int have_matrices = 0, k;
-	memset(uniforms, 0, PORT_VULKAN_UNIFORM_SLOT);
+	/* Only unused bump matrices need clearing. Every other field in
+	   the base block is assigned below. */
+	memset(uniforms + 4 * PORT_U_PUSH, 0, PORT_TEXTURE_STAGES * 4 * sizeof(float));
+	/* and the rows after it that a larger picture's draws copy, up to the lamps' (port_vk_uniform_size) */
+	memset(uniforms + 4 * PORT_U_STIPPLE, 0, PORT_VULKAN_UNIFORM_PLAIN - 16 * PORT_U_STIPPLE);
 	for (k = 0; k < 8; k++)
 	{
 		port_vk_word_color(pixel->definition.PSConstant0[k], uniforms + 4 * (PORT_U_C0 + k));
@@ -92,9 +99,9 @@ static void port_vk_pixel_uniforms(struct port_pixel_state const *pixel, struct 
 	uniforms[4 * PORT_U_TESTS] = (float)pixel->alpha_reference;
 	uniforms[4 * PORT_U_TESTS + 1] = pixel->depth_near_test;
 	uniforms[4 * PORT_U_TESTS + 2] = pixel->depth_far;
-	/* the depth offset on w (depth 2), which the shader adds to the pixel's w;
-	   on z it is in the triangle's plane already */
-	uniforms[4 * PORT_U_TESTS + 3] = pixel->depth == 2 && pixel->depth_offset ? pixel->depth_offset_units : 0.0f;
+	/* The exact shader adds the depth offset on w to the pixel's w.
+	   The lighter path adds it at the corners. On z it is in the triangle's plane already. */
+	uniforms[4 * PORT_U_TESTS + 3] = pixel->depth == D3DZB_USEW && pixel->depth_offset ? pixel->depth_offset_units : 0.0f;
 
 	uniforms[4 * PORT_U_SCALE] = 1.0f / (float)port_vk_drawing_scale;
 	for (k = 0; k < PORT_TEXTURE_STAGES; k++)
@@ -116,11 +123,11 @@ static void port_vk_pixel_uniforms(struct port_pixel_state const *pixel, struct 
 		port_vk_word_color(sampler->border, texel + 8);
 
 		/* A render target uses 255 as the divisor for every channel. */
-		port_shader_over_parts(k, textures && textures[k] && (textures[k]->texel_bytes == 4 ||
+		port_shader_store_reciprocals(k, textures && textures[k] && (textures[k]->texel_bytes == 4 ||
 			textures[k]->texel_bytes == PORT_VK_FOURS) ? textures[k]->divisors : bytes, uniforms);
 		uniforms[4 * PORT_U_DEPTH + k] = sampler->volume ? (float)(sampler->depth ? sampler->depth : 1) : 1.0f;
 		uniforms[4 * PORT_U_ADDRESS_W + k] = (float)sampler->address_w;
-		if (pixel->texture_modes[k] == PORT_VK_BUMP_ENV_MAP)
+		if (pixel->texture_modes[k] == PORT_MODE_BUMP)
 		{
 			if (!have_matrices)
 			{
@@ -151,7 +158,7 @@ static int port_vk_nothing_ready(void)
 		port_vk_texture_destroy(&port_vk_nothing);
 		return 0;
 	}
-	/* (where memory was short, textures were let go for it, and that gives the
+	/* (where memory is short, freeing textures for it may give the
 	   commands recorded so far to the card) */
 	if (!port_vk_begin())
 		return 0;
@@ -164,6 +171,60 @@ static int port_vk_nothing_ready(void)
    slow to read back), so that a draw can be compared with the last one */
 static float port_vk_uniforms[2][PORT_VULKAN_UNIFORM_SLOT / sizeof(float)] __attribute__((aligned(64)));
 static int port_vk_uniforms_now;
+
+/* The lamps of a wall (port_wall_lamps), as the shader wants them: from the eye. x * w, y * w and w of a point are its
+   products with three rows of the vertex programs' constants; turned round, they give the way to the point */
+static void port_vk_lamp_numbers(float *u)
+{
+	float const (*c)[4] = (float const (*)[4])port_graphics.vertex_constants;
+	double a[3][4], turned[3][3], over = 0.0, eye[3];
+	int i, k;
+	memset(u, 0, 16 * PORT_U_LAMPS_VECTORS);
+	for (k = 0; k < 4; k++)
+	{
+		a[0][k] = (double)c[0][k] * c[8][0] + (double)c[3][k] * c[8][3];
+		a[1][k] = (double)c[1][k] * c[9][1] + (double)c[3][k] * c[9][3];
+		a[2][k] = c[3][k];
+	}
+	for (i = 0; i < 3; i++)
+	{
+		double const *const p = a[(i + 1) % 3], *const q = a[(i + 2) % 3];
+		for (k = 0; k < 3; k++)
+			turned[i][k] = p[(k + 1) % 3] * q[(k + 2) % 3] - p[(k + 2) % 3] * q[(k + 1) % 3];
+	}
+	for (k = 0; k < 3; k++)
+		over += a[0][k] * turned[0][k];
+	if (over == 0.0)
+		return;
+	for (k = 0; k < 3; k++)
+	{
+		eye[k] = 0.0;
+		for (i = 0; i < 3; i++)
+		{
+			u[4 * i + k] = (float)(turned[i][k] / over);
+			eye[k] -= turned[i][k] / over * a[i][3];
+		}
+	}
+	u[3] = (float)port_wall_lamps.count;
+	for (i = 0; i < port_wall_lamps.count; i++)
+	{
+		float *const to = u + 4 * (PORT_U_LAMPS_FIRST + 2 * i);
+		memcpy(to, port_wall_lamps.lamps[i], sizeof(port_wall_lamps.lamps[i]));
+		for (k = 0; k < 3; k++)
+			to[k] = (float)(port_wall_lamps.lamps[i][k] - eye[k]);
+	}
+}
+
+/* Only stippled shapes declare the extra rows. The rest of a slot is
+   alignment padding. Joined draws always have the same shader.
+   A larger picture's shaders read PORT_U_SCALE, past them. (A shape with lamps has the whole slot:
+   port_vk_draw_some) */
+static size_t port_vk_uniform_size(int stipple)
+{
+	if (port_vk_scale > 1)
+		return PORT_VULKAN_UNIFORM_PLAIN;
+	return 16 * (PORT_U_VECTORS + (stipple ? PORT_U_STIPPLE_VECTORS : 0));
+}
 
 /* Fills one request to update a descriptor binding. The caller submits the
    request with vkUpdateDescriptorSets. */
@@ -180,13 +241,17 @@ static void port_vk_set_writes(VkWriteDescriptorSet *write, VkDescriptorSet set,
 	write->pBufferInfo = buffer;
 }
 
-/* The draw's descriptor set, and its uniform slot filled. The set is the one kept
-   for the slot (draw_rings.h): its buffers are written once, as it is made, the
-   draw's images and samplers each time. target: the view of the target's colour
-   image; depth: of the depth buffer's depth part (VK_NULL_HANDLE for none). 0
-   where the driver gave no set */
+/* Takes the next uniform slot for a draw, fills it and gives its descriptor set in *set.
+   The caller has made sure that a slot is free. The constants are those of
+   port_vk_uniforms[port_vk_uniforms_now]. The set is the one kept for the slot
+   (draw_rings.h): its buffers are written once, as it is made, the draw's images and
+   samplers each time. target is the view of the target's color image, depth that of the
+   depth buffer's depth part (VK_NULL_HANDLE for none).
+   The bindings are those of port_vk_pixel_start (shaders.h): the textures, then the uniform
+   slot, the corners' buffer, the target's color and the depth.
+   Returns 1, or 0 where the driver gave no set. The slot is then not taken. */
 static int port_vk_pixel_set(struct port_vulkan_texture *const textures[], VkSampler const samplers[], VkImageView target,
-	VkImageView depth, VkDescriptorSet *set)
+	VkImageView depth, size_t bytes, VkDescriptorSet *set)
 {
 	uint32_t const slot = PORT_VK_PART * PORT_VULKAN_UNIFORM_SLOTS + port_vk_uniform_used;
 	VkDescriptorSet *kept = &port_vk_slot_sets[PORT_VK_PART][port_vk_uniform_used];
@@ -210,19 +275,19 @@ static int port_vk_pixel_set(struct port_vulkan_texture *const textures[], VkSam
 		buffers[0].offset = (VkDeviceSize)slot * PORT_VULKAN_UNIFORM_SLOT;
 		buffers[0].range = PORT_VULKAN_UNIFORM_SLOT;
 		port_vk_set_writes(&writes[n++], *set, PORT_TEXTURE_STAGES, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, NULL, &buffers[0]);
-		/* the corners' buffer, the whole of this command buffer's part: the
-		   shaders that weigh a pixel's parts themselves read its triangle's
-		   corners from it, counted from the part's start */
+		/* Bind only this part's corner data. Both the vertex shader and
+		   the pixel shaders that read all three corners count from the
+		   part's start. The corner numbers that follow lie outside this
+		   range. They are indices in shared mode and vertex inputs in chip. */
 		buffers[1].buffer = port_vk_vertex_buffer;
-		buffers[1].offset = (VkDeviceSize)PORT_VK_PART * PORT_VULKAN_VERTEX_BYTES;
-		buffers[1].range = PORT_VULKAN_VERTEX_BYTES;
+		buffers[1].offset = port_vk_corners_at(PORT_VK_PART);
+		buffers[1].range = port_vk_corner_range;
 		port_vk_set_writes(&writes[n++], *set, PORT_TEXTURE_STAGES + 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL,
 			&buffers[1]);
 	}
 	*set = *kept;
-	memcpy(port_vk_uniform_bytes + (size_t)slot * PORT_VULKAN_UNIFORM_SLOT, port_vk_uniforms[port_vk_uniforms_now],
-		PORT_VULKAN_UNIFORM_SLOT);
-	/* Shader blending reads colour and the early depth test reads depth.
+	memcpy(port_vk_uniform_bytes + (size_t)slot * PORT_VULKAN_UNIFORM_SLOT, port_vk_uniforms[port_vk_uniforms_now], bytes);
+	/* Shader blending reads color and the early depth test reads depth.
 	   Both use the pass's general layout. A depth-only pass supplies neither input. */
 	memset(attachments, 0, sizeof(attachments));
 	attachments[0].imageLayout = attachments[1].imageLayout = VK_IMAGE_LAYOUT_GENERAL;

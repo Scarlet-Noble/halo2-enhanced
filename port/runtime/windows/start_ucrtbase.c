@@ -43,8 +43,6 @@ int __cdecl __stdio_common_vsprintf(unsigned long long options, char *buffer, un
    messages to standard error instead of a window. Disabling fault reports
    makes abort exit with status 3, as it does in msvcrt.dll. Otherwise the
    DLL reports a fault to the system, which may show an error window. */
-int __cdecl port_windows_c_library_start(int *argc, char ***argv, char ***environment);
-
 int __cdecl port_windows_c_library_start(int *argc, char ***argv, char ***environment)
 {
 	_set_app_type(PORT_UCRT_CONSOLE_APP);
@@ -58,8 +56,6 @@ int __cdecl port_windows_c_library_start(int *argc, char ***argv, char ***enviro
 }
 
 /* the standard output: the DLL's stream 1, the one printf writes to */
-port_c_file *__cdecl port_windows_c_library_stdout(void);
-
 port_c_file *__cdecl port_windows_c_library_stdout(void)
 {
 	return __acrt_iob_func(1);
@@ -72,8 +68,8 @@ port_c_file *__cdecl port_windows_c_library_stdout(void)
    Without them a link takes sprintf and vsprintf from ntdll.dll's export
    list, which are other calls. The game asks for little: atexit for the
    destructors of its static objects (clang registers them so), printf with
-   "%s" (havok_debug_writer.cpp), fscanf with "%*s\n%*s\n" (game_loop.cpp),
-   sprintf with "%02x%c" and vsprintf with "0x%x" (havok_string_format). So the
+   "%s" (physlib_debug_writer.cpp), fscanf with "%*s\n%*s\n" (game_loop.cpp),
+   sprintf with "%02x%c" and vsprintf with "0x%x" (physlib_string_format). So the
    DLL's option words are 0, its standard rules: these formats come out alike
    under any of them. */
 

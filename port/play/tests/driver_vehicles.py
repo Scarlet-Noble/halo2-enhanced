@@ -6,7 +6,7 @@ import math
 from driver import boarding, driving, geometry, later_rides, levels, objects, watches
 from driver.enemies import Actor
 from driver.levels import level4, level5
-from tests.common import a_driver, check, load_drive
+from tests.common import ORIGIN, a_driver, check, fighter, load_drive
 from tests.driver_levels import at4
 from tests.worlds import ToyRide
 
@@ -24,7 +24,8 @@ N = nearest(ROAD, FOUND)                # the road's place beside it
 
 
 def at(q):
-    """Return a world position that ToyRide can update in place as the unit or vehicle moves."""
+    """Return the world position of q, a place in the start's frame. It is a list, so that ToyRide can update it in place
+    as the unit or vehicle moves."""
     return list(at4(*q))
 
 
@@ -53,13 +54,18 @@ def boards(w, seconds=40.0):
     return w
 
 
+def one_enemy(w, place, sight=lambda: 3):
+    """Let the driver read one enemy and nobody else. place() and sight() give its place and how well it sees the unit at
+    each reading."""
+    w.driver.actors = lambda *_: w.driver.s.update(actors=[Actor(0, 60, 3, place(), sight(), 1.0)], team=1)
+
+
 def enemy_ahead(w):
     """An enemy 12 before the vehicle, wherever it goes."""
-    def actors(*_):
+    def place():
         h = math.radians(w.head)
-        w.driver.s.update(actors=[Actor(0, 60, 3, (w.at[0] + 12.0 * math.cos(h), w.at[1] + 12.0 * math.sin(h), w.at[2]), 3,
-                                   1.0)], team=1)
-    w.driver.actors = actors
+        return w.at[0] + 12.0 * math.cos(h), w.at[1] + 12.0 * math.sin(h), w.at[2]
+    one_enemy(w, place)
 
 
 def nobody(w):
@@ -100,7 +106,8 @@ def vehicle_idle_at_a_sharp_turn():
 
 @check
 def vehicle_chooses_the_right_height():
-    """When roads cross, start on the stretch closest in height even if the other is closer from above."""
+    """Check that the driver chooses the road at the vehicle's height where two roads cross.
+    The upper road has a point at the crossing. The lower road crosses halfway between two points."""
     road = ((0, 0, 5), (5, 0, 5), (10, 0, 5), (10, 5, 5), (5, 5, 2), (5, 1, 0), (5, -1, 0))
     r = {"i": None}
     assert driving.Driving.on_the_road(r, (5, 0, 0), road) == (0.0, 0.5)
@@ -176,11 +183,16 @@ def vehicle_entered_by_a_wedged_unit():
     assert w.run(40.0, held), w.logs[-6:]
 
 
+def fifth_level_ride():
+    """A ride in the fifth level's vehicle, with the unit beside it at the level's first goal."""
+    return ride((167.4, 951.2, -5.4), (169.1, 952.3, -5.1), goal=2003)
+
+
 @check
 def vehicle_of_the_fifth_level():
     """The fifth level's big one, from the level's first step to the end of its road, and not into it again there. Its
     gun wants the trigger pulled again and again, and never held."""
-    w = ride((167.4, 951.2, -5.4), (169.1, 952.3, -5.1), goal=2003)
+    w = fifth_level_ride()
     w.boxes = [(n, at(min(level5.ROAD, key=lambda q: geometry.flat(q, levels.WAYS[2000 + n][-1]))), 3.0)
                for n in (3, 9, 12, 63, 17)]
     boards(w, 30.0)
@@ -196,6 +208,73 @@ def vehicle_of_the_fifth_level():
     assert geometry.flat(w.at, at(level5.ROAD[-1])) < 8.0 and w.driver.goals[w.driver.s["goal"]] == 2113, w.at
     w.run(10.0)
     assert not w.seat, w.logs[-6:]
+
+
+@check
+def gun_turned_aside():
+    """Check that the fifth level's vehicle stays on the road while firing behind it.
+    The gun can fire at an enemy ahead. After passing it, the gun turns back only
+    when the enemy sees the unit. It holds fire when the blast could reach the unit."""
+    w = boards(fifth_level_ride(), 30.0)
+    enemy, sight = (w.at[0] + 6.0, w.at[1], w.at[2]), 0
+    one_enemy(w, lambda: enemy, lambda: sight)
+    assert w.run(60.0, lambda w: w.at[0] > enemy[0] + 1.0), w.at
+    w.fired = 0                             # (only the shots after it was passed count)
+    assert w.run(60.0, lambda w: w.at[0] > enemy[0] + 6.0), w.at
+    assert not w.fired and abs(geometry.half_turn(w.yaw - w.head)) < 20.0, (w.fired, w.yaw, w.head)
+    sight, was = 3, tuple(w.at)
+    assert w.run(8.0, lambda w: w.fired), (w.yaw, w.head)
+    assert abs(geometry.half_turn(w.yaw - w.head)) > 110.0, (w.yaw, w.head)
+    w.run(1.0)
+    assert geometry.flat(w.at, was) > 4.0 and w.driver.s["ride"]["held"] == 0, (was, w.at)
+    off = min(geometry.off_line(at(a), at(b), w.at).beside for a, b in zip(level5.ROAD, level5.ROAD[1:]))
+    assert off < 1.5, (off, w.at)
+    one_enemy(w, lambda: (w.at[0] - 2.0, w.at[1], w.at[2]))
+    w.run(1.0)
+    w.fired = 0
+    w.run(4.0)
+    assert not w.fired
+
+
+@check
+def vehicle_keeps_off_a_group():
+    """The fifth level's vehicle backs off from three enemies close ahead that see the unit, and stands where its gun
+    reaches them. It drives on past two, past three that see nothing, and once the three are gone."""
+    w = boards(fifth_level_ride(), 30.0)
+    w.run(5.0)
+    x, y, z = w.at
+    group = [Actor(i, 60, 3, (x + 8.0, y + i - 1.0, z), 3, 1.0) for i in range(3)]
+    w.driver.actors = lambda *_: w.driver.s.update(actors=group, team=1)
+    w.fired = 0
+    w.run(20.0)
+    assert "3 that see the unit ahead" in said(w), w.logs[-6:]
+    assert -6.0 < w.at[0] - x < -1.0 and w.fired and not w.driver.s["ride"]["held"], (x, w.at, w.fired)
+    for left in (group[:2], [a._replace(sight=0) for a in group], []):
+        w.driver.actors = lambda *_, left=left: w.driver.s.update(actors=left, team=1)
+        was = w.at[0]
+        w.run(2.0)
+        assert w.at[0] > was + 2.0, (left, was, w.at)
+
+
+@check
+def gun_leads_its_target():
+    """Check where the fifth level's gun aims, and how far to a side of the target the view may be when a gun fires.
+    That gun aims ahead of an enemy that it has seen twice shortly after one another, and at the place of any other.
+    At a distance of 10 it fires within 2.5 degrees of the target, since each of its shots counts. The fourth level's gun,
+    which fires all the time, does so within 6 degrees."""
+    (d, _, _), r = fighter([]), {}
+    d.s["level"] = 5
+
+    def target(tick, x, record=0):
+        d.s["actors"] = [Actor(record, 60, 3, (x, 10.0, 0.0), 3, 1.0)]
+        return d.gun_target(tick, r, ORIGIN).place
+    assert target(1000, 1.0) == (1.0, 10.0, 0.0) and target(1006, 2.0) == (3.0, 10.0, 0.0), r
+    assert target(1012, 2.5) == (3.0, 10.0, 0.0) and target(1018, 4.0, 1) == (4.0, 10.0, 0.0), "another one"
+    assert target(1100, 5.0, 1) == (5.0, 10.0, 0.0), "too long ago"
+    for level, off, fires in ((5, 2.0, True), (5, 4.0, False), (4, 4.0, True), (4, 8.0, False)):
+        d.s["level"] = level
+        foe = Actor(0, 60, 3, (10.0 * math.cos(math.radians(off)), 10.0 * math.sin(math.radians(off)), 0.2), 3, 1.0)
+        assert d.gun(ORIGIN, 0.0, 0.0, foe)[1] == fires, (level, off)
 
 
 @check
@@ -257,7 +336,8 @@ def vehicle_past_one_beside_the_road():
 
 @check
 def vehicle_left_behind_on_the_road():
-    """One farther back on the road than the unit looks for one: back along the road for it, once."""
+    """Check that the unit goes back along the road once to fetch a vehicle.
+    The vehicle is beyond the usual search distance NEAR but within the road's RIDE_BACK limit."""
     far = sum(geometry.flat(ROAD[k - 1], ROAD[k]) for k in range(N + 1, N + 4))
     assert boarding.NEAR < far < level4.RIDE_BACK, far
     w = boards(ride(ROAD[N + 3], ROAD[N]), 60.0)
@@ -279,8 +359,8 @@ def vehicle_that_points_back():
 
 @check
 def vehicle_left_before_the_last_volume():
-    """A gap lies before the last volume: the vehicle is stopped and left before it, and the rest is walked. Then comes
-    the fourth level's end, and the next level."""
+    """A gap lies before the last volume: the vehicle is stopped and left before it. The test places the unit at the
+    road's end. Then comes the fourth level's end, and the next level."""
     last = nearest(ROAD, (22.0, 921.5))
     w = ride(ROAD[last - 2], ROAD[last - 2], goal=1065)
     w.seat = 1
@@ -289,7 +369,9 @@ def vehicle_left_before_the_last_volume():
     w.run(10.0)
     assert not w.seat and said(w).count("the rest is walked") == 1 and "to the vehicle" not in said(w), w.logs[-9:]
     assert "on foot before the last volume" in said(w) and "back along the trail" not in said(w), w.logs[-9:]
-    assert levels.RUSH[1065] > geometry.flat(ROAD[last], (119.4, 955.6)), "a run from there on, when both are dry"
+    # The horizontal distance from the road near the gap to the last volume must fit within the run.
+    # At goal 1065 the unit can run even with ammunition left.
+    assert levels.RUSH[1065] > geometry.flat(ROAD[last], (119.4, 955.6)), "a run from there on, with or without rounds"
     w.pos = at(ROAD[-1])
     w.boxes = [(65, w.pos, 3.0)]
     w.run(3.0)
@@ -302,7 +384,7 @@ def vehicle_left_before_the_last_volume():
 
 @check
 def seats_not_to_be_driven():
-    """In a seat that is no driver's, or in another level: out by the action button, and it is walked on from there."""
+    """In a seat that is no driver's, or in another level: out by the action button, and the unit stays out."""
     for seat, level in ((3, 4), (0, 3)):
         w = ride((9.0, 272.0, -5.4))
         w.seat, w.place_no, w.driver.s["level"] = 1, seat, level
@@ -397,7 +479,8 @@ def vehicle_slows_before_a_lip():
 
 @check
 def vehicle_approach_limits():
-    """A return to the road stops at its ends. A step toward a parked vehicle takes 3 to 12 ticks."""
+    """Check the limits of two helpers. point_on_segment stops at the ends of its stretch of road. A step toward a parked
+    vehicle takes 3 to 12 ticks."""
     a, b = (1, 2, 3), (5, 4, 9)
     assert [boarding.point_on_segment(a, b, k) for k in (-1, 0.5, 2)] == [a, (3, 3, 6), b]
     assert [later_rides.approach_ticks(d) for d in (0.0, 0.29, 10.0)] == [3, 5, 12]

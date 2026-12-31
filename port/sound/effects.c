@@ -1,7 +1,14 @@
-/* Own the effects image, its writable maps and the two programmed rooms. */
-#include "state.h"
+/* Answers the game's calls on the effects image. On the console that is the program of the sound processor: fifteen
+   effects, each with its own memory. The game reads and writes some of them. The port keeps those memories
+   and does not run the
+   program. It passes on the settings of the two rooms (reverb.c) and of the radio's distortion (distortion.c). */
+#include "routing.h"
 #include <stddef.h>
 #include <stdlib.h>
+
+/* The effect that takes the radio's bin (_image_effect_extra_voice), and the kind of effect that
+   sound_effect_build_component_block gives it. */
+enum { radio_effect = 1, distortion_kind = 4 };
 
 void sound_image_dispose(void)
 {
@@ -13,11 +20,14 @@ void sound_image_dispose(void)
     }
 }
 
-/* Creates writable state for the effects and returns a descriptor that
-   the voice layer borrows. Reloading resets the rooms and maps in place.
+/* Creates the effects' memories and gives through OUT a descriptor that says
+   where each one is and how long. Returns S_OK, or E_FAIL if an argument is
+   missing or there is no memory. The game does not own the descriptor. It
+   stays valid until the device's last release. A second load gives the same
+   descriptor and clears the rooms, the settings and the memories in place.
    sound_effects_load_image and sound_effects_reload_image request the
-   named section and supply indices 9 and 10. The port builds the maps
-   here without reading the section. */
+   named section and supply indices 9 (the first room's reverb) and 10 (the
+   crosstalk). The port builds the maps here without reading the section. */
 ENTRY(XAudioDownloadEffectsImage, 16);
 HRESULT WINAPI XAudioDownloadEffectsImage(const char *name, const DSEFFECTIMAGELOC *location,
                                           DWORD flags, PORT_ADDRESS(LPDSEFFECTIMAGEDESC) *out)
@@ -45,6 +55,7 @@ HRESULT WINAPI XAudioDownloadEffectsImage(const char *name, const DSEFFECTIMAGEL
         sound_room_reset(image);
         memset(image->settings, 0, sizeof(image->settings));
         memset(image->state, 0, sizeof(image->state));
+        memset(&image->distortion, 0, sizeof(image->distortion));
     }
     image->location = *location;
     image->descriptor->dwEffectCount = effect_count;
@@ -53,11 +64,10 @@ HRESULT WINAPI XAudioDownloadEffectsImage(const char *name, const DSEFFECTIMAGEL
         map->lpvStateSegment = PORT_STORE(image->state[i]);
         map->dwStateSize = state_bytes / sizeof(DWORD);
     }
-    /* sound_effects_create_input_voices reads word six of effect one as a bin address.
-       sound_effect_get_mixbin gives its effect name bin 13. */
-    enum { extra_voice = 1, input_bin_word = 6, extra_voice_bin = 13 };
-    enum { first_bin_address = 0xc00, words_per_bin = 32 };
-    image->state[extra_voice][input_bin_word] = first_bin_address + extra_voice_bin * words_per_bin;
+    /* sound_effects_create_input_voices reads word six of the radio's effect as a bin address.
+       sound_effect_get_mixbin gives its name the same bin. */
+    enum { input_bin_word = 6, first_bin_address = 0xc00, words_per_bin = 32 };
+    image->state[radio_effect][input_bin_word] = first_bin_address + bin_radio * words_per_bin;
     *out = PORT_STORE(image->descriptor);
     sound_unlock();
     return S_OK;
@@ -101,22 +111,21 @@ void WINAPI IDirectSound_SetEffectData(LPDIRECTSOUND sound, DWORD effect, DWORD 
     sound_unlock();
 }
 
-/* Saves the full description for reverb and only the type for other
-   effects. If the effect controls a room, the room updates immediately.
-   sound_driver_set_reverb builds type 12 and its reverb values on the
-   stack. sound_driver_apply_effect_blocks can send the same description
-   from a tagged block. */
+/* Saves the description of an effect. If the effect controls a room or
+   distorts the radio, that changes immediately. sound_driver_set_reverb
+   builds type 12 and its reverb values on the stack.
+   sound_driver_apply_effect_blocks sends the radio's distortion, once a
+   frame while such a line plays. DESC has to be a whole description for
+   either: all of it is saved. */
 ENTRY(XAudioSetEffectData, 12);
 void WINAPI XAudioSetEffectData(DWORD effect, LPCDSFX_HIGH_LEVEL_EFFECT_DESCRIPTION desc, void *reserved)
 {
     sound_lock_and_mix();
     if (sound_device.image && desc && effect < effect_count) {
-        DSFX_HIGH_LEVEL_EFFECT_DESCRIPTION *saved = &sound_device.image->settings[effect];
-        if (desc->effectType == DSFX_EFFECT_TYPE_I3DL2REVERB)
-            *saved = *desc;
-        else
-            *saved = (DSFX_HIGH_LEVEL_EFFECT_DESCRIPTION){.effectType = desc->effectType};
+        sound_device.image->settings[effect] = *desc;
         sound_room_set(sound_device.image, effect);
+        if (effect == radio_effect && desc->effectType == distortion_kind)
+            sound_distortion_set(&sound_device.image->distortion, desc);
     }
     sound_unlock();
 }

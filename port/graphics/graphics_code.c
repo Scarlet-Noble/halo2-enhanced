@@ -30,9 +30,6 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#ifndef _WIN32
-#include <unistd.h>
-#endif
 
 #include "graphics_shapes.h"
 
@@ -64,9 +61,10 @@ static void port_code_hash(struct port_code_head const *head, void const *bytes,
 	out[1] = (uint32_t)(hash >> 32);
 }
 
-/* Checks whether the driver's cache data has a valid header for CARD.
-   The vendor, device and cache identifier must match. The data must fit
-   the file limit and extend past the driver's header. */
+/* Returns 1 if the driver's cache data is fit for CARD, 0 if not.
+   Its header must have the expected version and the card's vendor, device
+   and cache identifier. The data must fit the file limit and extend past
+   the driver's header. */
 int port_code_whole(struct port_code_card const *card, void const *bytes, size_t size)
 {
 	struct
@@ -166,58 +164,8 @@ int port_code_write(struct port_code_card const *card, void const *bytes, size_t
    The Windows build skips this step. It encounters no such driver
    on Windows. Under Wine the host's driver reads the host's settings
    instead of the program's. */
-#ifndef _WIN32
-extern char **environ;
-
-/* Adds both cache settings to a copy of the environment and publishes it in one step.
-   Other threads may still be reading the old list, so it leaves that list allocated
-   and keeps the new one for the life of the process. */
-static void port_code_settings(char *first, char *second)
-{
-	size_t count = 0;
-	char **list;
-	while (environ && environ[count])
-		count++;
-	list = malloc((count + 3) * sizeof(*list));
-	if (!list)
-		return;
-	if (count)
-		memcpy(list, environ, count * sizeof(*list));
-	list[count] = first;
-	list[count + 1] = second;
-	list[count + 2] = NULL;
-	__atomic_store_n(&environ, list, __ATOMIC_RELEASE);
-}
+#ifdef _WIN32
+#include "graphics_code_windows.h"
+#else
+#include "graphics_code_posix.h"
 #endif
-
-void port_code_folder(void)
-{
-#ifndef _WIN32
-	static char const *const own[] = {
-		"MESA_SHADER_CACHE_DIR", "MESA_SHADER_CACHE_MAX_SIZE", "MESA_SHADER_CACHE_DISABLE",
-		"MESA_GLSL_CACHE_DIR", "MESA_GLSL_CACHE_MAX_SIZE", "MESA_GLSL_CACHE_DISABLE"
-	};
-	static char folder[PORT_CODE_PATH + 32] = "MESA_SHADER_CACHE_DIR=",
-		most[] = "MESA_SHADER_CACHE_MAX_SIZE=" PORT_CODE_FOLDER_MOST;
-	static int asked;
-	size_t const name = sizeof("MESA_SHADER_CACHE_DIR=") - 1;
-	struct stat folder_info;
-	unsigned i;
-	if (asked || !port_code_wanted())
-		return;
-	asked = 1;
-	for (i = 0; i < sizeof(own) / sizeof(own[0]); i++)
-		if (getenv(own[i]))
-			return;
-	/* (the whole path: the driver may read it after the program has gone to
-	   another folder. And a folder that cannot be written in would leave the
-	   driver with no store at all) */
-	if (!port_own_file(folder + name, sizeof(folder) - name, PORT_CODE_FOLDER) || folder[name] != '/')
-		return;
-	if ((mkdir(folder + name, 0700) != 0 && errno != EEXIST) ||
-		stat(folder + name, &folder_info) != 0 || !S_ISDIR(folder_info.st_mode) ||
-		access(folder + name, R_OK | W_OK | X_OK) != 0)
-		return;
-	port_code_settings(folder, most);
-#endif
-}

@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .fault_report import FAULT_REGISTERS
 from .missing_globals import GLOBAL_ALIGN
-from .names import decorated_c_name, nonstatic_member, split_signature
+from .names import CC_RE, decorated_c_name, nonstatic_member, split_signature
 from .objects import STACK_NOTE
 from .run_endings import FAULT_SIGNALS, FRAME_LINKS, FRAME_SPAN, STACK_WORDS, STOP_EXIT, TIME_SIGNAL
 from .source_index import split_top
@@ -40,7 +40,8 @@ INSTALL_ONE = """	movl	$174, %%eax
 
 
 def asm_string(s):
-    """Text for an assembler's or C's string."""
+    """Escape backslashes and double quotes for an assembly or C string.
+    The caller supplies the surrounding quotes."""
     return s.replace("\\", "\\\\").replace('"', '\\"')
 
 
@@ -50,7 +51,9 @@ def standins_text(functions, through=False, globals_=(), names=None, words=STACK
     globals_ contains (mangled name, bytes).
 
     A missing function reports the call and stops the program. With --run-through, a function with
-    a known pop count reports only its first call and returns zero on every call.
+    a known pop count reports its first call and clears EAX and EDX on every return.
+    Concurrent calls can report it more than once.
+    It also returns floating-point zero when the name identifies a floating-point result.
     names maps mangled names to assembly labels. Messages keep the original names.
     words sets the number of stack words in a fault report."""
     names = names or {}
@@ -106,7 +109,7 @@ def callee_pops(mangled, demangled, ms_names, cdecl_default):
     head, params, const = sig
     conv = (re.findall(r"\b__(\w+call)\b", head) or ["cdecl"])[-1]
     ret = re.sub(r"^\s*(?:(?:public|private|protected):\s*)?(?:(?:virtual|static)\s+)?", "", head)
-    ret = re.split(r"\s+__\w+call\b", ret)[0].strip()
+    ret = CC_RE.split(ret, maxsplit=1)[0].strip()
     float_result = ret in ("float", "double", "long double")
     if re.match(r"(struct|union|class)\s", ret) and "*" not in ret and "&" not in ret:
         return None, False                  # a result by value: its size decides how it returns
@@ -119,9 +122,12 @@ def callee_pops(mangled, demangled, ms_names, cdecl_default):
         a = a.strip()
         if "*" in a or "&" in a:
             sizes.append((4, False))
-        elif re.sub(r"\bconst\b|\bvolatile\b", "", a).strip() in ARG4_TYPES or a.startswith("enum "):
-            sizes.append((4, re.sub(r"\bconst\b", "", a).strip() == "float"))
-        elif re.sub(r"\bconst\b", "", a).strip() in ARG8_TYPES:
+            continue
+        without_const = re.sub(r"\bconst\b", "", a).strip()
+        # Only the four-byte type test also ignores volatile.
+        if re.sub(r"\bvolatile\b", "", without_const).strip() in ARG4_TYPES or a.startswith("enum "):
+            sizes.append((4, without_const == "float"))
+        elif without_const in ARG8_TYPES:
             sizes.append((8, True))
         else:
             return None, float_result       # the name gives no usable argument size

@@ -12,8 +12,8 @@ import signal
 import subprocess
 import time
 
-from winplay.drives import data_state, drive_counts, drop_side, file_state, make_side, saves_folder
-from winplay.options import executable_paths
+from winplay.drives import SCRATCH_FOLDERS, data_state, drive_counts, drop_side, file_state, make_side, saves_folder
+from winplay.options import executable_paths, frames_requested
 from winplay.paths import HIDDEN, ROOT, refuse
 from winplay.image import (
     MISSING_FLAG, Stopped, build_image, image_files, image_left_out, image_map_path, image_names_missing, image_ready,
@@ -29,7 +29,7 @@ from winplay.fault_record import FaultRecord
 from winplay.files_opened import is_wine_line, traced_files
 from winplay.follow_pad import FOLLOW_SETTING, FollowPad
 from winplay.pad_notes import (
-    PRESS_SLACK, first_down, first_press_lost, first_script_presses, note_presses, presses, second_down, title_frame)
+    PRESS_SLACK, first_press_lost, first_script_presses, note_presses, presses, second_down, title_frame)
 from winplay.player.common import REVERT_BACK
 from winplay.player.goals import PLAN_ASK
 from winplay.player.saves import SAVE_ASK
@@ -39,14 +39,17 @@ from winplay.player.view import ANSWER_ROW_KEYS
 from winplay.player.device import DEVICE_ROW_KEYS
 from winplay.player.volume import VOLUME_ROW_KEYS
 from winplay.report import NAMES_MISSING_SHOWN, write_report, write_table
-from winplay.run_summary import kept_frames, summarise
+from winplay.report_words import plural
+from winplay.run_summary import kept_frames, summarize
 from winplay.title_times import TITLE_TIMES_NAME, auto_delay, first_press, note_title_time, read_title_times
 
 TITLE_RESTARTS = 2                  # so often a run is started again whose first press the title screen cannot have taken
 PLACES_REQUEST = "places-request"   # --script-places: the request file, in the run's folder
 PASS_MOST = 0.25                    # seconds to sleep between two passes of the loop, at most
 PACE_FRAMES = 4                     # the pace of the frames is taken from so many of the newest frame notes
-SCRATCH = ("root", "live", "work")  # the folders of a run that go at its end: copies of the user's maps are in them
+# The folders of a run that go at its end: copies of the user's maps are in them. root holds the program's writable drives,
+# live its newest frame, and work is the folder the program runs in
+SCRATCH = tuple(name for name in SCRATCH_FOLDERS if name != "frames")
 # what a run before may have left in the folder
 OLD_FILES = ("stdout.txt", "stderr.txt", "files.tsv", "progress.tsv", "link.out", "gamepad-script.txt", "watch.tsv",
              "answer.tsv", "device.tsv", "volume.tsv", "scripts.tsv", "samples.tsv", "script-bodies.txt",
@@ -72,7 +75,7 @@ class Attempt:
         self.fault = FaultRecord(run.dir) if args.fault_record else None
         self.room = RoomLog(run.path("room.tsv"))
         self.pad, self.answer = None, None
-        self.first_lines = None         # the lines of the run's own script; what the harness adds comes after them
+        self.script_line_count = None   # how many lines the script's copy begins with; what the harness adds comes after them
         if run.follow:
             self.make_pad()
         self.progress = []              # (run second, the number of the newest frame), as it changes
@@ -93,7 +96,7 @@ class Attempt:
             with open(run.then["path"]) as f:
                 then_lines = [line.rstrip("\n") for line in f]
         self.pad = FollowPad(run.run_script, self.reader.lines, pad_events(steps), run.then, then_lines, limit=args.seconds)
-        self.first_lines = self.pad.count
+        self.script_line_count = self.pad.count
         if args.answer_view:
             self.answer = make_answers(args, self.watcher, self.scripts, run.map_file, steps, run.dir, run.keep_saves)
 
@@ -108,7 +111,7 @@ class Attempt:
     def menu_presses(self):
         """The first script's presses, which the title screen and the menus take: not a second script's, nor those the
         harness adds as the run goes."""
-        return first_script_presses(self.pressed(), self.run.then, self.first_lines)
+        return first_script_presses(self.pressed(), self.run.then, self.script_line_count)
 
     def play(self):
         """The program started, and read and played until it ends or is stopped."""
@@ -140,9 +143,8 @@ class Attempt:
             self.scripts.finish(self.watcher.pid)
         if self.answer and self.answer.level and self.answer.level.planner:
             self.answer.level.planner.close()
-        for one in (self.watcher, self.pad):
-            if one:
-                one.close()
+        if self.watcher:
+            self.watcher.close()
 
     def one_pass(self):
         """One look at the going program; whether it is to be stopped."""
@@ -154,7 +156,7 @@ class Attempt:
             self.play_pad(now, second)
         if self.run.frame_file:
             self.look_at_frames(second)
-            if self.first_press_lost(second):
+            if self.should_restart_for_first_press(second):
                 return True
         # (the program ends itself at its limit: this is for one that is there long after it)
         limit, grace = self.run.args.seconds, self.run.args.grace
@@ -198,20 +200,22 @@ class Attempt:
 
     def look_at_frames(self, second):
         if self.note_frame(second) and self.title is None and self.run.args.data and not self.title_over:
-            down = second_down(self.pressed())
+            down = second_down(self.menu_presses())
             self.title = title_frame(self.progress, down)
             # (no pause beginning after the second press can be the title's)
             self.title_over = down is not None and second > down
         if self.keeper.wanted():
             self.keeper.poll(second)
 
-    def first_press_lost(self, second):
-        """Whether the run is to be started again: its first press is over, and the title screen cannot have taken it."""
+    def should_restart_for_first_press(self, second):
+        """Whether the run is to be started again: its first press is over, and the title screen cannot have taken it.
+        An attempt is judged once. For a lost press, lost_press_at gets the run second it began and lost_why the reason.
+        Run.play_through() starts again when lost_press_at is set."""
         run = self.run
         if not run.auto_delay or self.first_press_judged or not self.title or \
                 len(run.settings["restarts"]) >= TITLE_RESTARTS:
             return False
-        down, up, *_ = next(iter(self.pressed()), (None, None))
+        down, up, *_ = next(iter(self.menu_presses()), (None, None))
         if up is None or second <= up + 2 * PRESS_SLACK:
             return False
         self.first_press_judged = True
@@ -230,7 +234,7 @@ class Run:
         self.dir = os.path.join(args.out, name)
         self.root, self.live, self.work = (self.path(d) for d in SCRATCH)
         self.side = self.path("side") if args.xbe_beside else None
-        self.frame_file = os.path.join(self.live, "frame.bmp") if args.frames or args.every or args.at else None
+        self.frame_file = os.path.join(self.live, "frame.bmp") if frames_requested(vars(args)) else None
         self.follow = args.pad == "follow"
         if args.image:
             self.image, self.map_file = args.image, image_map_path(args.image)
@@ -301,7 +305,7 @@ class Run:
                 shutil.rmtree(folder)
 
     def empty_scratch(self):
-        self.remove("frames", *SCRATCH)
+        self.remove(*SCRATCH_FOLDERS)
         for d in SCRATCH:
             os.makedirs(self.path(d))
 
@@ -356,8 +360,8 @@ class Run:
             text += ": %s; with %s the harness has it link the image without them, for a scratch run only" % (refusal, flag)
         missing = [m for m in link_missing_lines(log) if m[0] == "image-%s.exe" % self.library]
         if missing:
-            text += "; this image lacks %d name%s: %s" % (len(missing), "" if len(missing) == 1 else "s", ", ".join(
-                "%s (%s)" % (name, group) for _, name, group in missing[:NAMES_MISSING_SHOWN]))
+            names = ", ".join("%s (%s)" % (name, group) for _, name, group in missing[:NAMES_MISSING_SHOWN])
+            text += "; this image lacks %d %s: %s" % (len(missing), plural(len(missing), "name"), names)
         return text
 
     def find_wine(self):
@@ -409,44 +413,56 @@ class Run:
         if self.side:
             drop_side(self.side)
 
-    def summary(self, a, letters):
+    def write_watch_summary(self, watcher, gamepad):
+        """Write the watch table and return the readings and diagnostics for the report."""
+        write_watch_table(self.path("watch.tsv"), watcher.specs, watcher.samples)
+        spans = pad_spans(gamepad, self.run_script if self.then else None)
+        specs = [spec[0] for spec in watcher.specs]
+        watch = watch_summary(specs, watcher.samples, spans, watcher.unread, watcher.where())
+        watch.update({"missing": watcher.missing(), "problem": watcher.problem})
+        return watch
+
+    def summary(self, attempt, letters):
         """What the finished attempt reached: its files read once more, its tables written."""
         args = self.args
         with open(self.path("progress.tsv"), "w") as f:
             f.write("seconds\tframe (the newest the device wrote)\n")
-            for second, number in a.progress:
+            for second, number in attempt.progress:
                 f.write("%.1f\t%d\n" % (second, number))
-        menu = a.menu_presses()
-        title = (a.title or title_frame(a.progress, second_down(menu))) if args.data else None
+        # A live attempt can supply the title frame and press times directly. --report-only
+        # reconstructs them from frame notes and saved steps and reads rounded samples from the watch table.
+        menu = attempt.menu_presses()
+        title = (attempt.title or title_frame(attempt.progress, second_down(menu))) if args.data else None
         # (a run whose own script presses nothing stays out of the table: the pause found may be any map's)
         if title and self.steps and first_press(self.steps) is not None:
-            self.note_title(title, first_down(a.reader.lines, a.origin))
+            self.note_title(title, menu[0][0] if menu else None)
         places = Places(self.map_file)
-        record = a.fault.take_report(self.image, places, a.watcher.base if a.watcher else None, (
-            args.data, self.dir, os.path.dirname(os.path.abspath(args.xbe)) if args.xbe else None)) if a.fault else None
+        record = None
+        if attempt.fault:
+            base = attempt.watcher.base if attempt.watcher else None
+            folders = (args.data, self.dir, os.path.dirname(os.path.abspath(args.xbe)) if args.xbe else None)
+            record = attempt.fault.take_report(self.image, places, base, folders)
         steps = self.play.read_script(self.run_script)[0] if self.run_script != self.script else self.steps
-        summary = summarise(self.dir, self.settings, places, letters, steps, a.proc.returncode, a.harness_stop,
-                            a.reader.lines, a.reader.started, a.launched, a.progress, ImageCode(self.image), record)
-        if a.fault:
-            summary["stop"]["fault record"] = a.fault.where()
-        summary["room"] = a.room.summary()
-        note_presses(summary, a.progress, menu, title)
-        self.settings["script_lines"] = a.first_lines
+        summary = summarize(self.dir, self.settings, places, letters, steps, attempt.proc.returncode, attempt.harness_stop,
+                            attempt.reader.lines, attempt.reader.started, attempt.launched, attempt.progress,
+                            ImageCode(self.image), record)
+        if attempt.fault:
+            summary["stop"]["fault record"] = attempt.fault.where()
+        summary["room"] = attempt.room.summary()
+        note_presses(summary, attempt.progress, menu, title)
+        self.settings["script_lines"] = attempt.script_line_count
         summary["drives"] = drive_counts(self.root)
-        if a.pad:
-            summary["followed script"] = a.pad.where()
+        if attempt.pad:
+            summary["followed script"] = attempt.pad.where()
             if self.then and self.follow:
-                self.settings["then"].update({"later_line": a.pad.later_line, "rounds added": a.pad.rounds})
-        if a.answer:
-            summary["answer"] = self.answer_tables(a.answer, summary.get("gamepad") or [])
-        if a.watcher and args.watch:
-            write_watch_table(self.path("watch.tsv"), a.watcher.specs, a.watcher.samples)
-            spans = pad_spans(summary.get("gamepad") or [], self.run_script if self.then else None)
-            summary["watch"] = watch_summary([spec[0] for spec in a.watcher.specs], a.watcher.samples, spans,
-                                             a.watcher.unread, a.watcher.where())
-            summary["watch"].update({"missing": a.watcher.missing(), "problem": a.watcher.problem})
-        if a.scripts:
-            summary["scripts"] = a.scripts.write(self.dir)
+                self.settings["then"].update({"later_line": attempt.pad.later_line, "rounds added": attempt.pad.rounds})
+        gamepad = summary.get("gamepad") or []
+        if attempt.answer:
+            summary["answer"] = self.answer_tables(attempt.answer, gamepad)
+        if attempt.watcher and args.watch:
+            summary["watch"] = self.write_watch_summary(attempt.watcher, gamepad)
+        if attempt.scripts:
+            summary["scripts"] = attempt.scripts.write(self.dir)
         return summary
 
     def answer_tables(self, answer, gamepad):
@@ -468,10 +484,11 @@ class Run:
         if args.data:
             drives["d"] = self.side or args.data
         rows, summary["other paths opened"] = traced_files(lines, drives, args.prefix)
-        for r in rows:
-            if self.side and r["drive"] == "d" and \
-                    r["path"].replace("\\", "/").strip("/").lower() == os.path.basename(args.xbe).lower():
-                r["path"] = "(the player's executable)"
+        if args.data and args.xbe:
+            executable = os.path.basename(args.xbe) if self.side else os.path.relpath(args.xbe, args.data)
+            for r in rows:
+                if r["drive"] == "d" and r["path"].lower() == executable.lower():
+                    r["path"] = "(the player's executable)"
         files = [dict(r, path=letters.path_of(r["path"], r["drive"]), opens=str(r["opens"]), failed=str(r["failed"]),
                       writes=str(r["writes"])) for r in rows]
         with open(self.path("files.tsv"), "w") as f:

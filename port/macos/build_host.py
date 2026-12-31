@@ -20,7 +20,6 @@ sys.path.insert(0, str(ROOT / "port"))
 from linker.common import load_file  # noqa: E402
 sys.path.insert(0, str(ROOT / "port/macos"))
 from lowest_system import LOWEST_SYSTEM  # noqa: E402
-
 LLVM = "/opt/homebrew/opt/llvm@22/bin/"
 # port/runtime/memory.c, player.c and the files for other systems are not built (host/ has what is needed of them);
 # the library's blocks, checksum, encode and pages are part of the image
@@ -169,6 +168,8 @@ def link_loader(loader, base, objects, audio):
     """Link the loader or report the unresolved names in linker order."""
     # The game side of waits_game.cpp stays off until the host can call it in the image.
     command = base + objects + ["-Wl,-U,_port_host_fopen", "-Wl,-U,_port_startup_values_missing",
+                                # (the game's menus are in the image; the window keeps its play keys without them)
+                                "-Wl,-U,_port_window_menu_screen",
                                 "-Wl,-U,_sound_game_update_waiting", "-framework", "CoreFoundation",
                                 *audio, "-o", loader]
     done = subprocess.run([str(c) for c in command], capture_output=True, text=True)

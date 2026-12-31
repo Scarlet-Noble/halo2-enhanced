@@ -9,15 +9,20 @@ from new ones and lists the reasons for skipping functions.
     python3 port/compat/console_code_test.py --tag TAG --all      # the others too
     python3 port/compat/console_code_test.py --tag TAG --show FUNCTION ...
 
-tools/check.py leaves the game's source as the console's compiler makes it in build/halo2.exe, where every function has the
-console's code. (An old one will not do: a function that did not match yet is not the console's in it.) This test takes the functions out of it that can run alone, with all that they call (no call through a
-pointer, none of the system), calls each and the port's function of the same name on the same made-up input, and compares
-what comes back and what they write, bit by bit, ignoring returned pointers and treating two NaNs in memory or a
-float result as equal. So it finds the last digit of a float that the port rounds elsewhere than the console. The input is made of numbers, for the records that a function is given and for the game's variables that it
-uses; which words of these are pointers or counts is learnt by trying (console_code/learn.h and truths.h). The registers in
-which the console's function takes its arguments stand in its code (registers.py); which argument is in which is tried (ways.h).
+The console's side is build/halo2.exe, in which tools/check.py leaves the game's source as the console's compiler makes it.
+Every function has the console's code there. Use a current one: in an old one a function may differ from the console's.
 
-The port's functions are those of a linked game, the player's kind:
+The test takes the functions that can run alone with all that they call, so none that calls through a pointer or needs the
+system. It calls each one and the port's function of the same name on the same made-up input. Then it compares bit by bit
+what comes back and what they write. Returned pointers are left out, and two NaNs count as equal in memory and in a float
+result. So it finds the last digit of a float that the port rounds elsewhere than the console.
+
+The input is numbers, for the records that a function is given and for the game's variables that it uses. What a word has to
+be is found by trial. console_code/learn.h finds the pointers, counts and indices, truths.h the bytes that have to be 0 or
+1. The console's code suggests which registers a function takes its arguments in (registers.py). Which argument is in which
+is tried too (ways.h). If no choice scores above zero, the test tries other registers.
+
+The port's functions are those of a linked game, optimized as the player's:
 
     python3 port/link.py --compiler clang --tag TAG --game-opt 2
 
@@ -40,13 +45,29 @@ import same_code
 sys.path.insert(1, str(Path(__file__).resolve().parent / "console_code"))
 import console_program                                    # noqa: E402
 
+# If a function's results change fewer times than this during the trials, report leaves it out of the count and verdict.
+# Agreement says little when different inputs give nearly the same answer.
 MIN_OUTPUT_CHANGES = 20
-WHY_NOT = {-1: "no way to call it found", -2: "more than one way to call it fits", -3: "made-up input leads it nowhere",
-           -4: "it wrote over the test, ended the program or took too long"}
+# A function needs this many instructions of float arithmetic of its own to be compared, unless --all or --show asks for it.
+MIN_FLOAT_OPERATIONS = 2
+# What console_code/test.c says instead of a count of differences
+NO_WAY, SEVERAL_WAYS, NOT_LEARNED, NO_TIME = -1, -2, -3, -4
+WHY_NOT = {NO_WAY: "no way to call it found", SEVERAL_WAYS: "more than one way to call it fits",
+           NOT_LEARNED: "made-up input leads it nowhere",
+           NO_TIME: "it wrote over the test, ended the program or took too long"}
+# The letters of simple types in a decorated name, with the type codes that Signature explains
 KINDS = {"M": "f", "X": "v", "C": "b", "D": "b", "E": "b", "F": "s", "G": "s", "H": "i", "I": "i", "J": "i", "K": "i"}
+# The start of a method's decorated name, up to its calling convention. The group is there for a static method, which gets no
+# pointer to an object.
 METHOD = re.compile(r"\?(?:\?[01]|\w+)@\w+@@(?:[AEIMQU][AB]|([CKS]))(?=E|[AGI])")
-PLACES = {"arguments": 16, "variables": 24, "size": 1024}  # the most that a test has room for (console_code/)
+# Limit the number of arguments, the number of global variables and the bytes tested per variable.
+# The argument limit matches ARGUMENTS in console_code/call.h. Each variable gets one block of
+# BYTES_PER_BLOCK bytes in console_code/input.h. The limit of 24 globals leaves room in the same
+# pool of 60 blocks for pointer arguments and the extra blocks that learn.h adds.
+PLACES = {"arguments": 16, "variables": 24, "size": 1024}
 
+# A function to compare. start is its address in the console's program and port the one in the port's. kinds is its Signature,
+# variables comes from variables_of, and registers is the mask of registers in which the console's one takes arguments.
 Function = collections.namedtuple("Function", "name start port kinds variables stack_words_popped registers")
 
 
@@ -63,7 +84,8 @@ class Signature:
         if not method and "@@Y" not in name:
             raise ValueError(name)
         self.text = name[method.end() if method else name.index("@@Y") + 3:]
-        self.at, self.seen = 1, []
+        self.at = 1         # the place in the text up to which the types are read
+        self.seen = []      # the codes of the types that a digit can stand for
         self.convention = self.text[0]
         has_this = bool(method) and not method.group(1)
         arguments = "P" if has_this else ""
@@ -74,27 +96,27 @@ class Signature:
             self.result = "P"
             arguments += "P"
         else:
-            self.result = self.one("@")
+            self.result = self.next_type(no_type="@")
         self.seen.clear()                                # (the digits count from the first argument)
         while self.at < len(self.text) and self.text[self.at] not in "@Z":
-            arguments += self.one()
+            arguments += self.next_type()
         self.arguments = arguments.replace("v", "")
 
-    def one(self, nothing=""):
+    def next_type(self, no_type=""):
         """Read the next type from the decorated name and return its type code.
-        A digit refers to a type already read. The caller supplies the marker
-        for a constructor's missing return type in nothing."""
+        A digit refers to a type already read. The letter no_type, if the caller names one, stands for no type at all and
+        gives "v": a constructor has "@" in the place of its result."""
         start, letter = self.at, self.text[self.at]
         self.at += 1
-        if letter == nothing:
+        if letter == no_type:
             return "v"
         if letter.isdigit():
             return self.seen[int(letter)]
-        if letter in "PQRSA":
-            if self.text[self.at] == "6":
+        if letter in "PQRSA":                            # (pointers and references)
+            if self.text[self.at] == "6":                # (to a function, which the test cannot make up)
                 raise ValueError(self.text)
             self.at += 1
-            self.pointed()
+            self.skip_pointed_type()
             kind = "P"
         elif letter == "_" and self.text[self.at] == "N":
             self.at += 1
@@ -107,10 +129,10 @@ class Signature:
             self.seen.append(kind)                       # (a digit after this stands for the same again)
         return kind
 
-    def pointed(self):
-        """passes over what a pointer points to"""
-        if self.text[self.at] not in "UTVW":
-            self.one()
+    def skip_pointed_type(self):
+        """Pass over the type that a pointer points to."""
+        if self.text[self.at] not in "UTVW":             # (the letters of a struct, a union, a class and an enumeration)
+            self.next_type()
         elif self.text[self.at + 1].isdigit():
             self.at += 3                                 # (a name that was there before)
         else:
@@ -127,7 +149,8 @@ def signature(name):
 
 
 def port_symbols(program):
-    """{plain decorated name: (address, size)} of a linked game; None for a name that several have"""
+    """Return {plain decorated name: (address, size)} of a linked game, with None for a name that several symbols have.
+    The link can write "~" for the "@" of a decorated name. The names returned have "@" again."""
     found = {}
     text = subprocess.run(["nm", "-S", str(program)], capture_output=True, text=True, errors="replace").stdout
     for address, size, symbol in re.findall(r"^([0-9a-f]+) ([0-9a-f]+) [A-Za-z] (\?.*)$", text, re.M):
@@ -157,7 +180,10 @@ def variables_of(console, port, start):
 
 
 def choose(console, port, every, only):
-    """The functions that a test can call on both sides, with the variables that they use."""
+    """Return candidate functions for comparison as Function records.
+    The runner still has to find a way to call each console function.
+    If only contains names, take just those names. Otherwise take all candidates if every is set.
+    By default, require at least MIN_FLOAT_OPERATIONS float arithmetic instructions in the function itself."""
     chosen, names = [], collections.Counter(console.name[start] for start in console.starts)
     for start in console.starts:
         name = console.name[start]
@@ -165,17 +191,19 @@ def choose(console, port, every, only):
         variables = variables_of(console, port, start) if kinds else None
         if variables is None:
             continue
-        _, _, float_operations, stack_words_popped = console.facts[start]
-        short = re.match(r"\?(\?[01]|\w+)@(?:(\w+)@@(?!Y))?", name)
-        short = "::".join(filter(None, (short.group(2), short.group(1))))
-        if stack_words_popped is not None and (short in only if only else float_operations > 1 or every):
-            chosen.append(Function(short, start, port[name][0], kinds, variables, stack_words_popped,
+        _, _, float_operations, stack_words_popped = console.facts[start]       # (variables_of has filled them in)
+        function, of_class = re.match(r"\?(\?[01]|\w+)@(?:(\w+)@@(?!Y))?", name).groups()
+        short_name = "%s::%s" % (of_class, function) if of_class else function
+        wanted = short_name in only if only else every or float_operations >= MIN_FLOAT_OPERATIONS
+        if wanted and stack_words_popped is not None:
+            chosen.append(Function(short_name, start, port[name][0], kinds, variables, stack_words_popped,
                                    console.registers.taken_by(start)))
     return chosen
 
 
 def table(console, chosen):
-    """The C tables of functions and parts of the console's program for the temporary functions.h."""
+    """Return the text of the temporary functions.h: the parts of the console's program that test.c maps, the variables of
+    each function, and a row of struct function (console_code/input.h) for each."""
     parts = ", ".join("{0x%x, 0x%x, 0x%x, %d}" % part for part in console.parts)
     lists, rows = [], []
     for i, f in enumerate(chosen):
@@ -192,10 +220,13 @@ def table(console, chosen):
 def answers(built, program, console, chosen, inputs, show):
     """Build and run the comparison. Return a dictionary of results and a list of diagnostic lines.
 
-    Each function name maps to three numbers. The first counts changes in the hash
-    of the port's result and the words it changed during the calling convention trials.
-    The second counts differences on fresh inputs or gives a negative code from WHY_NOT.
-    The third counts the fresh inputs the test had time to try."""
+    Each short function name maps to three numbers. The name includes the class, if any,
+    but omits the argument types. If several overloads print rows with the same name,
+    only the last row survives.
+    The first number counts changes in the hash of the port's result and the words it
+    changed during the calling convention trials. The second counts differences on fresh
+    inputs or gives a negative code from WHY_NOT. The third counts the fresh inputs
+    the test had time to try."""
     with tempfile.TemporaryDirectory(prefix="console-code-") as folder:
         (Path(folder) / "functions.h").write_text(table(console, chosen))
         library = folder + "/test.so"
@@ -224,21 +255,21 @@ def known_differences():
 
 
 def report(chosen, found, args):
-    """Print the differences and a summary. With --list, report every function.
+    """Print the differences and a summary. With --list, report each distinct short name among the chosen functions.
     Return 1 if any unexpected difference appears or no functions are compared.
     Otherwise return 0."""
-    compared, bad, without, reasons = 0, 0, collections.Counter(), known_differences()
+    compared, unexpected, left_out, reasons = 0, 0, collections.Counter(), known_differences()
     for name in sorted({f.name for f in chosen}):
-        variety, differ, tried = found.get(name, (0, -4, 0))       # (one that crashed or went on forever said nothing)
-        if differ < 0 or variety < MIN_OUTPUT_CHANGES:
+        output_changes, differ, tried = found.get(name, (0, NO_TIME, 0))    # (one that crashed or went on forever said nothing)
+        if differ < 0 or output_changes < MIN_OUTPUT_CHANGES:
             why = WHY_NOT.get(differ, "it gives nearly the same answer to every input")
-            without[why] += 1
+            left_out[why] += 1
             if args.list:
                 print("not compared: %s (%s)" % (name, why))
             continue
         compared += 1
         known = reasons.get(name)
-        bad += bool(differ) and not known
+        unexpected += bool(differ) and not known
         if differ:
             print("%s %s: %d of %d results otherwise%s" % ("known" if known else "FAIL ", name, differ, tried,
                                                            ": " + known if known else ""))
@@ -246,18 +277,27 @@ def report(chosen, found, args):
             print("ok    %s: as on the console now, take it out of known.txt" % name)
         elif args.list:
             print("ok    %s" % name)
-    for why, count in without.most_common():
+    for why, count in left_out.most_common():
         print("not compared: %d functions, %s" % (count, why))
-    print("the console's code: %d functions compared, %d differ and should not" % (compared, bad))
-    return 1 if bad or not compared else 0
+    print("the console's code: %d functions compared, %d differ and should not" % (compared, unexpected))
+    return 1 if unexpected or not compared else 0
 
 
 def console_names():
-    """Translate old identifiers and global addresses to the names used by the port."""
+    """Return the same_code.Names that translates old identifiers and global addresses to the names used by the port."""
     with open("docs/RENAMES.tsv", encoding="utf-8") as f:
-        rows = [line.rstrip("\n").split("\t")[:3] for line in f][1:]
+        rows = same_code.renames(f.read())
     with open("config/globals.csv", encoding="utf-8") as f:
         return same_code.Names(rows, same_code.variables(f.read()))
+
+
+def tell_variables(console, chosen):
+    """Print which variables each function uses, and in which block of test.c's input each one is. The blocks of the pointer
+    arguments come first."""
+    for f in chosen:
+        first = f.kinds.arguments.count("P") + 1
+        print("%s uses: %s" % (f.name, ", ".join("%s (block %d)" % (console.name[place], first + i)
+                                                 for i, (place, _, _) in enumerate(f.variables)) or "no variable"))
 
 
 def main():
@@ -275,7 +315,7 @@ def main():
         if not path.exists():
             print("%s is not there: %s makes it" % (path, maker))
             return 2
-    newer = sum(source.stat().st_mtime > built.stat().st_mtime for source in Path("src").glob("*.cpp"))
+    newer = sum(source.stat().st_mtime > built.stat().st_mtime for source in map(Path, game_tests.source_tree.sources()))
     if newer:
         print("%s is older than %d source files. A function whose arguments have changed since is left out without a word; "
               "tools/check.py makes the program anew" % (built, newer))
@@ -283,10 +323,8 @@ def main():
     console = console_program.Console(built, names)
     chosen = choose(console, port_symbols(program), args.all, args.show)
     found, told = answers(built, program, console, chosen, args.inputs, bool(args.show))
-    for f in chosen if args.show else ():
-        first = f.kinds.arguments.count("P") + 1
-        print("%s uses: %s" % (f.name, ", ".join("%s (block %d)" % (console.name[place], first + i)
-                                                 for i, (place, _, _) in enumerate(f.variables)) or "no variable"))
+    if args.show:
+        tell_variables(console, chosen)
     print("".join(line + "\n" for line in told), end="")
     return report(chosen, found, args)
 

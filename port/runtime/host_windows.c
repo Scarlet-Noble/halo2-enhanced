@@ -4,13 +4,15 @@
    Start in the text section for formatted output and the player's
    windows section for console messages and warning boxes.
    The memory sections cover allocation and shared views. Between them
-   are the user's language and folders. For libraries loaded at run time,
+   are the language, text conversion and a check of the program's path.
+   For libraries loaded at run time,
    start at port_host_dlopen. For gamepads the usual library misses,
    start at port_host_other_gamepads. port_host_wave_calls loads the
    sound calls. The math functions come last.
 
-   File operations are in host_windows_files.c. Clocks and threads are
-   in host_windows_threads.c. */
+   Files, folders and their names are in host_windows_files.c,
+   host_windows_folders.c and host_windows_names.c. Clocks and threads are in
+   host_windows_threads.c. */
 
 #ifdef _WIN32
 
@@ -40,7 +42,6 @@ PORT_IMPORT unsigned long __stdcall GetEnvironmentVariableW(const unsigned short
 	unsigned long size);
 PORT_IMPORT unsigned long __stdcall GetLongPathNameW(const unsigned short *path, unsigned short *whole,
 	unsigned long size);
-PORT_IMPORT unsigned int __stdcall GetACP(void);
 
 /* MEMORYSTATUSEX */
 struct port_memory_status
@@ -85,6 +86,18 @@ int __cdecl port_c_fputc(int character, FILE *stream) __asm__("_fputc");
 
 /* ---- text ---- */
 
+/* Return the length of the text if it and its final zero leave a byte of the nonempty buffer over, or -1 to retry with a
+   larger one. _vsnprintf gets one byte less, since it can fill its buffer without a final zero, and a text that fills
+   that exactly may have been cut. */
+static int port_print_if_fits(char *buffer, size_t size, const char *format, va_list arguments)
+{
+	const int printed = _vsnprintf(buffer, size - 1, format, arguments);
+	if (printed < 0 || (size_t)printed >= size - 1)
+		return -1;
+	buffer[printed] = 0;
+	return printed;
+}
+
 /* Returns the formatted text in a new block and its length in *length, or NULL on failure.
    The block grows because _vsnprintf gives no required size on overflow.
    The newer C library DLL lacks _vscprintf, and ntdll.dll's version crashed under Wine. */
@@ -99,17 +112,16 @@ static char *port_print_whole(const char *format, va_list arguments, int *length
 		if (!text)
 			return NULL;
 		va_copy(copy, arguments);
-		printed = _vsnprintf(text, size - 1, format, copy);
+		printed = port_print_if_fits(text, size, format, copy);
 		va_end(copy);
-		if (printed >= 0 && (size_t)printed < size - 1)
+		if (printed >= 0)
 		{
-			text[printed] = 0;
 			*length = printed;
 			return text;
 		}
 		free(text);
 		if (size >= ((size_t)1 << 26))
-			return NULL; /* 128 MB: the last block tried */
+			return NULL; /* the sizes end with 32 MB and 128 MB, so the block of 128 MB was the last */
 		size *= 4;
 	}
 }
@@ -123,13 +135,10 @@ int port_host_snprintf(char *buffer, size_t size, const char *format, ...)
 	{
 		/* most texts fit the caller's buffer at once */
 		va_start(arguments, format);
-		needed = _vsnprintf(buffer, size - 1, format, arguments);
+		needed = port_print_if_fits(buffer, size, format, arguments);
 		va_end(arguments);
-		if (needed >= 0 && (size_t)needed < size - 1)
-		{
-			buffer[needed] = 0;
+		if (needed >= 0)
 			return needed;
-		}
 	}
 	va_start(arguments, format);
 	text = port_print_whole(format, arguments, &needed);
@@ -150,8 +159,8 @@ static int port_errors_busy;
 
 int port_host_errors_hold(void)
 {
-	/* Lock stderr while log_limit.c trims the log. Return 1 on success
-	   or 0 after two seconds. Writers proceed even if the lock times out.
+	/* Take the lock on stderr, for a write or while log_limit.c trims the log.
+	   Return 1 on success or 0 after two seconds. Writers proceed even if the lock times out.
 	   Use elapsed time because a 1 ms sleep can take 16 ms. */
 	int64_t until = -1;
 	while (__atomic_exchange_n(&port_errors_busy, 1, __ATOMIC_ACQUIRE))
@@ -186,10 +195,11 @@ void port_host_error_text(const char *text)
 	port_error_write(text, strlen(text));
 }
 
-/* fprintf: the text made whole, then written: to handle 2 for stderr (cut
-   at 1 KB, returning the whole length even if the write fails), with the C
-   library's fwrite for any other stream (the newer C library DLL exports
-   no vfprintf of its own) */
+/* Writes the formatted text to the stream and returns its length, or -1 on
+   failure. For stderr the text goes to handle 2 and is cut at 1023 bytes. The
+   whole length is returned there even if the write fails. Any other stream
+   gets the text through the C library's fwrite, since the newer C library
+   DLL exports no vfprintf of its own. */
 int port_host_fprintf(FILE *stream, const char *format, ...)
 {
 	va_list arguments;
@@ -223,14 +233,30 @@ int port_host_fputs(const char *text, FILE *stream)
 	return 0;
 }
 
-/* the character as an unsigned char, back when written (EOF otherwise),
-   as C's fputc */
+/* Writes one character to the stream. Returns it as an unsigned char, or
+   EOF if it was not written, as C's fputc does. */
 int port_host_fputc(int character, FILE *stream)
 {
 	const char byte = (char)character;
 	if (stream != stderr)
 		return port_c_fputc(character, stream);
 	return port_error_write(&byte, 1) == 1 ? (unsigned char)byte : EOF;
+}
+
+int port_host_setenv(const char *name, const char *value, int overwrite)
+{
+	const size_t size = strlen(name) + strlen(value) + 2;
+	char *setting;
+	int result;
+	if (!overwrite && getenv(name))
+		return 0;
+	setting = (char *)malloc(size);
+	if (!setting)
+		return -1;
+	snprintf(setting, size, "%s=%s", name, value);
+	result = _putenv(setting); /* it keeps a copy */
+	free(setting);
+	return result;
 }
 
 char *port_host_strtok_r(char *text, const char *separators, char **next)
@@ -278,12 +304,23 @@ struct port_console_line
 	unsigned short text[2 * PORT_HOST_WIDE_SIZE]; /* a folder's name and the words about it */
 };
 
+/* Closes a handle of the text window. Before Windows 8 that is a number of the window's own and none of the kernel's, and
+   only the system's CloseHandle tells the two apart: NtClose would close another handle of the program's. The call is asked
+   for by its name, since the runtime has one of that name. */
+static void port_console_close(void *window)
+{
+	int (__stdcall *close_handle)(void *handle);
+	*(void **)&close_handle = GetProcAddress(LoadLibraryA("kernel32.dll"), "CloseHandle");
+	if (close_handle)
+		close_handle(window);
+}
+
 static void __cdecl port_console_line_write(void *data)
 {
 	struct port_console_line *line = (struct port_console_line *)data;
 	unsigned long written;
 	WriteConsoleW(line->window, line->text, line->length, &written, NULL);
-	NtClose(line->window);
+	port_console_close(line->window);
 	port_release_shared(&line->done, line);
 }
 
@@ -314,7 +351,7 @@ void port_host_console_say(const char *line)
 	}
 	if (_beginthread(port_console_line_write, 0, copy) == (uintptr_t)-1)
 	{
-		NtClose(copy->window);
+		port_console_close(copy->window);
 		free(copy);
 		return;
 	}
@@ -326,26 +363,26 @@ void port_host_console_say(const char *line)
 /* The game's window uses this title with an optional build name (port/window/window_backend.h). */
 #define PORT_MESSAGE_TITLE "Halo 2 (native port)"
 /* with seconds zero, a program that ends this soon after its line shows no window */
-#define PORT_MESSAGE_MOMENT 500
+#define PORT_MESSAGE_DELAY_MS 500
 
 struct port_message
 {
 	volatile int done; /* The window thread and caller each set this. The second frees the message. */
-	int moment;
+	int delay_ms;
 	unsigned short text[2 * PORT_HOST_WIDE_SIZE];
 };
 
 static void __cdecl port_message_show(void *data)
 {
-	static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+	static pthread_mutex_t message_box_lock = PTHREAD_MUTEX_INITIALIZER;
 	struct port_message *message = (struct port_message *)data;
 	unsigned short title[sizeof(PORT_MESSAGE_TITLE)];
 	int (__stdcall *show)(void *owner, const unsigned short *text, const unsigned short *title, unsigned int kind);
 	void *library;
-	SleepEx((unsigned long)message->moment, 0);
-	pthread_mutex_lock(&one);
-	/* looked up as the window's calls are (port/window/window_system_calls.c): a
-	   program with no window needs none of that library */
+	SleepEx((unsigned long)message->delay_ms, 0);
+	pthread_mutex_lock(&message_box_lock);
+	/* Look up the call by name as the window does for its optional calls (port/window/window_system_calls.c).
+	   A program with no message window needs no MessageBoxW call. */
 	library = LoadLibraryA("user32.dll");
 	*(void **)&show = library ? GetProcAddress(library, "MessageBoxW") : NULL;
 	MultiByteToWideChar(0, 0, PORT_MESSAGE_TITLE, -1, title, (int)sizeof(PORT_MESSAGE_TITLE));
@@ -355,7 +392,7 @@ static void __cdecl port_message_show(void *data)
 		show(NULL, message->text, title, 0x50030);
 	if (library)
 		FreeLibrary(library);
-	pthread_mutex_unlock(&one);
+	pthread_mutex_unlock(&message_box_lock);
 	port_release_shared(&message->done, message);
 }
 
@@ -365,7 +402,7 @@ void port_host_message(const char *text, int seconds)
 	struct timespec began, now;
 	if (!message)
 		return;
-	message->moment = seconds ? 0 : PORT_MESSAGE_MOMENT;
+	message->delay_ms = seconds ? 0 : PORT_MESSAGE_DELAY_MS;
 	if (MultiByteToWideChar(0 /* the process's code page */, 0, text, -1, message->text, 2 * PORT_HOST_WIDE_SIZE) <= 1 ||
 		_beginthread(port_message_show, 0, message) == (uintptr_t)-1)
 	{
@@ -442,7 +479,7 @@ uintptr_t port_host_highest_address(void)
 	return port_get_system_info().highest_address;
 }
 
-/* ---- the user's language and folders ---- */
+/* ---- language, text conversion and the program's path ---- */
 
 /* the low ten bits of a language's number are the primary language, the
    rest its sublanguage */
@@ -490,51 +527,6 @@ done:
 	free(wide);
 	free(back);
 	return letters;
-}
-
-/* Converts a Windows folder name to the process's code page and removes
-   trailing separators except at a drive root. Returns 0 on success or
-   -1 if the result is empty, the conversion fails or Windows uses its
-   default character. A best-fit substitution can still pass. */
-static int port_host_folder_given(const unsigned short *name, char *folder, size_t size)
-{
-	int lost = 0;
-	int length = WideCharToMultiByte(0 /* the process's code page */, 0, name, -1, folder, (int)size, NULL,
-		GetACP() == 65001 ? NULL : &lost) - 1;
-	while (length > 0 && (folder[length - 1] == '\\' || folder[length - 1] == '/') && !(length == 3 && folder[1] == ':'))
-		folder[--length] = 0;
-	return length > 0 && !lost ? 0 : -1;
-}
-
-/* Writes the path of the user's local application data folder into
-   folder. Returns 0 on success or -1 if the path cannot be obtained
-   or converted to fit. This is the only call that needs shell32.dll,
-   so it looks up SHGetFolderPathW by name. */
-int port_host_user_folder(char *folder, size_t size)
-{
-	unsigned short name[PORT_HOST_WIDE_SIZE];
-	long (__stdcall *ask)(void *owner, int which, void *user, unsigned long flags, unsigned short *name);
-	int result;
-	void *library = LoadLibraryA("shell32.dll");
-	*(void **)&ask = library ? GetProcAddress(library, "SHGetFolderPathW") : NULL;
-	name[0] = 0;
-	/* 0x1c: the user's application data that stays on this PC */
-	result = ask && ask(NULL, 0x1c, NULL, 0, name) == 0 ? port_host_folder_given(name, folder, size) : -1;
-	if (library)
-		FreeLibrary(library);
-	return result;
-}
-
-int port_host_program_folder(char *folder, size_t size)
-{
-	unsigned short name[PORT_HOST_WIDE_SIZE];
-	unsigned long length = GetModuleFileNameW(NULL, name, PORT_HOST_WIDE_SIZE);
-	if (length >= PORT_HOST_WIDE_SIZE)
-		return -1; /* cut off */
-	while (length > 0 && name[length - 1] != '\\')
-		length--;
-	name[length] = 0;
-	return port_host_folder_given(name, folder, size);
 }
 
 static unsigned short port_fold_path_char(unsigned short letter)
@@ -725,7 +717,7 @@ static struct port_input_device *port_input_devices(port_input_list_call list, u
 
 /* Count joysticks and gamepads outside the gamepad library. Store only
    the first most entries in pads. The returned count can exceed most.
-   Look for the device queries in a test library first, then in user32.dll. */
+   Look for the device queries in the supplied library first, if any, then in user32.dll. */
 int port_host_other_gamepads(void *library, struct port_host_pad *pads, int most)
 {
 	port_input_list_call list;
@@ -735,7 +727,8 @@ int port_host_other_gamepads(void *library, struct port_host_pad *pads, int most
 	int found = 0;
 	if (!port_find_input_calls(library, &list, &get_info))
 	{
-		/* (loaded once: the search asks every second) */
+		/* Load once. The search asks every second, or every 250 ms while a pad outside the library is missing
+		   from a port it had. */
 		static void *system;
 		if (!system)
 			system = port_host_dlopen("user32.dll", RTLD_NOW);
@@ -876,15 +869,18 @@ const struct port_wave_calls *PORT_HOST_CALL port_host_wave_calls(const char *li
 
 /* ---- math ---- */
 
-/* Returns 2 raised to the power x. For a floor strictly between -2000
-   and 2000, ldexp applies the whole power and exp handles the fraction.
-   The bound keeps the conversion of the floor to int in range.
+/* This covers every finite nonzero power of two in a double, down to
+   2^-1074, while keeping the whole exponent safe to convert to int. */
+#define PORT_EXP2_SPLIT_LIMIT 2000.0
+
+/* Returns 2 raised to the power x. When the floor is strictly within
+   the split limit, ldexp applies the whole power and exp handles the fraction.
    For other exponents, including NaN, exp handles the whole calculation. */
 double port_host_exp2(double x)
 {
 	const double ln2 = 0.693147180559945309417;
 	double whole = floor(x);
-	if (!(whole > -2000.0 && whole < 2000.0))
+	if (!(whole > -PORT_EXP2_SPLIT_LIMIT && whole < PORT_EXP2_SPLIT_LIMIT))
 		return exp(x * ln2);
 	return ldexp(exp((x - whole) * ln2), (int)whole);
 }

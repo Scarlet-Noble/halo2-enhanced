@@ -2,7 +2,7 @@
    for the native networking test. Start with port_test_ready to see how
    it finds system calls at run time without Windows headers. See
    docs/how_it_works.md, "On Windows". Start with port_test_bound for
-   sockets and port_test_second for how the client runs this program again.
+   sockets and port_test_second for how the host starts another copy for the client.
    Only online_native_test_host.c includes this file.
    online_native_test_host_posix.h is its POSIX counterpart. */
 #ifndef PORT_ONLINE_ONLINE_NATIVE_TEST_HOST_WINDOWS_H
@@ -18,13 +18,15 @@ typedef uintptr_t port_test_socket;
 #define PORT_TEST_NONE (~(port_test_socket)0)
 #define PORT_TEST_WINSOCK_VERSION_2_2 0x0202
 #define PORT_TEST_IPV4 2
+#define PORT_TEST_IPV4_SOCKET_ADDRESS_BYTES 16
+#define PORT_TEST_IPV4_ADDRESS_OFFSET 4
 #define PORT_TEST_STREAM 1
 #define PORT_TEST_DATAGRAM 2
 
 static int (__stdcall *test_startup)(unsigned short version, void *data);
 static port_test_socket (__stdcall *test_socket)(int family, int type, int protocol);
 static int (__stdcall *test_bind)(port_test_socket s, const void *address, int length);
-static int (__stdcall *test_name)(port_test_socket s, void *address, int *length);
+static int (__stdcall *test_own_address)(port_test_socket s, void *address, int *length);
 static int (__stdcall *test_listen)(port_test_socket s, int waiting);
 static port_test_socket (__stdcall *test_accept)(port_test_socket s, void *address, int *length);
 static int (__stdcall *test_receive)(port_test_socket s, char *buffer, int length, int flags);
@@ -53,7 +55,7 @@ static const struct
 	{ &test_startup, "ws2_32.dll", "WSAStartup" },
 	{ &test_socket, "ws2_32.dll", "socket" },
 	{ &test_bind, "ws2_32.dll", "bind" },
-	{ &test_name, "ws2_32.dll", "getsockname" },
+	{ &test_own_address, "ws2_32.dll", "getsockname" },
 	{ &test_listen, "ws2_32.dll", "listen" },
 	{ &test_accept, "ws2_32.dll", "accept" },
 	{ &test_receive, "ws2_32.dll", "recv" },
@@ -67,10 +69,12 @@ static const struct
 	{ &test_end, "kernel32.dll", "TerminateProcess" },
 };
 
-/* 1 when every call is found and the socket library started */
+/* Find the calls in test_calls and start the socket library, at the first
+   call only. Return 1 when every call is found and the library started, or 0
+   when not. Later calls give the same answer without another try. */
 static int port_test_ready(void)
 {
-	static int state;
+	static int state;                      /* 0: not tried yet, 1: ready, -1: failed */
 	unsigned int i;
 	union
 	{
@@ -98,13 +102,11 @@ static int port_test_ready(void)
 static void port_test_address(unsigned char *address, unsigned int host, unsigned int port)
 {
 	unsigned short family = PORT_TEST_IPV4;
-	memset(address, 0, 16);
+	memset(address, 0, PORT_TEST_IPV4_SOCKET_ADDRESS_BYTES);
 	memcpy(address, &family, 2);
 	port_write_be16(address + 2, port);
-	address[4] = (unsigned char)(host >> 24);
-	address[5] = (unsigned char)(host >> 16);
-	address[6] = (unsigned char)(host >> 8);
-	address[7] = (unsigned char)host;
+	port_write_be16(address + PORT_TEST_IPV4_ADDRESS_OFFSET, host >> 16);
+	port_write_be16(address + PORT_TEST_IPV4_ADDRESS_OFFSET + 2, host);
 }
 
 /* a socket as the number the test knows it by; -1 for none */
@@ -117,7 +119,7 @@ static int port_test_number(port_test_socket s)
    order */
 static port_test_socket port_test_bound(int type, unsigned short *port)
 {
-	unsigned char address[16];
+	unsigned char address[PORT_TEST_IPV4_SOCKET_ADDRESS_BYTES];
 	int length = (int)sizeof(address);
 	port_test_socket s;
 	if (!port_test_ready())
@@ -125,8 +127,8 @@ static port_test_socket port_test_bound(int type, unsigned short *port)
 	s = test_socket(PORT_TEST_IPV4, type, 0);
 	if (s == PORT_TEST_NONE)
 		return s;
-	port_test_address(address, 0x7f000001u, 0);
-	if (test_bind(s, address, (int)sizeof(address)) || test_name(s, address, &length))
+	port_test_address(address, PORT_TEST_LOOPBACK, 0);
+	if (test_bind(s, address, (int)sizeof(address)) || test_own_address(s, address, &length))
 	{
 		test_close(s);
 		return PORT_TEST_NONE;
@@ -158,7 +160,8 @@ int PORT_TEST_CALL port_test_listen(unsigned short *port)
 }
 
 /* Wait for the socket to become readable. Return 0 when it is ready
-   or -1 if the wait times out or select fails. */
+   or -1 if the wait times out or select fails. The library takes a set as
+   a count and its sockets, and a limit as seconds and microseconds. */
 static int port_test_wait(port_test_socket s)
 {
 	struct
@@ -203,7 +206,7 @@ int PORT_TEST_CALL port_test_close(int s)
 
 static int port_test_udp_free(unsigned int port)
 {
-	unsigned char address[16];
+	unsigned char address[PORT_TEST_IPV4_SOCKET_ADDRESS_BYTES];
 	port_test_socket s;
 	int result;
 	if (!port_test_ready() || port > 0xffff)
@@ -222,7 +225,7 @@ static int port_test_udp_free(unsigned int port)
    0 when all are sent */
 int PORT_TEST_CALL port_test_send_from(unsigned int host, unsigned short port, const void *data, int length, int times)
 {
-	unsigned char address[16];
+	unsigned char address[PORT_TEST_IPV4_SOCKET_ADDRESS_BYTES];
 	port_test_socket s;
 	int sent = -1;
 	if (!port_test_ready())
@@ -233,7 +236,7 @@ int PORT_TEST_CALL port_test_send_from(unsigned int host, unsigned short port, c
 	port_test_address(address, host, 0);
 	if (test_bind(s, address, (int)sizeof(address)) == 0)
 	{
-		port_test_address(address, 0x7f000001u, port);
+		port_test_address(address, PORT_TEST_LOOPBACK, port);
 		do
 			sent = test_send_to(s, (const char *)data, length, 0, address, (int)sizeof(address));
 		while (sent == length && --times > 0);
@@ -242,8 +245,9 @@ int PORT_TEST_CALL port_test_send_from(unsigned int host, unsigned short port, c
 	return sent == length ? 0 : -1;
 }
 
-/* how long port_net_wait takes on a socket with nothing to read, in milliseconds;
-   -1 when the wait fails. This host has no signals to interrupt it */
+/* Measure how many milliseconds port_net_wait takes on a socket with nothing
+   to read. Return -1 if the wait fails or the socket becomes ready. This host
+   has no signals to interrupt it. */
 int PORT_TEST_CALL port_test_interrupted_wait(int s, int milliseconds)
 {
 	unsigned char wanted = PORT_NET_READ, ready = 0;
@@ -263,10 +267,7 @@ int PORT_TEST_CALL port_test_setenv(const char *name, const char *value)
 	int result;
 	if (!text)
 		return -1;
-	strcpy(text, name);
-	strcpy(text + strlen(text), "=");
-	if (value)
-		strcpy(text + strlen(text), value);
+	snprintf(text, length, "%s=%s", name, value ? value : "");
 	result = _putenv(text);
 	free(text);
 	return result;
@@ -310,8 +311,19 @@ int PORT_TEST_CALL port_test_second(const void *state, int size)
 	return process > 0 && process < 0x7fffffff ? (int)process : -1;
 }
 
+/* Read one lowercase hexadecimal digit, returning -1 for any other character. */
+static int port_test_hex_digit(char c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	return -1;
+}
+
 /* 1 in a process port_test_second started, with the state it was given;
-   removes that state from the environment */
+   removes that state from the environment. A bad digit leaves the
+   setting intact and the preceding digits written, even half a byte. */
 int PORT_TEST_CALL port_test_is_second(void *state, int size)
 {
 	const char *text = getenv(PORT_TEST_SECOND);
@@ -319,15 +331,16 @@ int PORT_TEST_CALL port_test_is_second(void *state, int size)
 	int i;
 	if (!text || size < 0 || strlen(text) != 2 * (size_t)size)
 		return 0;
-	for (i = 0; i < 2 * size; i++)
+	for (i = 0; i < size; i++)
 	{
-		int digit = text[i] >= '0' && text[i] <= '9' ? text[i] - '0' : text[i] >= 'a' && text[i] <= 'f' ? text[i] - 'a' + 10 : -1;
-		if (digit < 0)
+		int high = port_test_hex_digit(text[2 * i]);
+		int low = port_test_hex_digit(text[2 * i + 1]);
+		if (high < 0)
 			return 0;
-		if (i & 1)
-			bytes[i / 2] = (unsigned char)(bytes[i / 2] | digit);
-		else
-			bytes[i / 2] = (unsigned char)(digit << 4);
+		bytes[i] = (unsigned char)(high << 4);
+		if (low < 0)
+			return 0;
+		bytes[i] |= (unsigned char)low;
 	}
 	port_test_setenv(PORT_TEST_SECOND, NULL);
 	return 1;
@@ -356,7 +369,8 @@ int PORT_TEST_CALL port_test_wait_child(int child, int milliseconds)
 	return (int)code;
 }
 
-/* ends the second process at once */
+/* Flush all output and end the calling process at once with this exit status.
+   The second process calls it when its part is done. */
 void PORT_TEST_CALL port_test_exit(int code)
 {
 	fflush(NULL);

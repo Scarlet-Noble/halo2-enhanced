@@ -36,7 +36,7 @@
 #include "render_light_setup.h"
 #include "visibility_query_record.h"
 #include "projection_storage.h"
-#include "render_modes_storage.h"
+#include "render_modes.h"
 #include "structure_geometry.h"
 #include "structure_location.h"
 #include "structure_cluster_portals.h"
@@ -96,7 +96,7 @@ static __forceinline void light_update_visibility_flags(s_visibility_object_list
 		for (long i = 0; i < lists->objects->count; ++i)
 			if (parent_index == NONE || parent_index == lists->objects->item_indices[(short)i])
 			{
-				word *flag_word = (word *)&lists->objects->entry_flags[(short)i];
+				word *flag_word = (word *)&lists->objects->item_flags[(short)i];
 				short flags = *flag_word;
 				SET_FLAG(flags, k_visible_item_casts_shadow_flag, casts_shadow);
 				SET_FLAG(flags, k_visible_item_is_lit_flag, is_lit);
@@ -107,7 +107,7 @@ static __forceinline void light_update_visibility_flags(s_visibility_object_list
 			for (long i = 0; i < lists->objects->count; ++i)
 				if (root_index == NONE || root_index == lists->objects->item_indices[(short)i])
 				{
-					word *flag_word = (word *)&lists->objects->entry_flags[(short)i];
+					word *flag_word = (word *)&lists->objects->item_flags[(short)i];
 					short flags = *flag_word;
 					SET_FLAG(flags, k_visible_item_casts_shadow_flag, casts_shadow);
 					SET_FLAG(flags, k_visible_item_is_lit_flag, is_lit);
@@ -119,7 +119,7 @@ static __forceinline void light_update_visibility_flags(s_visibility_object_list
 	{
 		for (long i = 0; i < lists->clusters->count; ++i)
 		{
-			word *flag_word = (word *)&lists->clusters->entry_flags[(short)i];
+			word *flag_word = (word *)&lists->clusters->item_flags[(short)i];
 			short flags = *flag_word;
 			SET_FLAG(flags, k_visible_item_casts_shadow_flag, casts_shadow);
 			SET_FLAG(flags, k_visible_item_is_lit_flag, is_lit);
@@ -127,7 +127,7 @@ static __forceinline void light_update_visibility_flags(s_visibility_object_list
 		}
 		for (long i = 0; i < lists->instances->count; ++i)
 		{
-			word *flag_word = (word *)&lists->instances->entry_flags[(short)i];
+			word *flag_word = (word *)&lists->instances->item_flags[(short)i];
 			short flags = *flag_word;
 			SET_FLAG(flags, k_visible_item_casts_shadow_flag, casts_shadow);
 			SET_FLAG(flags, k_visible_item_is_lit_flag, is_lit);
@@ -297,7 +297,7 @@ static void level_mesh_give(s_bsp3d const *bsp, transform4x3f const *placed)
 		long lamp_shader;
 		real lamp_colour[3];
 		bool const lamp = level_lamp_colour(surface->material_index, &lamp_shader, lamp_colour);
-		bool const casts = !(surface->flags & (k_surface_bit_1_flag | k_surface_breakable_flag)) &&
+		bool const casts = !(surface->flags & (k_surface_shot_pass_through_flag | k_surface_breakable_flag)) &&
 			!level_material_is_clear(surface->material_index);
 		if (!casts && !lamp)
 			continue;
@@ -440,6 +440,8 @@ static void level_give()
 	level_lamps_end();
 }
 
+#define k_lamp_from_outside 25.0f
+
 /* How much of a lamp's light its shadow takes from the painted light too, of 15: all of it near the eye, nothing far off,
    where it is not seen and would be as many draws again */
 static int level_lamp_near(point3f const *at)
@@ -461,6 +463,8 @@ static long g_round_lights_cast;
 enum { k_turning_lamp_lit_flags = 0x103008, k_glow_that_casts_none = 0x138008, k_turning_lamps_that_cast = 6 };
 static long g_turning_lamps_cast;
 long level_lamp_carrier(long light_index);
+bool level_lamps_join_objects();
+bool level_lamp_casts(long light_index);
 void stencil_round_lights_begin()
 {
 	g_round_lights_cast = g_turning_lamps_cast = 0;
@@ -497,7 +501,8 @@ void light_mark_shadow_casters(long light_index, long light_tag_index, s_visibil
 		light_update_visibility_flags(lists, NONE, NONE, false, true, false, true);
 	if (definition->flags & k_light_without_object_shadows_flag)
 		light_update_visibility_flags(lists, NONE, NONE, true, false, false, true);
-	if (definition->flags &
+	/* (a turning lamp that hangs on nothing has no carrier: without one this would be for all objects) */
+	if ((parent_index != NONE || definition->flags != k_turning_lamp_lit_flags) && definition->flags &
 		(k_light_spares_carrier_flag | k_light_without_carrier_shadow_flag | k_light_treats_carrier_apart_flag))
 	{
 		byte lights_carrier = (byte)~(definition->flags >> _light_spares_carrier_bit);
@@ -515,7 +520,7 @@ void light_mark_shadow_casters(long light_index, long light_tag_index, s_visibil
 		{
 			for (long i = 0; i < lists->clusters->count; ++i)
 			{
-				word *flag_word = (word *)&lists->clusters->entry_flags[(short)i];
+				word *flag_word = (word *)&lists->clusters->item_flags[(short)i];
 				*flag_word |= k_visible_item_is_lit_flag | k_visible_item_casts_shadow_flag;
 			}
 			*casts_shadow = true;
@@ -542,16 +547,20 @@ void light_mark_shadow_casters(long light_index, long light_tag_index, s_visibil
 		if (light_tag_index == level_lamp_tag())
 			carrier = level_lamp_carrier(light_index);
 		level_give();
+		if (light_tag_index != level_lamp_tag() || level_lamp_casts(light_index))
 		port_stencil_shadow_round(&light->frame.position.x, light->radius, carrier, top,
 			(g_structure_bsp3d && level_lamp_carrier(light_index) == NONE && bsp3d_find_leaf(g_structure_bsp3d, 0, &light->frame.position) != NONE ? 1 : 0) |
+				/* (the one that shines in at the bay's windows is outside the level, and as large as no other: its walls cut it) */
+				(light_tag_index == level_lamp_tag() && light->radius > k_lamp_from_outside ? 1 : 0) |
 				(light_tag_index == level_lamp_tag() && light->primary_color.green > 0.7f * light->primary_color.red &&
 					light->primary_color.green < 1.4f * light->primary_color.red && light->primary_color.blue < 1.4f * light->primary_color.green ? 2 : 0) |
 				(light_tag_index == level_lamp_tag() ? 4 | level_lamp_near(&light->frame.position) << 4 : 0));
 		if (light_tag_index == level_lamp_tag())
 		{
 			for (long i = 0; i < lists->objects->count; ++i)
-				if (!level_lamp_lights(light_index, lists->objects->item_indices[(short)i]))
-					((word *)lists->objects->entry_flags)[(short)i] &= ~(k_visible_item_casts_shadow_flag | k_visible_item_is_lit_flag);
+				if (!level_lamp_lights(light_index, lists->objects->item_indices[(short)i]) ||
+					(level_lamps_join_objects() && !level_lamp_casts(light_index)))
+					((word *)lists->objects->item_flags)[(short)i] &= ~(k_visible_item_casts_shadow_flag | k_visible_item_is_lit_flag);
 			for (long i = 0; i < g_stencil_caster_count; ++i)
 				if (!level_lamp_lights(light_index, g_stencil_casters[i]))
 					port_stencil_shadow_round_without(g_stencil_casters[i]);
@@ -573,7 +582,7 @@ void light_mark_shadow_casters(long light_index, long light_tag_index, s_visibil
 			/* nor from anything else that hangs on the same body, as the gun in its hands: this is the flashlight */
 			for (long i = 0; i < lists->objects->count; ++i)
 				if (object_get_root(lists->objects->item_indices[(short)i]) == root_index)
-					((word *)lists->objects->entry_flags)[(short)i] &= ~k_visible_item_casts_shadow_flag;
+					((word *)lists->objects->item_flags)[(short)i] &= ~k_visible_item_casts_shadow_flag;
 		}
 		*casts_shadow = true;
 	}

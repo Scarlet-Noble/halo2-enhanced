@@ -57,9 +57,12 @@ def time_per_frame():
     assert "39 frames in 19.5 s" in text and "250.0 ms  c_text_widget::v4+0x1a8 -> port_vk_flush" in text, text
     assert frame_time.frame_time(samples, progress, 50.0) is None, "a window with no sample gives nothing"
 
-    # Only the notes for frames 100 and 104 fall in the time window. Divide each counter's change by four frames.
-    work = tempfile.mkdtemp(prefix="notes-", dir=scratch())
-    try:
+
+@check
+def work_in_a_frame():
+    """Take the counters from the notes beside the frames and divide each one's change by the frames between.
+    Only the notes for frames 100 and 104 fall in the time window."""
+    with tempfile.TemporaryDirectory(prefix="notes-", dir=scratch()) as work:
         notes = []
         for second, frame, draws, copies in ((5.0, 90, 100, 3), (12.0, 100, 600, 3), (20.0, 104, 2600, 7),
                                              (30.0, 110, 9000, 9)):
@@ -74,14 +77,11 @@ def time_per_frame():
         assert (w["from frame"], w["to frame"], w["frames"]) == (100, 104, 4), w
         assert w["counters"] == [{"name": "draws", "per frame": 500.0}, {"name": "copies", "per frame": 1.0}], w
         assert frame_time.work_per_frame(notes, 25.0, 40.0) is None, "one note gives no difference"
-    finally:
-        shutil.rmtree(work)
 
 
 @check
 def sampler_stops():
-    """Check how the report summarises sampler pauses and omits the summary when the game never stops.
-    The driver's status line counts only pauses since its previous update."""
+    """Check how the report sums up the sampler's pauses and omits the summary when the game never stops."""
     note = ("image-run.elf linked, 1 bytes; the run was still going after 100 s; 802 samples every 0.12 s "
             "(samples.tsv), the run stopped 800 times to read them (25.50 s in all, half of the stops under 31 ms, the "
             "longest 3780 ms); x")
@@ -95,19 +95,11 @@ def sampler_stops():
         assert outcome.sampler_stops(none, 100.0) is None, none
     folder = os.path.join(scratch(), "stops")
     os.makedirs(folder)
-    path = os.path.join(folder, "run.txt")
-    assert outcome.read_run_txt(path) == ("", []) and outcome.read_tsv(path) == []
-    with open(path, "wb") as f:
-        f.write(b"head\nbad\xff\n\n")
-    with open(path) as f:
-        bad = b"bad\xff".decode(f.encoding, errors="replace")
-    assert outcome.read_run_txt(path) == ("head", [[bad], [""]])
-    assert outcome.read_tsv(path) == [{"head": bad}]
-    with open(path, "w") as f:
+    with open(os.path.join(folder, "run.txt"), "w") as f:
         f.write(note + "\nended\tlimit\tthe time limit\n")
     with open(os.path.join(folder, "progress.tsv"), "w") as f:
         f.write("seconds\tframes presented\n0.0\t0\n50.0\t40\n")
-    summary = outcome.summarise(folder, map_letters.MapLetters(os.path.join(folder, "key.tsv")))
+    summary = outcome.summarize(folder, map_letters.MapLetters(os.path.join(folder, "key.tsv")))
     # The last progress row puts the run at 50 s, so the same 25.5 s of pauses account for 51% of it.
     assert summary["sampler"] == dict(want, share=51.0), summary["sampler"]
     settings = {"name": "n", "script": "s", "seconds": 1, "graphics": "vulkan", "port_opt": "3", "data": False,
@@ -117,6 +109,24 @@ def sampler_stops():
            "the longest 3.78 s" in text, text
     summary.pop("sampler")
     assert "held still" not in report.report_text(settings, summary, [])
+
+
+@check
+def damaged_run_txt():
+    """A run's table that is not there reads as empty, and one with bytes that are no text is read all the same."""
+    path = os.path.join(scratch(), "damaged-run.txt")
+    assert outcome.read_run_txt(path) == ("", []) and outcome.read_tsv(path) == []
+    with open(path, "wb") as f:
+        f.write(b"head\nbad\xff\n\n")
+    with open(path) as f:
+        bad = b"bad\xff".decode(f.encoding, errors="replace")
+    assert outcome.read_run_txt(path) == ("head", [[bad], [""]])
+    assert outcome.read_tsv(path) == [{"head": bad}]
+
+
+@check
+def stops_in_the_status_line():
+    """The driver's status line counts only the sampler's stops since the line before."""
     d, _, _ = a_driver()
     assert d.held_still() == ""
     d.sampler = SimpleNamespace(held=[])
@@ -135,6 +145,9 @@ def held_frames_and_pace():
     """Count frames during each button hold or stick push and measure the frame gaps around it.
     Frames between two progress rows take the later row's time. Both ends of a hold need a matching control
     and a known run time."""
+    assert outcome.pressed("left stick -0.0 0") is None
+    _, released = outcome.pressed("left stick 0 1")
+    assert not released("left stick 1 0") and not released("left stick 0 -1") and released("left stick 0 -0.0")
     progress = [{"seconds": "%.2f" % t, "frames presented": str(n)} for t, n in (
         (0.0, 0), (98.0, 1), (100.5, 2), (101.5, 3), (103.5, 4), (104.5, 5), (106.0, 7), (108.0, 8),
         (110.0, 8), (112.0, 9))]
@@ -167,6 +180,10 @@ def held_frames_and_pace():
     settings = {"name": "x", "script": "s", "seconds": 1, "graphics": "vulkan", "port_opt": 3, "data": "",
                 "defines": [], "trace": False}
     assert "presses and the frames presented while each was held" in report.report_text(settings, summary, [])
+    one = outcome.held_frames(pad, progress[1:3])[0]
+    assert one["frames"] == 1 and one["median gap"] is None and one["longest gap"] is None, one
+    assert "1 frame; too few frames to measure the pace" in report.held_text([one])[1]
+    assert "0 frames; too few frames to measure the pace" in report.held_text(outcome.held_frames(pad, []))[1]
     for window, measured in ((5.0, held), (20.0, default)):
         assert outcome.held_frames(pad, [], around=window) == [
             dict(h, **{"frames": 0, "median gap": None, "longest gap": None, "shortest two": None}) for h in measured]
@@ -174,17 +191,17 @@ def held_frames_and_pace():
 
 @check
 def frames_counts_and_png():
-    work = tempfile.mkdtemp(prefix="frames-", dir=scratch())
-    try:
+    with tempfile.TemporaryDirectory(prefix="frames-", dir=scratch()) as work:
         path = os.path.join(work, "f.bmp")
         write_bmp(path, 4, 3, lambda x, y: (255, 0, 0) if (x, y) == (0, 0) else (0, 0, 0))
-        n = pictures.frame_numbers(path)
-        assert n["lit"] == 1 and n["colours"] == 2 and n["pixels"] == 12
+        n = pictures.picture_counts(path)
+        assert n["lit"] == 1 and n["colors"] == 2 and n["pixels"] == 12
         width, height, rows = pictures.bmp_pixels(path)
         assert (width, height) == (4, 3) and rows[0][:4] == bytes((0, 0, 255, 255)), "the top row comes first"
         pictures.bmp_to_png(path, path + ".png")
         with open(path + ".png", "rb") as f:
             data = f.read()
+        # The header: width, height, bits of a channel, color type (2 is RGB), and three fields that are zero.
         assert struct.unpack_from(">IIBBBBB", data, data.index(b"IHDR") + 4) == (4, 3, 8, 2, 0, 0, 0)
         # The four bytes before IDAT give the compressed length. Each decoded row begins with a filter byte.
         idat = data.index(b"IDAT")
@@ -201,7 +218,7 @@ def frames_counts_and_png():
             assert frame_time.note_counts(note) == (8, {})
         same = os.path.join(work, "g.bmp")
         shutil.copyfile(path, same)
-        assert pictures.frame_numbers(same)["crc"] == n["crc"]
+        assert pictures.picture_counts(same)["crc"] == n["crc"]
         with open(path + ".bad", "wb") as f:
             f.write(b"not a picture")
         try:
@@ -209,14 +226,11 @@ def frames_counts_and_png():
             raise AssertionError("a file that is no picture was read")
         except ValueError:
             pass
-    finally:
-        shutil.rmtree(work)
 
 
 @check
 def map_letters_text():
-    work = tempfile.mkdtemp(prefix="letters-", dir=scratch())
-    try:
+    with tempfile.TemporaryDirectory(prefix="letters-", dir=scratch()) as work:
         letters = map_letters.MapLetters(os.path.join(work, "k.tsv"))
         assert letters.letter("maps/one.map") == "map A"
         assert letters.text("read two.map and ONE.MAP") == "read [map B] and [map A]"
@@ -231,8 +245,6 @@ def map_letters_text():
         assert [map_letters.letter_label(n) for n in (0, 25, 26, 31, 701, 702)] == ["A", "Z", "AA", "AF", "ZZ", "AAA"]
         assert all(map_letters.label_index(map_letters.letter_label(n)) == n for n in range(800))
         assert map_letters.label_index("a") == map_letters.label_index("") == map_letters.label_index("A1") == -1
-    finally:
-        shutil.rmtree(work)
 
 
 LETTERS_CHILD = r"""
@@ -255,8 +267,7 @@ def map_letters_side_by_side():
     """Checks that concurrent runs agree on a shared key with each map and letter listed once, even when the runs
     request letters in different orders. A duplicate name keeps its first letter, but both letters remain reserved.
     A stale lock can be reclaimed."""
-    work = tempfile.mkdtemp(prefix="letters2-", dir=scratch())
-    try:
+    with tempfile.TemporaryDirectory(prefix="letters2-", dir=scratch()) as work:
         key = os.path.join(work, "k.tsv")
         go = os.path.join(work, "go")
         count = 40
@@ -291,16 +302,17 @@ def map_letters_side_by_side():
         os.utime(old + ".lock", (past, past))
         assert map_letters.MapLetters(old).letter("four.map") == "map E"
         assert not os.path.exists(old + ".lock")
-    finally:
-        shutil.rmtree(work)
 
 
 @check
 def readme_is_a_document():
-    """Check the length of the README and of its pages in docs/, their line widths, and that they name each file and script.
+    """Check the length and line widths of the README and its pages in docs/. Check that they name the Python
+    and text files outside scripts/, except __init__.py, and each script. A script's name may omit -slow.
     (tests/test_links.py looks for the headings that a script names.)
-    Also check them and the folder's Python and text files for references to numbered rounds or lanes
-    and lettered runs."""
+    Also check for numbered rounds and lanes and runs named by a single letter.
+    The pages and the Python and text files use different patterns below.
+    In Python and text files, look for round numbers with at least three digits and lane numbers with one or two.
+    Both must start with a nonzero digit. Allow matches in reports.py."""
     readme = open(os.path.join(HERE, "README.md")).read()
     pages = {name: open(os.path.join(HERE, "docs", name)).read() for name in os.listdir(os.path.join(HERE, "docs"))}
     assert len(readme.split("\n")) <= 200, "README.md: %d lines" % len(readme.split("\n"))

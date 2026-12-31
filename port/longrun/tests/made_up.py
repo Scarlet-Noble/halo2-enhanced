@@ -1,8 +1,9 @@
-"""Made-up games of a few screens, and the player let loose on them."""
+"""Made-up games of a few screens, and the player let loose on them. Start with Screens, a main menu that the other games here build on,
+and with play, which runs evening.py's player on one of them."""
 
-from evening import Evening
 from person import screens
 from person.hands import GaveUp
+from person.plans import Plans
 from person.reading import CAMPAIGN, MENU
 from person.troubled import Troubled
 from rules.troubles import RATE
@@ -25,10 +26,13 @@ class Screens:
         self.lost, self.stick = lost, (0, 32767, 0, 0)
         self.state, self.tick, self.map, self.map_key, self.paused, self.scene = MENU, 0, "A", "m", 0, 0
         self.pads, self.asked, self.slots = [True] * 4, [0] * 4, [DEFAULT_SETTINGS, None, None, None]
-        self.memory = None
+        self.memory, self.letters = None, {}
 
     def look(self):
         self.tick += RATE
+
+    def letter_for(self, key):
+        return self.letters.setdefault(key, chr(ord("A") + len(self.letters)))
 
     def top(self):
         return "5.4", self.screens["5.4"]
@@ -63,20 +67,21 @@ class SignIn(Screens):
 
     def __init__(self):
         super().__init__()
-        # Each pending screen in comes holds [looks remaining, window, screen].
-        self.screens, self.rows, self.comes = {"5.4": screens.SIGN_IN}, {"5.4": 0, "3.4": 0}, []
+        self.screens, self.rows = {"5.4": screens.SIGN_IN}, {"5.4": 0, "3.4": 0}
+        self.pending_screens = []  # Each entry holds [looks remaining, window, screen].
 
     def look(self):
         super().look()
-        if self.comes:
-            self.comes[0][0] -= 1
-            if not self.comes[0][0]:
-                window, screen = self.comes.pop(0)[1:]
+        if self.pending_screens:
+            self.pending_screens[0][0] -= 1
+            if not self.pending_screens[0][0]:
+                window, screen = self.pending_screens.pop(0)[1:]
                 self.screens[window] = screen
 
     def tapped(self, button):
         if button == "a-button":
-            self.comes.append([4, "2", screens.KEYBOARD] if "3.4" in self.screens else [4, "3.4", screens.PROFILES])
+            window, screen = ("2", screens.KEYBOARD) if "3.4" in self.screens else ("3.4", screens.PROFILES)
+            self.pending_screens.append([4, window, screen])
         elif button == "start-button" and "2" in self.screens:
             self.screens = {"5.4": screens.EDIT}
         elif button == "b-button" and self.screens["5.4"] == screens.EDIT:
@@ -90,20 +95,22 @@ class Lobby(Screens):
 
     def __init__(self):
         super().__init__()
-        self.screens, self.rows, self.side, self.leaves, self.stands = (
-            {"5.4": screens.LOBBY}, {"5.4": 0, "3.4": 0}, 0, 0, 0)
+        self.screens, self.rows = {"5.4": screens.LOBBY}, {"5.4": 0, "3.4": 0}
+        self.side = 0       # which of the lobby's two buttons is chosen: 0 the left one, 1 the right one (the settings)
+        self.looks_until_map_list_closes = 0
+        self.frozen_looks_left = 0
 
     def top(self):
         return ("3.4", self.screens["3.4"]) if "3.4" in self.screens else ("5.4", self.screens["5.4"])
 
     def look(self):
-        if self.stands:
-            self.stands -= 1
+        if self.frozen_looks_left:
+            self.frozen_looks_left -= 1
         else:
             super().look()
-        if self.leaves:
-            self.leaves -= 1
-            if not self.leaves:
+        if self.looks_until_map_list_closes:
+            self.looks_until_map_list_closes -= 1
+            if not self.looks_until_map_list_closes:
                 del self.screens["3.4"]
 
     def tapped(self, button):
@@ -111,12 +118,12 @@ class Lobby(Screens):
         if front == screens.SQUAD and button == "a-button":
             self.screens["3.4"] = screens.MAPS
         elif front == screens.MAPS and button == "a-button":
-            self.leaves = 12
+            self.looks_until_map_list_closes = 12
         elif front is None and button.startswith("dpad"):
-            self.stands = 5
+            self.frozen_looks_left = 5
             if button in ("dpad-left", "dpad-right"):
                 self.side = int(button == "dpad-right")
-        elif front is None and self.stands:
+        elif front is None and self.frozen_looks_left:
             self.side = 0
         elif front is None and self.side:
             self.screens["3.4"] = screens.SQUAD
@@ -131,6 +138,46 @@ class Endless(Screens):
 
     def press(self, line):
         pass
+
+
+class Party(Screens):
+    """A lobby of four players. B signs a player out, and the first player's B leaves the lobby once nobody else is there."""
+
+    def __init__(self):
+        super().__init__()
+        self.screens["5.4"], self.slots = screens.LOBBY, [DEFAULT_SETTINGS] * 4
+
+    def press(self, line):
+        words = line.split()
+        if words[-1] != "b-button":
+            return
+        pad = int(words[2]) if words[1] == "pad" else 1
+        if pad > 1:
+            self.slots[pad - 1] = None
+        elif not any(self.slots[1:]):
+            self.screens["5.4"] = screens.MAIN
+
+
+class Campaign(Screens):
+    """The menus on the way into a campaign. One can be resumed that was left at tick LEFT.
+    The screen DEAF does not take the first press of A."""
+
+    def __init__(self, left, deaf=None):
+        super().__init__()
+        self.left, self.deaf = left, deaf
+
+    def tapped(self, button):
+        now, row = self.screens["5.4"], self.rows["5.4"]
+        if button != "a-button":
+            super().tapped(button)
+        elif now == self.deaf:
+            self.deaf = None
+        elif now == screens.MAIN:
+            self.screens["5.4"] = screens.CAMPAIGN_OPTIONS
+        elif now == screens.CAMPAIGN_OPTIONS and row:
+            self.screens["5.4"] = screens.DIFFICULTY
+        else:
+            self.state, self.tick = CAMPAIGN, 1 if now == screens.DIFFICULTY else self.left
 
 
 class Opening(Screens):
@@ -153,12 +200,12 @@ class Opening(Screens):
             super().tapped(button)
 
 
-class Asked:
+class MadeUpRun:
     """A test run that records faults, reports and requests to close the window."""
 
     def __init__(self, folder):
         self.folder, self.faults, self.told, self.closed = folder / "out", [], [], 0
-        self.pads = None
+        self.pads = self.frame = None
         self.folder.mkdir(exist_ok=True)
 
     def close(self):
@@ -193,7 +240,7 @@ def advance_player(player, running, second):
 def play(folder, game, steps, looks=80):
     """Advance STEPS once per simulated second for at most LOOKS seconds.
     Return the player, the GaveUp message or None, and the text of events.tsv."""
-    player = heard(Evening(game, str(folder / "pad.txt"), str(folder / "out"), 1), game)
+    player = heard(Plans(1, game, MadeUpRun(folder)), game)
     running = steps(player)
     fault = None
     for second in range(looks):
@@ -209,7 +256,7 @@ def play(folder, game, steps, looks=80):
 def troubled(folder, game, steps, looks=120):
     """Run STEPS with trouble.py's player until they finish, the player asks to close the window or LOOKS seconds pass.
     Return the run so the caller can check its faults and close count."""
-    run = Asked(folder)
+    run = MadeUpRun(folder)
     player = heard(Troubled(game, run), game)
     running = steps(player)
     for second in range(looks):

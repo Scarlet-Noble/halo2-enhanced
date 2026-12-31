@@ -9,6 +9,7 @@ from measure import folders, symbols
 
 MAGIC = 0x31505053
 HEADER_WORDS = 16
+HEADER = struct.Struct("<%dI" % HEADER_WORDS)
 SAMPLE = struct.Struct("<4I")           # milliseconds, thread id, address, sequence (zero on disk)
 SAMPLES, LOG = "samples.bin", "run.out"
 
@@ -20,10 +21,10 @@ def read_samples(path):
     The header's "taken" counts all ticks, including the "dropped" ticks that found the ring full.
     Ignore an incomplete final record and records with both thread and address zero."""
     with open(path, "rb") as f:
-        head = f.read(HEADER_WORDS * 4)
-        if len(head) < HEADER_WORDS * 4:
+        head = f.read(HEADER.size)
+        if len(head) < HEADER.size:
             raise ValueError("short header")
-        words = struct.unpack("<%dI" % HEADER_WORDS, head)
+        words = HEADER.unpack(head)
         if words[0] != MAGIC:
             raise ValueError("not a sampler file")
         body = f.read()
@@ -49,8 +50,10 @@ def read_maps(path):
 
 
 def read_threads(path):
-    """{thread: {"name", "rows"}}, each row (milliseconds, processor ticks, milliseconds the thread waited for a
-    processor). The wait is None where the host keeps no count of it, or the sampler wrote none."""
+    """Return each thread's name and rows in a dictionary keyed by thread ID.
+    Each row gives milliseconds since sampling began, total processor ticks so far
+    and total milliseconds spent waiting for a processor so far.
+    The wait is None if the host keeps no count of it or the sampler writes none."""
     out = {}
     if not os.path.exists(path):
         return out
@@ -76,7 +79,8 @@ Counts = collections.namedtuple("Counts", "seconds frames draws triangles")
 
 
 def read_progress(path):
-    """Read progress.tsv into Counts rows sorted by time. Match column prefixes across the two file formats.
+    """Read progress.tsv into Counts rows sorted by time. Find each column by how its name begins, because
+    port/link.py's file has other columns than write_progress's.
     Missing counts default to zero. Skip rows without a valid time."""
     if not os.path.exists(path):
         return []

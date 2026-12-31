@@ -1,5 +1,7 @@
 /* port/speed/host/water_test.c checks how the software renderer draws
    water with texture mode 6 and textures that store two bytes per texel.
+   In mode 6 a stage moves the place it reads by two parts of an earlier
+   stage's texel. Four numbers of the stage turn the two parts into the move.
    See "the water" in graphics_pixel.c. This is a host C test for
    port/speed/test.py.
 
@@ -8,11 +10,11 @@
    test_expected computes the reference result for one pixel.
 
    Each draw is a rectangle whose stage 0 reads a texture of pairs (the parts
-   signed or not by the stage's colour sign, in the swizzled order or in rows,
-   repeated or, in a quarter of the draws, with a border, whose colour has no
+   signed or not by the stage's color sign, in the swizzled order or in rows,
+   repeated or, in a quarter of the draws, with a border, whose color has no
    signed parts) and whose stages 1 to 3 are each of mode 6 or, stage 1 apart,
    read nothing: random numbers on each stage, stages 2 and 3 fed by any stage
-   before them, each stage reading a texture of random colours, a quarter of
+   before them, each stage reading a texture of random colors, a quarter of
    them with an alpha of 0. In half the draws the test picks a stage from 1
    through 3. If that stage is active, it discards pixels where its texel has
    zero alpha, as the game does. The pixel gives one stage's texel as it is. In
@@ -30,12 +32,14 @@
    was queued with. Up to sixteen draws, each with textures of its own, are
    waited for at once.
 
-   Prints the number of draws, pixels checked and pixels passed over.
-   Of the pixels checked, <signed> counts those with a signed blue or
+   Prints "water: <draws> draws, <pixels> pixels, <passed> passed over,
+   <signed> of them of signed pairs, <own> that give one, <fed> fed by a
+   stage of mode 6, <left> left out, <wrong> wrong". <pixels> counts the
+   pixels checked. Of these, <signed> counts those with a signed blue or
    green component in the pair. <own> counts those that return the pair
    itself with at least one signed component. <fed> counts those whose
-   output stage takes its input from a mode 6 stage. The last two counts
-   give the pixels the draw must leave alone and the wrong pixels. */
+   output stage takes its input from a mode 6 stage. <left> counts the
+   pixels the draw must leave alone. */
 
 #include <math.h>
 #include <stdio.h>
@@ -52,7 +56,7 @@
 
 enum { TEST_PAIR_ROWS = 0x17, TEST_PAIR_SWIZZLED = 0x28 };
 
-/* a texel's bits: the pairs 16, the colours 32 */
+/* a texel's bits: the pairs 16, the colors 32 */
 int port_format_bits(DWORD format)
 {
 	return format == TEST_PAIR_SWIZZLED || format == TEST_PAIR_ROWS ? 16 : 32;
@@ -77,12 +81,14 @@ struct test_draw
 };
 static struct test_draw test_draws[TEST_WAITING];
 
-/* the textures: stage 0's pairs, then a texture of colours a stage */
+/* the textures: stage 0's pairs, then a texture of colors a stage.
+   test_bits has each one's width and height as powers of two: a 3 is 8
+   texels */
 static struct D3DPixelContainer test_textures[4];
 static unsigned test_bits[4][2];
 static int test_rows;   /* the pairs are in rows, their coordinates in texels */
 static int test_bordered;    /* past the pairs' sides lies the border, else they repeat */
-static DWORD test_border;    /* its colour */
+static DWORD test_border;    /* its color */
 
 /* Each 2 by 2 bump matrix turns a texel's two components into a shift in texture coordinates. */
 static DWORD test_bump_matrices[4][4];
@@ -112,6 +118,14 @@ static void test_randomize_bump_matrices(void)
 	test_set_bump_matrices();
 }
 
+enum { TEST_PAIR_BYTES = 2, TEST_PITCH_UNIT = 64 };
+
+/* Return the byte count of a row of pairs, rounded up to the next multiple of 64. */
+static inline __attribute__((always_inline)) unsigned test_pair_pitch(unsigned width)
+{
+	return (width * TEST_PAIR_BYTES + TEST_PITCH_UNIT - 1) / TEST_PITCH_UNIT * TEST_PITCH_UNIT;
+}
+
 /* the texel of a stage at a place in texels, no filter; 0 when the place is
    too near an edge to say */
 static int test_texel(BYTE const *memory, int stage, double u, double v, int signed_parts, double out[4])
@@ -135,11 +149,12 @@ static int test_texel(BYTE const *memory, int stage, double u, double v, int sig
 	{
 		double part[2][2];
 		int k;
-		at = test_rows ? row * ((wide * 2 + 63) & ~63u) / 2 + column : test_swizzled(column, row, test_bits[0][0], test_bits[0][1]);
+		at = test_rows ? row * test_pair_pitch(wide) / TEST_PAIR_BYTES + column :
+			test_swizzled(column, row, test_bits[0][0], test_bits[0][1]);
 		for (k = 0; k < 2; k++)
 		{
-			signed char number = (signed char)p[2 * at + k];
-			part[0][k] = p[2 * at + k] / 255.0;
+			signed char number = (signed char)p[TEST_PAIR_BYTES * at + k];
+			part[0][k] = p[TEST_PAIR_BYTES * at + k] / 255.0;
 			part[1][k] = number / 127.5;
 		}
 		/* (alpha, red, green, blue: the sign's bits from the lowest) */
@@ -176,12 +191,16 @@ static void test_random_stage(struct test_pass *pass, unsigned stage, BYTE const
 	test_bits[stage][1] = 1 + test_next(6);
 	memset(t, 0, sizeof(*t));
 	t->Data = TEST_PHYSICAL + (DWORD)(memory - test_memory) + stage * TEST_TEXTURE_BYTES;
+	/* (the format's number, two dimensions and one level) */
 	t->Format = (stage ? D3DFMT_A8R8G8B8 : test_rows ? TEST_PAIR_ROWS : TEST_PAIR_SWIZZLED) << 8 | 2u << 4 | 1u << 16;
 	if (stage || !test_rows)
 		t->Format |= test_bits[stage][0] << 20 | test_bits[stage][1] << 24;
 	else
-		t->Size = ((1u << test_bits[0][0]) - 1) | ((1u << test_bits[0][1]) - 1) << 12 |
-			((((2u << test_bits[0][0]) + 63) / 64) - 1) << 24;
+	{
+		unsigned const width = 1u << test_bits[0][0], height = 1u << test_bits[0][1];
+		unsigned const pitch_units = test_pair_pitch(width) / TEST_PITCH_UNIT;
+		t->Size = (width - 1) | (height - 1) << 12 | (pitch_units - 1) << 24;
+	}
 	port_graphics.textures[stage] = (struct D3DBaseTexture *)t;
 	if (!stage)
 	{
@@ -285,7 +304,7 @@ static int test_expected(struct test_pass const *pass, BYTE const *memory, int s
 			double const *fed = texel[pass->feeds[stage]];
 			memcpy(m, test_bump_matrices[stage], sizeof(m));
 			/* (a part pushes by 255 / 256 of its value: a signed byte over
-			   128, port/graphics/water_test.cpp's rule) */
+			   128 or an unsigned byte over 256, port/graphics/water_test.cpp's rule) */
 			place[0] += (m[0] * fed[2] + m[2] * fed[1]) * (255.0 / 256.0) * (1u << test_bits[stage][0]);
 			place[1] += (m[1] * fed[2] + m[3] * fed[1]) * (255.0 / 256.0) * (1u << test_bits[stage][1]);
 		}

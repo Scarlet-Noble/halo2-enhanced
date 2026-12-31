@@ -2,16 +2,19 @@
 
 Start with level_text(). It calls the functions below to describe the player's unit, its errands,
 the routes it takes, the scripts it waits for and the changes to the level. It ends with the
-recorded waits and a table of the walk."""
+recorded waits and a table of the walk.
+
+A set back is the level loaded again from a checkpoint. The harness knows it by the game time going back."""
 
 from winplay.player.common import LEVEL_VITALS_EVERY
 from winplay.player.doors import DOOR_NOT_ITSELF, DOOR_ONE_SIDE, DOOR_ONE_SIDE_PLAYER, DOOR_STAYS
 from winplay.player.vitals import LEVEL_NEAR_UNITS, VEHICLE_NEAR, strike_words
+from winplay.player.vitals import UNIT_DISTANCES
 from winplay.player.volume import VOLUME_ROW_KEYS
 from winplay.player.way_files import way_name
 from winplay.report_words import ROWS_SHOWN, listed, place, plural, shown, table
 
-WALK_HEADS = ("Run second", "What", "Turned", "Moved", "To the way point", "To the centre", "Way point", "Inside")
+WALK_HEADS = tuple(key.capitalize() for key in VOLUME_ROW_KEYS)
 # These limits apply only to the text report. The run keeps its full summary in report.json.
 NEAREST_UNITS_SHOWN, DEATHS_SHOWN, HITS_SHOWN = 3, 12, 8
 DODGES_SHOWN, HUNTS_SHOWN, FIGHTS_SHOWN, RETREATS_SHOWN = 16, 20, 30, 10
@@ -71,15 +74,16 @@ def vitality_text(vt):
     if not vt["reads kept"] and not vt["last"]:
         return []
     hits, deaths, last = vt["hits"], vt["deaths"], vt["last"]
-    lines = ["  the player's unit (every %g s: body and shield vitality, and the enemies within 5, 10 and 20, flat): %d reads "
-             "kept, %d hits, %d deaths (set backs after its reads), %d retreats%s" % (
-                 LEVEL_VITALS_EVERY, len(vt["reads kept"]), len(hits), len(deaths), len(vt["retreats"]),
+    lines = ["  the player's unit (normally every %g s, more often in fights, while aiming or near fast-moving vehicles): "
+             "body and shield vitality, and the enemies within %g, %g and %g, flat: %d reads kept, %d hits, %d deaths "
+             "(set backs after its reads), %d retreats%s" % (
+                 LEVEL_VITALS_EVERY, *UNIT_DISTANCES, len(vt["reads kept"]), len(hits), len(deaths), len(vt["retreats"]),
                  "" if vt["retreat"] else " (the retreat off)")]
     if last:
         lines.append("    the last read at %.1f s: body %.2f of %.2f, shield %.2f of %.2f at %s in the start frame; enemies "
-                     "within 5, 10, 20: %s; units at peace with it: %s; units in all %s" % (
+                     "within %s: %s; units at peace with it: %s; units in all %s" % (
                          last["second"], last["body"], last["max body"], last["shield"], last["max shield"], place(last["place"]),
-                         listed(last["others within"]), listed(last["team within"]), last["units"]))
+                         listed(UNIT_DISTANCES), listed(last["others within"]), listed(last["team within"]), last["units"]))
     lines += [death_line(d) for d in deaths[:DEATHS_SHOWN]]
     if hits:
         lines.append("    the first hits (run second, body, shield, the fall, place, the nearest enemies):")
@@ -114,17 +118,19 @@ def vitality_text(vt):
 
 def death_line(d):
     """Format one death and the readings that explain it.
-    player/vitals.py selects the latest reading within 0.01 of the lowest body vitality before the level resets."""
+    player/vitals.py considers the last six vitality readings. If a previous poll found fresh script data,
+    it excludes readings whose rounded times are more than 0.05 seconds past that poll.
+    Among the remaining readings, it selects the latest within 0.01 of the lowest body vitality."""
     near_lowest, way = d["read near the lowest body"], d.get("way place")
-    return "    death at %.1f s (game time %s to %s, %s%s): the last read at %.1f s, body %.2f, shield %.2f at %s; %d hits in " \
-        "the 30 s before; enemies within 5, 10, 20: %s; nearest: %s%s" % (
+    return "    death at %.1f s (game time %s to %s, %s%s): the last reading near the lowest body vitality at %.1f s, " \
+        "body %.2f, shield %.2f at %s; %d hits in the 30 s before; enemies within %s: %s; nearest: %s%s" % (
             d["run second"], d["game time"][0], d["game time"][1],
             "answering volume %d" % d["answering"][1] if d["answering"] else "no wait answered",
             "" if not way else ", way %s place %d" % (
                 "to " + way_name(None, d.get("way aim")) if way[0] is None else way[0], way[1]),
             near_lowest["second"], near_lowest["body"], near_lowest["shield"], place(near_lowest["place"]),
-            d["hits in the last 30 s"], listed(near_lowest["others within"]), nearest_words(near_lowest["nearest"]),
-            strike_words(d.get("struck")))
+            d["hits in the last 30 s"], listed(UNIT_DISTANCES), listed(near_lowest["others within"]),
+            nearest_words(near_lowest["nearest"]), strike_words(d.get("struck")))
 
 
 def fight_line(f):
@@ -220,7 +226,7 @@ def vehicles_text(vehicles):
 
 
 def doors_text(doors):
-    """Summarise all recorded doors and their flags. Show state changes for doors near the unit."""
+    """Summarize all recorded doors and their flags. Show state changes for doors near the unit."""
     if not doors:
         return []
     sided = [d for d in doors if d["flags"] & (DOOR_ONE_SIDE | DOOR_ONE_SIDE_PLAYER) and not d["flags"] & DOOR_NOT_ITSELF]
@@ -331,7 +337,7 @@ def waits_text(v):
     """The waits gone for, and those left alone."""
     lines = []
     for h in v["hops"]:
-        near = shown(h.get("nearest"), "the unit's centre %.2f from its middle at the nearest", "the walk never read")
+        near = shown(h.get("nearest"), "the unit's center %.2f from its middle at the nearest", "the walk never read")
         lines.append("Script %d's %s volume %d (its box %s, %.2f from the unit, flat): read at %.0f s; %s; %s; %s." % (
             h["script"], "structure change in" if h.get("structure") else "wait for", h["index"],
             listed(h["extents"], "%.2f", " by "), h["distance"], h["read at"],

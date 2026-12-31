@@ -11,11 +11,17 @@ DEEP, TO_THE_RIM = 1.5, 1.2
 # a box in space: its three ways, one of its corners, and how far it reaches from there along each of them
 Box = collections.namedtuple("Box", "forward left up corner extent")
 Axes = collections.namedtuple("Axes", "forward left up place")     # what a thing of the game stands by, and where
+UNIT_MIDDLE = 0.39       # how high the middle of a standing unit is over its feet
 
 
 def flat(a, b):
     """How far apart two places are, seen from above."""
     return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+def between(a, b, share):
+    """The place at this share of the line from place a to place b: a at 0, b at 1."""
+    return tuple(p + share * (q - p) for p, q in zip(a[:3], b[:3]))
 
 
 def heading(a, b):
@@ -78,7 +84,14 @@ def inside(p, b):
     return all(0.0 <= loc[k] <= b.extent[k] for k in range(3))
 
 
-def centre(b):
+def unit_inside(p, b):
+    """Return True if both the unit's feet at p and its estimated center are inside the volume.
+    The game checks the center in trigger_volume_contains_object. The driver also checks
+    the feet because it uses their position to find the floors leading into the volume."""
+    return inside(p, b) and inside((p[0], p[1], p[2] + UNIT_MIDDLE), b)
+
+
+def center(b):
     vf, vl, vu, vp, ve = b
     return tuple(vp[i] + vf[i] * ve[0] / 2 + vl[i] * ve[1] / 2 + vu[i] * ve[2] / 2 for i in range(3))
 

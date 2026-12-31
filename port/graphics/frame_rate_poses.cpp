@@ -13,7 +13,7 @@
    The player's own camera is shown between too, but looks where the controls turned it with this picture.
 
    A pose is between only where the thing moved: what is new, was moved to another place, or turned
-   by more than a quarter turn is drawn where it is.
+   by more than a quarter turn is drawn where it is. (A long way is no other place where the step before was as long.)
 
    This file uses the game's build flags. */
 
@@ -289,7 +289,7 @@ static void note_camera_points(s_noted *noted)
 void port_poses_note(void)
 {
 	long const now = g_game_time_globals->game_time;
-	g_is_noted = port_frame_rate() > 30 && !game_mode_uses_network() && g_object_headers && g_first_person_users;
+	g_is_noted = port_frame_rate() > 30 && !game_simulation_uses_network() && g_object_headers && g_first_person_users;
 	/* in a pause, and after the world was put to another time, there is nothing to go between */
 	if (!g_is_noted || game_time_is_paused() || now != g_drawn_at)
 		g_before->time = NONE;
@@ -303,12 +303,45 @@ void port_poses_note(void)
 
 /* ---- around the drawing ---- */
 
-/* a way no object goes in STEPS steps at its speed: it was put there */
-static bool was_moved_away(transform4x3f const *before, s_object_common_datum const *object, long steps)
+/* The way each object went in its last step. What an animation moves has no speed of its own: the script that starts it takes
+   it away, and the Pelicans over the city go more than a unit in every step. But they go about as far, and the same way, as
+   in the step before. What was put somewhere else does not */
+struct s_object_way
 {
+	short identifier;
+	bool goes_on;  /* this step's way is like that of the step before */
+	long time;     /* the game's after this step */
+	vector3f way;  /* in one step */
+};
+static s_object_way g_object_ways[k_most_objects];
+static real const k_most_change_of_way = 0.5f; /* of the way before */
+
+/* (the pictures of one step all ask, and get the same answer) */
+static bool goes_on_as_before(long slot, short identifier, point3f const &before, point3f const &own, long steps)
+{
+	s_object_way *last = &g_object_ways[slot];
+	long const now = g_game_time_globals->game_time;
+	if (last->identifier == identifier && last->time == now)
+		return last->goes_on;
+	real const share = 1.0f / (real)steps;
+	vector3f const way = { (own.x - before.x) * share, (own.y - before.y) * share, (own.z - before.z) * share };
+	vector3f const change = { way.i - last->way.i, way.j - last->way.j, way.k - last->way.k };
+	last->goes_on = last->identifier == identifier && last->time == g_before->time &&
+		dot(change, change) <= k_most_change_of_way * k_most_change_of_way * dot(last->way, last->way);
+	last->identifier = identifier;
+	last->time = now;
+	last->way = way;
+	return last->goes_on;
+}
+
+/* a way no object goes in STEPS steps at its speed: it was put there */
+static bool was_moved_away(long slot, transform4x3f const *before, s_object_common_datum const *object, long steps)
+{
+	point3f const &own = object_nodes((s_object_common_datum *)object)->position;
 	real const step = g_game_time_globals->seconds_per_tick * (real)steps;
 	real const most = 1.0f + 2.0f * step * (real)sqrt(dot(object->linear_velocity, object->linear_velocity));
-	return distance_squared(before->position, object_nodes((s_object_common_datum *)object)->position) > most * most;
+	bool const goes_on = goes_on_as_before(slot, object_header(slot)->identifier, before->position, own, steps);
+	return distance_squared(before->position, own) > most * most && !goes_on;
 }
 
 static bool is_unfinished(s_object_common_datum const *object)
@@ -335,7 +368,7 @@ static void finish_nodes(s_object_common_datum *object)
 		if (bit_vector_test(model->deferred_node_mask, node))
 		{
 			s_render_model_node const *own = TABLE_ENTRY(s_render_model_node, render_model->nodes, node);
-			matrix4x3_from_orientation(&nodes[node], &turns[node]);
+			matrix4x3_from_rigid_transform(&nodes[node], &turns[node]);
 			matrix4x3_concatenate(&nodes[own->parent_node_index], &nodes[node], &nodes[node]);
 		}
 }
@@ -353,7 +386,7 @@ static void objects_begin(real part, long steps)
 		s_object_common_datum *object = header->object;
 		transform4x3f const *nodes = (transform4x3f const *)(g_before->nodes + before->at);
 		if (object->node_matrices_size != before->bytes || !memcmp(nodes, object_nodes(object), before->bytes) ||
-			was_moved_away(nodes, object, steps))
+			was_moved_away(slot, nodes, object, steps))
 			continue;
 		s_object_own *own = &g_objects[slot];
 		memcpy(g_own + before->at, object_nodes(object), before->bytes);
@@ -451,7 +484,6 @@ static void camera_shifts_find(void)
 extern void camera_track_sample(s_unit_definition_camera const *camera, real time, point3f *position, vector3f *direction,
 	bool alternate);
 extern real camera_track_find_pitch_time(s_unit_definition_camera const *camera, real angle, bool alternate);
-enum { _unit_alternate_camera_bit = 17 }; /* unit_cameras.cpp's */
 
 static real camera_track_time(s_unit_definition_camera const *camera, real pitch, bool alternate)
 {

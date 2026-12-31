@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 
+import app_icon
 import version_resource
 
 from .commands import ONLINE_NATIVE_DEFINE, game_command, with_port_opt
@@ -18,7 +19,7 @@ from .compiler_errors import first_error
 from .compiles import kept_or_built
 from .leftovers import delete_leftovers, game_names, port_names
 from .port_files import (
-    LEFT_OUT_COMPILE, left_out_failing, left_out_named, left_out_rules, port_files_by_rule, port_link_files,
+    LEFT_OUT_COMPILE, LeftOut, files_left_out_by_rule, left_out_failing, left_out_named, left_out_rules, port_link_files,
     port_object_stem, source_built
 )
 from .reuse import command_key, headers_state, made_of, reusable, reuse_record, tools_state, write_record
@@ -28,6 +29,8 @@ from .windows_objects import coff_symbols_of
 OBJECT_FOLDERS = ("obj", "port", "keep")        # what --reuse keeps of windows/: the objects and their records
 COMPILER_LAYER = "port/compat/msvc_runtime.c"
 NO_HEADER_RE = re.compile(r"'([\w./]+)' file not found")
+# The ways a port file is built. The code compares these words, and port-files.tsv has them as a built file's note.
+# A file that needed the runtime's stand-in headers gets another note (compile_port_file).
 LAYER, RUNTIME, PORT, CPP = "the compiler layer", "the runtime's Windows list", "C, the compiler's own headers", "C++, as a game file"
 PORT_LINK_ORDER = (RUNTIME, LAYER, PORT, CPP)
 
@@ -194,43 +197,48 @@ class WindowsFiles:
     def port_object(self, file):
         return self.out / "port" / (port_object_stem(file) + ".obj")
 
-    def source_words(self, file):
-        """The compiler's words for a port file, or for its scratch form with the file's folder in reach of its includes."""
+    def source_words(self, file, obj):
+        """Name the source and output, keeping the original include directory for a replacement source."""
         flags, source = source_built(file, self.scratch)
-        return flags + ["-c", source]
+        return flags + ["-c", source, "-o", str(obj)]
 
-    def c_command(self, kind, file):
-        return with_port_opt(self.c_commands[kind], self.args.port_opt) + ["-D" + define for define in self.args.define] + \
-            self.online(file)
+    def c_command(self, kind, file, obj, headers=()):
+        """Build the C command with any fallback headers before the source's own include flags."""
+        command = with_port_opt(self.c_commands[kind], self.args.port_opt)
+        command.extend("-D" + define for define in self.args.define)
+        return command + self.online(file) + list(headers) + self.source_words(file, obj)
 
     def online(self, file):
         return [ONLINE_NATIVE_DEFINE] if self.args.online_native and file.startswith("port/online/") else []
 
     def port_jobs(self):
-        """[(file, object, command, how it is built)]. The runtime's own Linux files have no part in a Windows program."""
+        """[(file, object, command, how it is built)]. The runtime's own Linux files have no part in a Windows program.
+        Its C++ files are built as game files are, for both systems."""
         self.runtime_files, jobs = ["port/runtime/" + f for f in self.runtime.WINDOWS_RUNTIME], []
         for file in port_link_files():
             obj = self.port_object(file)
-            made = self.source_words(file) + ["-o", str(obj)]
             if file == COMPILER_LAYER:
                 jobs.append((file, obj, self.c_commands["layer"], LAYER))
             elif file in self.runtime_files:
-                jobs.append((file, obj, self.c_command("runtime", file) + made, RUNTIME))
-            elif file.startswith("port/runtime/"):
+                jobs.append((file, obj, self.c_command("runtime", file, obj), RUNTIME))
+            elif file.startswith("port/runtime/") and file.endswith(".c"):
                 self.not_built[file] = "a Linux backend (not in the runtime's Windows list)"
             elif file.endswith(".cpp"):
-                jobs.append((file, obj, self.command + self.online(file) + made, CPP))
+                jobs.append((file, obj, self.command + self.online(file) + self.source_words(file, obj), CPP))
             else:
-                jobs.append((file, obj, self.c_command("port", file) + made, PORT))
+                jobs.append((file, obj, self.c_command("port", file, obj), PORT))
         return jobs
 
     def with_stand_in_headers(self, job):
         """Return a fallback command that adds the runtime's stand-in headers, or None for jobs other than PORT."""
         file, obj, _, how = job
-        return self.c_command("port", file) + ["-I" + self.probe.WINDOWS_HOST_HEADERS] + self.source_words(file) + \
-            ["-o", str(obj)] if how == PORT else None
+        if how != PORT:
+            return None
+        return self.c_command("port", file, obj, ["-I" + self.probe.WINDOWS_HOST_HEADERS])
 
     def keep_port_file(self, job):
+        """Return an earlier object in the form compile_port_file gives, or None if the file has to be compiled.
+        Reuse the object if either header search matches its record, logging the command that built it."""
         file, obj, command, how = job
         second = self.with_stand_in_headers(job)
         record = self.kept(obj, [(command, "")] + ([(second, "")] if second else []), made_of(self.scratch.get(file, file)))
@@ -242,6 +250,9 @@ class WindowsFiles:
         return file, obj, record["kind"] or how, None
 
     def compile_port_file(self, job):
+        """Compile one file and return (file, object, how it was built, errors).
+        errors is None on success and the compiler's standard error on failure.
+        Retry with the runtime's stand-in headers only if the compiler reports a missing header."""
         file, obj, command, how = job
         source, record = self.scratch.get(file, file), obj.with_suffix(".cmd")
         made, second = made_of(source), self.with_stand_in_headers(job)
@@ -297,12 +308,12 @@ class WindowsFiles:
         left_out = self.link.left_out
         for file, why in sorted(self.not_built.items()):
             if file in self.failed:
-                left_out.append(("windows", file, LEFT_OUT_COMPILE + " for Windows", "yes", *self.failed[file],
-                                 from_root(self.port_object(file).with_suffix(".log"))))
+                left_out.append(LeftOut("windows", file, LEFT_OUT_COMPILE + " for Windows", "yes", *self.failed[file],
+                                        from_root(self.port_object(file).with_suffix(".log"))))
             else:
-                left_out.append(("windows", file, why, "no", "", "", ""))
+                left_out.append(LeftOut("windows", file, why, fails="no"))
         start = {file for _, file in self.start_sources()}
-        left_out.extend(("windows", file, why, "no", "", "", "") for file, why in port_files_by_rule(start))
+        left_out.extend(LeftOut("windows", file, why, fails="no") for file, why in files_left_out_by_rule(start))
 
     def refuse_without(self):
         """Stop if any port file fails to compile. With --allow-left-out, only failures in the compiler layer
@@ -326,18 +337,16 @@ class WindowsFiles:
     # ---- the start-up
 
     def compile_start(self):
-        """The start-up's entry file and its part for each C library. A build with a name
-        (link/player_folder.py --build-name) says it under Properties, Details."""
-        names, details = [d.split("=", 1)[1].strip('"') for d in self.args.define if d.startswith("PORT_BUILD_NAME=")], []
-        if names:
-            version = self.out / "version.bin"
-            version.write_bytes(version_resource.version_info(names[-1], "halo2-port.exe"))
-            details = ['-DPORT_VERSION_FILE="%s"' % version.as_posix()]
+        """The start-up's entry file and its part for each C library. It carries the program's icon.
+        A build with a name (link/player_folder.py --build-name) says it under Properties, Details."""
+        names = [d.split("=", 1)[1].strip('"') for d in self.args.define if d.startswith("PORT_BUILD_NAME=")]
+        details = app_icon.start_words(self.out)
+        details += version_resource.start_words(self.out, names[-1] if names else None, "halo2-port.exe")
         self.start = {}
         for key, file in self.start_sources():
             obj = self.out / ("start_%s.obj" % key)
-            if self.run(self.c_commands["runtime"] + (details if key == "start" else []) + self.source_words(file) +
-                        ["-o", str(obj)]).returncode:
+            command = self.c_commands["runtime"] + (details if key == "start" else []) + self.source_words(file, obj)
+            if self.run(command).returncode:
                 raise NotMade("the start-up's %s does not compile (windows/link.log)" % file)
             self.start[key] = obj
             self.source_of[obj.name] = file

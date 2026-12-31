@@ -1,9 +1,9 @@
-/* port/graphics/combine_test.cpp: check that random colour programs produce
+/* port/graphics/combine_test.cpp: check that random color programs produce
    identical pixels on the software path and Vulkan. picture_tests.py compares
    frame checksums and runs the backend's pixel-by-pixel check.
 
    Each draw uses one to four combiner stages and a final combiner. Random
-   colours and enlarged textures give nearly every pixel different inputs.
+   colors and enlarged textures give nearly every pixel different inputs.
    About half the draws blend and a quarter test alpha. Combining or reordering
    shader operations can change a last bit and, rarely, a pixel. */
 
@@ -30,25 +30,16 @@ static void fill_textures(void)
 				((DWORD *)locked.pBits)[swizzled(x, y, SIDE, SIDE)] = next();
 		D3DTexture_UnlockRect(colors[stage], 0);
 		D3DDevice_SetTexture(stage, colors[stage]);
-		D3DDevice_SetTextureStageState(stage, D3DTSS_ADDRESSU, D3DTADDRESS_WRAP);
-		D3DDevice_SetTextureStageState(stage, D3DTSS_ADDRESSV, D3DTADDRESS_WRAP);
-		D3DDevice_SetTextureStageState(stage, D3DTSS_MAGFILTER, D3DTEXF_LINEAR);
-		D3DDevice_SetTextureStageState(stage, D3DTSS_MINFILTER, D3DTEXF_LINEAR);
-		D3DDevice_SetTextureStageState(stage, D3DTSS_MIPFILTER, D3DTEXF_NONE);
-		D3DDevice_SetTextureStageState(stage, D3DTSS_MAXANISOTROPY, 1);
-		D3DDevice_SetTextureStageState(stage, D3DTSS_MIPMAPLODBIAS, 0);
-		D3DDevice_SetTextureStageState(stage, D3DTSS_MAXMIPLEVEL, 0);
-		D3DDevice_SetTextureStageState(stage, D3DTSS_COLORSIGN, 0);
-		D3DDevice_SetTextureStageState(stage, D3DTSS_ALPHAKILL, 0);
+		set_sampler_states(stage, D3DTEXF_LINEAR, 1, D3DTEXF_NONE, D3DTADDRESS_WRAP, D3DTADDRESS_WRAP);
 	}
 }
 
-/* the registers a program reads: the two constants, the fog colour, the
-   corners' two colours, the four texels and the two it keeps numbers in */
+/* the registers a program reads: the two constants, the fog color, the
+   corners' two colors, the four texels and the two it keeps numbers in */
 static DWORD readable(void)
 {
-	static DWORD const registers[11] = { 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13 };
-	return registers[next() % 11];
+	static DWORD const registers[] = { C0, C1, FOG_REGISTER, V0, V1, T0, T1, T2, T3, R0, R1 };
+	return registers[next() % (sizeof(registers) / sizeof(registers[0]))];
 }
 
 /* Packs random register, channel and mapping choices for a combiner stage's inputs.
@@ -59,7 +50,8 @@ static DWORD inputs(void)
 {
 	DWORD word = 0;
 	for (int i = 0; i < 4; i++)
-		word = word << 8 | (next() % 8) << 5 | (next() % 4 == 0 ? 0x10 : 0) | (next() % 8 ? readable() : 0);
+		word = word << 8 | (next() % 8) << MAPPING_SHIFT | (next() % 4 == 0 ? ALPHA_INPUT : 0) |
+			(next() % 8 ? readable() : 0);
 	return word;
 }
 
@@ -67,20 +59,23 @@ static DWORD inputs(void)
    The low three groups of four bits name the registers for C*D, A*B and their sum, in
    that order, and 0 discards a result. 0x4000 selects one product instead of adding the
    two. For RGB, 0x2000 makes A*B a dot product, and the test discards the sum. Bits 15
-   to 17 select the scale and bias. */
+   to 17 select the scale and bias. Codes 0, 2, 4 and 6 multiply the result
+   by 1, 2, 4 and 0.5, respectively. Codes 1 and 3 subtract 0.5 before
+   multiplying by 1 and 2, respectively. Codes 5 and 7 repeat code 0. */
 static DWORD outputs(bool color)
 {
-	static DWORD const kept[4] = { 12, 13, 12, 8 };
+	/* Choose R0 twice as often as either other destination. */
+	static DWORD const kept[4] = { R0, R1, R0, T0 };
 	static DWORD const scales[6] = { 0, 1, 2, 3, 4, 6 };
 	DWORD word = kept[next() % 4] << 8 | scales[next() % 6] << 15;
 	if (next() % 3 == 0)
-		word |= 13u << 4;
+		word |= R1 << 4;
 	if (next() % 3 == 0)
-		word |= 9u;
+		word |= T1;
 	if (next() % 6 == 0)
 		word |= 0x4000;
 	if (color && next() % 5 == 0)
-		word = (word & ~0xf00u) | 0x2000 | 13u << 4;
+		word = (word & ~0xf00u) | 0x2000 | R1 << 4;
 	return word;
 }
 
@@ -93,9 +88,8 @@ static void random_program(void)
 	for (DWORD stage = 0; stage < 4; stage++)
 		program.PSTextureModes |= 1u << (5 * stage);
 
-	/* 0x11000 gives each stage its own two constants. With 0x100, the high bit
-	   of R0's alpha chooses between products. Otherwise the low bit chooses. */
-	program.PSCombinerCount = stages | 0x11000 | (next() % 2 ? 0x100 : 0);
+	/* Each stage has its own constants. Choose the high or low bit of R0's alpha to select a product. */
+	program.PSCombinerCount = stages | PER_STAGE_C0 | PER_STAGE_C1 | (next() % 2 ? MUX_ALPHA_MSB : 0);
 	for (DWORD k = 0; k < stages; k++)
 	{
 		program.PSRGBInputs[k] = inputs();
@@ -108,19 +102,20 @@ static void random_program(void)
 	program.PSFinalCombinerConstant0 = next();
 	program.PSFinalCombinerConstant1 = next();
 	/* The final combiner gets RGB from A*B + (1 - A)*C + D and alpha from G.
-	   A through D can also read V1 + R0 (14) or E*F (15). In the low byte of EFG,
+	   A through D can also read V1 + R0 (14) or E*F (15). On these four, 0x20
+	   inverts the input. In the low byte of EFG,
 	   0x40 inverts V1, 0x20 inverts R0 and 0x80 clamps their sum to 1. */
 	for (int i = 0; i < 4; i++)
-		program.PSFinalCombinerInputsABCD = program.PSFinalCombinerInputsABCD << 8 | (next() % 4 == 0 ? 0x20 : 0) |
+		program.PSFinalCombinerInputsABCD = program.PSFinalCombinerInputsABCD << 8 | (next() % 4 == 0 ? INVERT_INPUT : 0) |
 			(next() % 5 == 0 ? 14 + next() % 2 : i == 3 && next() % 2 ? 0 : readable());
-	program.PSFinalCombinerInputsEFG = readable() << 24 | readable() << 16 | (0x10 | readable()) << 8 |
+	program.PSFinalCombinerInputsEFG = readable() << 24 | readable() << 16 | (ALPHA_INPUT | readable()) << 8 |
 		(next() % 2 ? 0x80 : 0) | (next() % 4 == 0 ? 0x40 : 0) | (next() % 4 == 0 ? 0x20 : 0);
 	D3DDevice_SetPixelShaderProgram(&program);
 }
 
 static void random_draw(void)
 {
-	/* Zero, one, then each of source colour, source alpha and target colour followed by its complement. */
+	/* Zero, one, then each of source color, source alpha and target color followed by its complement. */
 	static DWORD const factors[8] = { PORT_BLEND_ZERO, D3DBLEND_ONE, PORT_BLEND_SRC_COLOR, PORT_BLEND_INV_SRC_COLOR,
 		D3DBLEND_SRCALPHA, D3DBLEND_INVSRCALPHA, PORT_BLEND_DEST_COLOR, PORT_BLEND_INV_DEST_COLOR };
 	/* Sample addition three times as often as either subtraction. */
@@ -196,15 +191,7 @@ int main()
 		D3DDevice_Swap(0);
 		D3DResource_Release(back);
 	}
-	{
-		unsigned long counts[8], drawn[PORT_VULKAN_PIXEL_COUNTS];
-		port_backend_counts(counts);
-		port_vulkan_pixel_counts(drawn);
-		printf("frames checked %lu, different %lu, draws on the backend %lu, left to the software path %lu (%lu %lu %lu %lu)\n",
-			counts[6], counts[7], drawn[PORT_VKP_DRAWN],
-			drawn[PORT_VKP_SHADER] + drawn[PORT_VKP_TEXTURE] + drawn[PORT_VKP_DEPTH] + drawn[PORT_VKP_OTHER],
-			drawn[PORT_VKP_SHADER], drawn[PORT_VKP_TEXTURE], drawn[PORT_VKP_DEPTH], drawn[PORT_VKP_OTHER]);
-	}
+	print_draw_counts();
 	D3DResource_Release(depth);
 	printf("done %d failures\n", test_failures);
 	return test_end();

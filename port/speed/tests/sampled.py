@@ -1,5 +1,6 @@
 """Test the sampler and the names it finds for code addresses.
 Start with sampler, which samples a program with known loops on two threads."""
+import functools
 import os
 import subprocess
 
@@ -79,6 +80,7 @@ END_PROGRAM = r"""
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+enum { NS_PER_MS = 1000000, MAIN_CPU_TARGET_NS = 60 * NS_PER_MS, WRITER_DELAY_NS = 100 * NS_PER_MS };
 static volatile int ending;
 volatile double sink;
 int nanosleep(struct timespec const *wait, struct timespec *left)
@@ -96,13 +98,14 @@ __attribute__((noinline)) void speed_test_last(void)
 		for (i = 0; i < 100000; i++)
 			x += i * 0.5;
 		clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now);
-	} while (now.tv_sec == 0 && now.tv_nsec < 60000000);
+	} while (now.tv_sec == 0 && now.tv_nsec < MAIN_CPU_TARGET_NS);
 	sink = x;
 }
 static void last(void)
 {
-	struct timespec wait = {0, 100000000};
+	struct timespec wait = {0, WRITER_DELAY_NS};
 	ending = 1;
+	/* Give the writer time to enter the replacement nanosleep above. */
 	syscall(SYS_nanosleep, &wait, NULL);
 	speed_test_last();
 	_exit(7);
@@ -164,20 +167,21 @@ int main(void)
 }
 """
 FIXED_32 = ["--target=i686-linux-gnu", "-O1", "-g", "-no-pie", "-fno-pie"]     # Fixed addresses for symbol lookup.
-KNOWN = {}                      # known_program's answer, made once
 
 
+@functools.lru_cache(maxsize=1)
 def known_program():
     """PROGRAM, built: (its path, {function: address}); None where it does not build."""
-    if not KNOWN:
-        program = compiled("speed_program", PROGRAM, *FIXED_32, "-lpthread")
-        found = symbols.Symbols(program) if program else None
-        KNOWN["it"] = (program, dict(zip(found.names, found.addresses))) if program else None
-    return KNOWN["it"]
+    program = compiled("speed_program", PROGRAM, *FIXED_32, "-lpthread")
+    if not program:
+        return None
+    found = symbols.Symbols(program)
+    return program, dict(zip(found.names, found.addresses))
 
 
 def sample_sites():
-    """Give the table tests the program, its symbols, two sample addresses and its executable mapping."""
+    """Give the table tests the program, its {function: address}, an address in speed_test_three, one in speed_test_one
+    and a made-up executable mapping for the program. None where the program does not build."""
     known = known_program()
     if not known:
         return None
@@ -188,7 +192,8 @@ def sample_sites():
 
 def sampled(program, name, *arguments, only=None):
     """Run PROGRAM with the sampler loaded. ONLY selects the executable name the sampler accepts.
-    Clear NAME's scratch folder first. Return the process result and the expected sample file path."""
+    Take a sample every 1000 us of processor time. Clear NAME's scratch folder first.
+    Return the process result and the expected sample file path."""
     folder = scratch(name)
     samples = os.path.join(folder, run_files.SAMPLES)
     env = dict(os.environ, HALO2_SPEED_EXE=only or os.path.basename(program),
