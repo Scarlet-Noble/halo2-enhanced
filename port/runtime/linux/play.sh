@@ -231,6 +231,8 @@ choose HALO2_PORT_SOUND_OUTPUT auto
 # Halo 2 Enhanced's own; 0 in the environment or the settings file turns one off
 choose HALO2_PORT_STENCIL_SHADOWS 1
 choose HALO2_PORT_MUZZLE_LIGHT 1
+# the pause menu's row for the field of view, at the console's 70 until the player chooses
+choose HALO2_PORT_FIELD_OF_VIEW 70
 
 if [ ! -e "$program" ]
 then

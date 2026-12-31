@@ -319,6 +319,8 @@ static void choose_settings(void)
 	   the settings file turns one off */
 	choose("HALO2_PORT_STENCIL_SHADOWS", "1");
 	choose("HALO2_PORT_MUZZLE_LIGHT", "1");
+	/* the pause menu's row for the field of view, at the console's 70 until the player chooses */
+	choose("HALO2_PORT_FIELD_OF_VIEW", "70");
 	choose("HALO2_PORT_GRAPHICS", "vulkan");
 	choose("HALO2_PORT_SOUND_OUTPUT", "auto");
 	choose("HALO2_PORT_WINDOW_COUNTS", "100");
