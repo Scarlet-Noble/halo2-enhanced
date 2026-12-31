@@ -1024,6 +1024,11 @@ static intptr_t __stdcall main_procedure(void *window, unsigned message, uintptr
 			SendMessageW(window, WM_CLOSE, 0, 0);
 		return 0;
 	}
+	case WM_SYSCOMMAND:
+		/* Alt let go alone would hand the keyboard to the window's menu: Alt is a key a player may bind */
+		if ((wparam & 0xfff0) == SC_KEYMENU && !lparam)
+			return 0;
+		return DefWindowProcW(window, message, wparam, lparam);
 	case WM_CLOSE:
 		if (may_close())
 			DestroyWindow(window);

@@ -49,7 +49,7 @@ enum port_key port_key_of(const struct window_message *message, char name[PORT_K
 		return PORT_KEY_IGNORED;
 	if (message->wparam == VK_ESCAPE)
 		return PORT_KEY_ESCAPE;
-	if (message->message == ALT_KEY_DOWN && (message->lparam & WITH_ALT))
+	if (message->message == ALT_KEY_DOWN && (message->lparam & WITH_ALT) && message->wparam != VK_ALT)
 		return PORT_KEY_ALT;
 	if (!scan) /* a keyboard on the screen, or a tool */
 	{
