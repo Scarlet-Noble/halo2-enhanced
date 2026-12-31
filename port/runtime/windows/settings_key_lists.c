@@ -251,8 +251,10 @@ static int moment(int element)
 	return element == ACTION(LEFT_WEAPON) ? 2 : 3;
 }
 
-/* Take INPUT from every other part that can act at the same time as ELEMENT. Return one such part or -1. */
-static int take_from_others(struct port_window_map *map, int element, const struct port_window_input *input)
+/* Take INPUT from every other part that can act at the same time as ELEMENT. Return one such part or -1.
+   With SHARE only a single action of the same moment loses it: the game gives a key to the first of those alone,
+   while a key on two buttons, or on a button and an action, presses both. */
+static int take_from_others(struct port_window_map *map, int element, const struct port_window_input *input, int share)
 {
 	const int when = moment(element);
 	int i, from = -1;
@@ -262,6 +264,8 @@ static int take_from_others(struct port_window_map *map, int element, const stru
 		if (other == element || !same_input(&map->bindings[i].input, input))
 			continue;
 		if (when && moment(other) && moment(other) != when)
+			continue;
+		if (share && !(when && moment(other)))
 			continue;
 		from = other;
 		remove_at(map, i--);
@@ -397,7 +401,7 @@ int port_key_give(enum port_key_list list, int element, const struct port_window
 	*from = -1;
 	if (before && same_input(before, input))
 		return 1;
-	*from = take_from_others(&map, element, input);
+	*from = take_from_others(&map, element, input, list == PORT_KEYS_PLAY);
 	/* Remove BEFORE and any duplicate of INPUT from this row. Give INPUT the old position of BEFORE. */
 	for (i = 0; i < map.count; i++)
 	{
@@ -439,7 +443,7 @@ int port_key_row_reset(enum port_key_list list, int element)
 	/* Free all the places we can before adding even the first key. */
 	for (i = 0; i < base->count; i++)
 		if (base->bindings[i].element == element)
-			take_from_others(&map, element, &base->bindings[i].input);
+			take_from_others(&map, element, &base->bindings[i].input, 0);
 	for (i = 0; i < base->count; i++)
 		if (base->bindings[i].element == element && !insert_at(&map, map.count, element, &base->bindings[i].input))
 			return 0;

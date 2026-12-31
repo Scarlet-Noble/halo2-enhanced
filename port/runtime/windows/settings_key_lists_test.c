@@ -100,9 +100,8 @@ static void test_play(void)
 	check("assigning a free key takes it from no other row", give(PORT_KEYS_PLAY, PORT_WINDOW_A, NULL, "space") == -1);
 	give(PORT_KEYS_PLAY, PORT_WINDOW_A, NULL, "enter");
 	check("restoring the usual keys clears the list", list_is(PORT_KEYS_PLAY, ""));
-	check("a key moves from the part that had it", give(PORT_KEYS_PLAY, PORT_WINDOW_A, "enter", "r") == PORT_WINDOW_X &&
-		row_is(PORT_KEYS_PLAY, PORT_WINDOW_A, "space r ") && row_is(PORT_KEYS_PLAY, PORT_WINDOW_X, "e "));
-	check("moving R to Jump needs no entry for Reload", list_is(PORT_KEYS_PLAY, "a:space, a:r"));
+	check("a key given to a second button stays on the first", give(PORT_KEYS_PLAY, PORT_WINDOW_A, "enter", "r") == -1 &&
+		row_is(PORT_KEYS_PLAY, PORT_WINDOW_A, "space r ") && row_is(PORT_KEYS_PLAY, PORT_WINDOW_X, "e r "));
 	port_key_row_reset(PORT_KEYS_PLAY, PORT_WINDOW_X);
 	check("a row gets its usual keys back from another", row_is(PORT_KEYS_PLAY, PORT_WINDOW_X, "e r ") &&
 		list_is(PORT_KEYS_PLAY, "a:space"));
@@ -117,13 +116,14 @@ static void test_play(void)
 static void test_actions(void)
 {
 	put("", "");
-	check("an action takes a button's key", give(PORT_KEYS_PLAY, ACTION(ZOOM), NULL, "mouseright") == PORT_WINDOW_LEFT_TRIGGER);
+	check("an action shares a button's key", give(PORT_KEYS_PLAY, ACTION(ZOOM), NULL, "mouseright") == -1 &&
+		row_is(PORT_KEYS_PLAY, PORT_WINDOW_LEFT_TRIGGER, "mouseright "));
 	check("zoom and the left weapon share the right mouse button",
 		give(PORT_KEYS_PLAY, ACTION(LEFT_WEAPON), NULL, "mouseright") == -1 &&
 		row_is(PORT_KEYS_PLAY, ACTION(ZOOM), "mouseright ") && row_is(PORT_KEYS_PLAY, ACTION(LEFT_WEAPON), "mouseright "));
 	check("assigning G to grenades keeps both mouse bindings",
-		give(PORT_KEYS_PLAY, ACTION(GRENADE), NULL, "g") == PORT_WINDOW_BLACK &&
-		list_is(PORT_KEYS_PLAY, "zoom:mouseright, leftweapon:mouseright, grenade:g"));
+		give(PORT_KEYS_PLAY, ACTION(GRENADE), NULL, "g") == -1 && row_is(PORT_KEYS_PLAY, ACTION(GRENADE), "g ") &&
+		row_is(PORT_KEYS_PLAY, ACTION(ZOOM), "mouseright ") && row_is(PORT_KEYS_PLAY, ACTION(LEFT_WEAPON), "mouseright "));
 	check("throwing a grenade takes the mouse button from zoom only",
 		give(PORT_KEYS_PLAY, ACTION(GRENADE), "g", "mouseright") == ACTION(ZOOM) &&
 		row_is(PORT_KEYS_PLAY, ACTION(ZOOM), "") && row_is(PORT_KEYS_PLAY, ACTION(LEFT_WEAPON), "mouseright "));
@@ -136,6 +136,10 @@ static void test_menus(void)
 	take(PORT_KEYS_MENU, PORT_WINDOW_A, "f");
 	check("removing F in menus creates a separate list and keeps F in play", *port_key_list(PORT_KEYS_MENU) &&
 		row_is(PORT_KEYS_MENU, PORT_WINDOW_A, "space enter mouseleft ") && list_is(PORT_KEYS_PLAY, "a:f"));
+	check("in menus a key still moves", give(PORT_KEYS_MENU, PORT_WINDOW_B, NULL, "space") == PORT_WINDOW_A &&
+		row_is(PORT_KEYS_PLAY, PORT_WINDOW_A, "f "));
+	port_key_list_put(PORT_KEYS_MENU, "");
+	take(PORT_KEYS_MENU, PORT_WINDOW_A, "f");
 	give(PORT_KEYS_MENU, PORT_WINDOW_B, "escape", "f");
 	check("assigning F to Back in menus leaves Jump on F in play", row_is(PORT_KEYS_MENU, PORT_WINDOW_B, "f backspace b ") &&
 		row_is(PORT_KEYS_PLAY, PORT_WINDOW_A, "f "));
@@ -237,7 +241,8 @@ static void test_full_map(void)
 	int from;
 	add_keys(text, PORT_WINDOW_BINDINGS - 2);
 	put(text, "");
-	check("a full map moves R from Reload to Switch weapon", give(PORT_KEYS_PLAY, PORT_WINDOW_Y, NULL, "r") == PORT_WINDOW_X &&
+	take(PORT_KEYS_PLAY, PORT_WINDOW_X, "r");
+	check("a full map moves R from Reload to Switch weapon", give(PORT_KEYS_PLAY, PORT_WINDOW_Y, NULL, "r") == -1 &&
 		row_is(PORT_KEYS_PLAY, PORT_WINDOW_Y, "r ") && row_is(PORT_KEYS_PLAY, PORT_WINDOW_X, "") &&
 		maps[PORT_KEYS_PLAY].count == PORT_WINDOW_BINDINGS);
 	port_key_row_reset(PORT_KEYS_PLAY, PORT_WINDOW_X);

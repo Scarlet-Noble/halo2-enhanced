@@ -440,6 +440,19 @@ static void wait_for(enum port_key_list list, struct row *row, int pill)
 	port_key_page_said(words);
 }
 
+/* Return another row of the list that has KEY too, or -1. */
+static int also_used(enum port_key_list list, int element, const struct port_window_input *key)
+{
+	size_t count, i, k;
+	const struct port_key_row *rows = port_key_rows(list, &count);
+	const struct port_window_input *input;
+	for (i = 0; i < count; i++)
+		for (k = 0; rows[i].element != element && (input = port_key_of_row(list, rows[i].element, k)) != NULL; k++)
+			if (input->kind == key->kind && input->code == key->code)
+				return rows[i].element;
+	return -1;
+}
+
 /* Give INPUT to the waiting row and end the wait. The full screen key is reserved, so keep waiting for another. */
 static void wait_take_input(const struct port_window_input *input)
 {
@@ -473,7 +486,9 @@ static void wait_take_input(const struct port_window_input *input)
 			break;
 		}
 	}
-	if (from < 0)
+	if (from < 0 && (i = also_used(list, element, input)) >= 0)
+		say(input, "%s is set for: %s\nand also for: %s", row->key_row->label, port_key_label(list, i));
+	else if (from < 0)
 		say(input, "%s is set for: %s", row->key_row->label, "");
 	else
 		say(input, port_key_of_row(list, from, 0) ? "%s is set for: %s\nand no longer for: %s" :

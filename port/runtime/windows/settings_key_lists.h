@@ -43,9 +43,9 @@ const struct port_window_input *port_key_of_row(enum port_key_list list, int ele
 /* Return 1 if the row differs from its keys without the player's list. */
 int port_key_row_changed(enum port_key_list list, int element);
 
-/* Give INPUT to the row in place of BEFORE, or add it if BEFORE is NULL. Other rows lose INPUT unless the
-   two actions apply in different situations (on foot, with two weapons or in a vehicle). Zoom and brake can
-   share a key. Put one part that lost INPUT in *FROM, or -1 if none did.
+/* Give INPUT to the row in place of BEFORE, or add it if BEFORE is NULL. In play other rows keep INPUT, so one
+   key can do several things, but for two single actions of the same situation (on foot, with two weapons or in
+   a vehicle). In menus other rows lose it. Put one part that lost INPUT in *FROM, or -1 if none did.
    Return 1 on success or 0 if the map is full and the list was left unchanged. */
 int port_key_give(enum port_key_list list, int element, const struct port_window_input *before,
 	const struct port_window_input *input, int *from);
