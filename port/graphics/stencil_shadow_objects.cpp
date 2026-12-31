@@ -696,6 +696,14 @@ static bool trailer_scene_plays()
 		eye->x < (eye->z < k_trailer_bay ? 16.0f : -4.0f) &&
 		eye->z > -40.0f && eye->z < -14.0f;
 }
+/* The shot of Chief from the front as he pulls the lever. With the trailer's light his visor was brown and the wall behind him
+   white, and the game's own light looks better there: so that one shot has it. (The camera's place is the lever lamps') */
+static bool trailer_face_shot()
+{
+	point3f const *eye = &g_render_view_storage.camera.position;
+	return trailer_scene_plays() && eye->x > -6.5f && eye->x < -4.4f && eye->y > 3.4f && eye->y < 3.7f && eye->z > -35.0f &&
+		eye->z < -34.45f && g_render_view_storage.camera.forward.i > 0.97f;
+}
 /* The bay's great door, which the light of the windows comes through as it slides apart, and the bomb: they cast in every shot
    there, whatever the game's own light on them is. (The bomb's place is far from where it is seen: see stencil_shadow_hangs) */
 enum { k_trailer_no_caster, k_trailer_bay_door, k_trailer_bomb };
@@ -717,14 +725,21 @@ static long trailer_caster(s_object_common_datum const *object)
 #define k_cairo_left_in_the_dim 235        /* (and nearly all of it where there is little light to take) */
 static long stencil_shadow_cairo_body(long left, s_lighting_record const *lighting)
 {
-	bool const cairo = g_cutscene_globals && g_cutscene_globals->is_playing && cache_file_globals.loaded &&
-		!strncmp(cache_file_globals.header.name, "01", 2) && !trailer_scene_plays();
-	if (!cairo)
+	if (trailer_face_shot())
+		return 255;
+	/* (and so in the cutscenes of the Oracle, the Quarantine Zone and High Charity: with a fifth left, black armor in a dim hall
+	   was black, and Chief beside Cortana was flat blue, for the warm light on him is not the one that casts) */
+	char const *const name = cache_file_globals.header.name;
+	bool const level_keeps_light = g_cutscene_globals && g_cutscene_globals->is_playing && cache_file_globals.loaded &&
+		(!strncmp(name, "01", 2) || ((!strncmp(name, "04b", 3) || !strncmp(name, "06b", 3) || !strncmp(name, "07b", 3)))) &&
+		!trailer_scene_plays();
+	if (!level_keeps_light)
 		return left;
 	real const all = stencil_brightness(&lighting->primary_color) + stencil_brightness(&lighting->secondary_color) +
 		stencil_brightness(&lighting->ambient_color);
 	real const dim = (0.40f - all) / (0.40f - 0.24f);
-	long const least = k_cairo_left_on_body +
+	/* (High Charity: nearly all, or Chief's visor turns from gold to brown beside Cortana) */
+	long const least = !strncmp(name, "07b", 3) ? k_cairo_left_in_the_dim : k_cairo_left_on_body +
 		(long)((k_cairo_left_in_the_dim - k_cairo_left_on_body) * (dim < 0.0f ? 0.0f : dim > 1.0f ? 1.0f : dim));
 	return left < least ? least : left;
 }
@@ -962,7 +977,15 @@ static void shadow_ground_give(long object_index, point3f const *middle, real re
 		}
 		ground->thin = g_shadow_floor_least;
 	}
-	port_stencil_shadow_ground(&ground->middle.x, &forward.i, &right.i, &up.i, reach, ground->depths, ground->thin);
+	/* (in the Quarantine Zone's cutscenes, one who stands well over the camera and is lit from above: the shadow ends at their
+	   own middle, or it showed on the underside of the floor they stand on as hard black bars) */
+	real depths[k_shadow_ground_places];
+	bool const from_under = g_cutscene_globals && g_cutscene_globals->is_playing && cache_file_globals.loaded &&
+		!strncmp(cache_file_globals.header.name, "06b", 3) && OBJECT_DATUM_AT(object_index)->object_type == _object_kind_biped &&
+		g_render_view_storage.camera.position.z < middle->z - reach - 0.2f && forward.k < -0.6f;
+	for (long i = 0; i < k_shadow_ground_places; ++i)
+		depths[i] = from_under && ground->depths[i] > 0.0f ? 0.0f : ground->depths[i];
+	port_stencil_shadow_ground(&ground->middle.x, &forward.i, &right.i, &up.i, reach, depths, ground->thin);
 }
 
 void stencil_round_lights_begin();                  /* stencil_shadows.cpp */
@@ -1673,7 +1696,7 @@ void __stdcall object_shadows_render(long layer_mode)
 			}
 		}
 		surface_select_with_viewport((short)g_render_main_target_index, 0, true);
-		if (layer_mode == _depth_layer_none && trailer_scene_plays())
+		if (layer_mode == _depth_layer_none && trailer_scene_plays() && !trailer_face_shot())
 			port_stencil_shadow_room(g_render_view_storage.camera.position.z < k_trailer_bay ? k_trailer_dark_bay : k_trailer_dark_hall);
 		port_stencil_shadow_objects_end();
 	}
@@ -2288,7 +2311,7 @@ static dword trailer_lamps_burning(point3f const *eye)
 {
 	dword burning = 0;
 	real const way = g_render_view_storage.camera.forward.i;
-	if (!trailer_scene_plays())
+	if (!trailer_scene_plays() || trailer_face_shot())
 		return 0;
 	for (long i = 0; i < k_trailer_lamps; ++i)
 	{
@@ -2321,32 +2344,6 @@ static real trailer_lamp_left(s_level_lamp const *lamp, dword burning)
 	}
 	last = burning;
 	return left;
-}
-/* The colours of the retail visor's shader, gold, and what they are in the trailer's rooms. Each is changed only where the
-   other is found, so a visor of another make is left as it is */
-static void trailer_visor(bool silver)
-{
-	enum { k_visor_tag = 0x138e, k_visor_colours = 4 };
-	static struct { long offset; dword gold, silver; } const colours[k_visor_colours] = {
-		{ 0x11c, 0x00ffba59, 0x00c4d2ec }, { 0x120, 0x00dbdba6, 0x00bcc2cc }, { 0x12c, 0x00ffe8ba, 0x00e6edff }, { 0x130, 0x00ffd68a, 0x00d2def4 } };
-	if (!cache_file_globals.loaded || strncmp(cache_file_globals.header.name, "01b", 3) || k_visor_tag >= cache_file_globals.tags->instance_count ||
-		g_tag_instances[k_visor_tag].datum_index != (long)0xf5c6138e || !g_tag_instances[k_visor_tag].bytes)
-		return;
-	for (long i = 0; i < k_visor_colours; ++i)
-	{
-		dword *const at = (dword *)(g_tag_instances[k_visor_tag].bytes + colours[i].offset);
-		if (*at == (silver ? colours[i].gold : colours[i].silver))
-			*at = silver ? colours[i].silver : colours[i].gold;
-	}
-	/* (and under the colours lies the Chief's gold picture: a plain grey one, the map's own, in its two places) */
-	enum : dword { k_visor_gold_picture = 0xf5c2138a, k_visor_plain = 0xe192001d };
-	static long const pictures[2] = { 0xe8, 0x384 };
-	for (long i = 0; i < 2; ++i)
-	{
-		dword *const at = (dword *)(g_tag_instances[k_visor_tag].bytes + pictures[i]);
-		if (*at == (silver ? k_visor_gold_picture : k_visor_plain))
-			*at = silver ? k_visor_plain : k_visor_gold_picture;
-	}
 }
 /* Whether others burn than when it was last asked */
 static bool trailer_lamps_change(point3f const *eye)
@@ -3137,7 +3134,6 @@ static long level_lamps_gather(s_fade_list_input *output, long count, long view)
 	stencil_level_give();
 	point3f const *eye = &g_render_view_storage.camera.position;
 	level_lamps_of_doors(eye);
-	trailer_visor(trailer_scene_plays());
 	level_lamps_find_walls(eye, tag);
 	c_entry_list const *clusters = g_visibility_camera_query.lists[_visibility_list_clusters];
 	long const now = (long)GetTickCount();
