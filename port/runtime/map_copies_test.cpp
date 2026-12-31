@@ -16,33 +16,28 @@
 #include "test_root.h"
 #include "host_waits.h"
 
-#ifdef __ELF__
-extern "C" int *__cdecl __errno_location(void);
-#else
-extern "C" int *__cdecl _errno(void);
-#endif
-
 /* the host's flush, counted, and made to fail when asked (the linker puts it
    in the runtime's way). The runtime calls it on two threads */
 static volatile LONG g_flushes, g_flushes_here, g_flushes_done; /* all, those on the game's own thread, successful simulated flushes */
 static volatile bool g_fail_flush;
-static volatile int g_flush_ms = -1; /* what a flush takes, in place of the host's own */
-static volatile bool g_flush_held;   /* and one beside the game that takes until this is taken back, */
-static volatile bool g_held_fails;   /* and then fails */
-static volatile LONG g_written, g_on_disk; /* megabytes: written, and written before a flush that is done began */
+static volatile int g_flush_ms = -1; /* milliseconds that a simulated flush takes; -1: the host's own flush runs */
+static volatile bool g_flush_held;   /* while set, a simulated flush on the runtime's thread does not end */
+static volatile bool g_held_fails;   /* the next simulated flush on that thread fails at its end, once */
+static volatile LONG g_written, g_on_disk; /* megabytes: those written, and of them those that a finished simulated flush covers */
 static DWORD g_game_thread;
 enum { HOST_FAILS = 5 }; /* EIO on both */
 #ifdef __ELF__
 #define HOST_WRITE(prefix) prefix##write
 #define HOST_FLUSH(prefix) prefix##fsync
-static void host_fails() { *__errno_location() = HOST_FAILS; }
+static void host_fails() { host_errno() = HOST_FAILS; }
 #else
 #define HOST_WRITE(prefix) prefix##_write
 #define HOST_FLUSH(prefix) prefix##_commit
 extern "C" unsigned long *__cdecl __doserrno(void);
+enum { HOST_BAD_DESCRIPTOR = 9 }; /* EBADF */
 static void host_fails()
 {
-	*_errno() = HOST_FAILS;
+	host_errno() = HOST_FAILS;
 	*__doserrno() = 0;
 }
 #endif
@@ -91,9 +86,9 @@ extern "C" int __cdecl HOST_FLUSH(__wrap_)(int file)
 #ifdef __ELF__
 	host_fails();
 #else
-	/* A flush denied by Windows comes back as a bad handle. */
-	*_errno() = 9;
-	*__doserrno() = 5;
+	/* The C library reports a bad descriptor when Windows denies the flush. */
+	host_errno() = HOST_BAD_DESCRIPTOR;
+	*__doserrno() = ERROR_ACCESS_DENIED;
 #endif
 	return -1;
 }
@@ -165,17 +160,8 @@ static DWORD WINAPI disk_goes_on(void *)
 	return 0;
 }
 
-static bool bytes_are(const char *bytes, long count, char value)
-{
-	while (count > 0 && *bytes == value)
-	{
-		bytes++;
-		count--;
-	}
-	return count == 0;
-}
-
-static bool sized(HANDLE file, DWORD length)
+/* Move the file pointer to the requested length and set the end there. */
+static bool set_file_length(HANDLE file, DWORD length)
 {
 	return SetFilePointer(file, (LONG)length, NULL, FILE_BEGIN) == length && SetEndOfFile(file);
 }
@@ -184,6 +170,8 @@ static bool sized(HANDLE file, DWORD length)
    cache_file_reads.cpp): its whole length first, then as many bytes as a map
    has, its header last. */
 enum { WHOLE = 0x5000000, MAP = 0x180000, HEADER = 0x800 };
+/* Allow a small extension on creation and one allocation trial on reopening (port_length_costs). */
+enum { NEW_COPY_LIMIT = 2 << 20, ALLOCATION_TRIAL = 1 << 20, REOPENED_COPY_LIMIT = HEADER + MAP + ALLOCATION_TRIAL };
 enum { MAP_SIGNATURE = 0x68656164, MAP_VERSION = 8 };
 static const char g_copy[] = "n:\\cache003.map";
 static char g_page[0x1000]; /* what is read back of it */
@@ -201,7 +189,10 @@ static bool page_at(HANDLE file, DWORD position, DWORD asked, DWORD count)
 	return SetFilePointer(file, (LONG)position, NULL, FILE_BEGIN) == position && ReadFile(file, g_page, asked, &done, NULL) && done == count;
 }
 
-/* on a disk that writes empty room out, as a stick does, only what was written goes to it */
+/* Check that the game sees the full length of a map copy without asking
+   the disk to allocate it all. A memory stick can write out the empty
+   space when a file grows. Check that unwritten bytes read as zeros,
+   reads stop at the end and the copy keeps its length when reopened. */
 static void copy_on_a_stick()
 {
 	static char piece[0x80000];
@@ -209,16 +200,17 @@ static void copy_on_a_stick()
 	DWORD count = 0;
 	g_longest_length = 0;
 	HANDLE file = open_unbuffered(g_copy);
-	bool good = GetFileSize(file, NULL) == 0 && sized(file, WHOLE) && GetFileSize(file, NULL) == WHOLE;
+	bool good = GetFileSize(file, NULL) == 0 && set_file_length(file, WHOLE) && GetFileSize(file, NULL) == WHOLE;
 	TEST_CHECK("SetEndOfFile", "a map's copy on a disk that writes empty room out: it has the length, and the disk is not given it",
-		good && g_longest_length <= 0x200000);
+		good && g_longest_length <= NEW_COPY_LIMIT);
 	test_fill(piece, 'm', sizeof(piece));
 	SetFilePointer(file, 0, NULL, FILE_BEGIN);
 	WriteFile(file, piece, HEADER, &count, NULL);
-	good = page_at(file, 0, 0x1000, 0x1000) && bytes_are(g_page, HEADER, 'm') && bytes_are(g_page + HEADER, 0x800, 0) &&
-		SetFilePointer(file, 0, NULL, FROM_CURRENT_POSITION) == 0x1000;
+	good = page_at(file, 0, sizeof(g_page), sizeof(g_page)) && test_bytes_equal(g_page, HEADER, 'm') &&
+		test_bytes_equal(g_page + HEADER, sizeof(g_page) - HEADER, 0) &&
+		SetFilePointer(file, 0, NULL, FROM_CURRENT_POSITION) == sizeof(g_page);
 	TEST_CHECK("ReadFile", "there, across what was written: zeros after it, and the position goes on", good);
-	good = page_at(file, WHOLE - 0x10, 0x20, 0x10) && bytes_are(g_page, 0x10, 0) && bytes_are(g_page + 0x10, 0x10, 'k') &&
+	good = page_at(file, WHOLE - 0x10, 0x20, 0x10) && test_bytes_equal(g_page, 0x10, 0) && test_bytes_equal(g_page + 0x10, 0x10, 'k') &&
 		ReadFile(file, g_page, 0x20, &count, NULL) && count == 0;
 	TEST_CHECK("ReadFile", "there, across the length the game gave: no more than that", good);
 	SetFilePointer(file, HEADER, NULL, FILE_BEGIN);
@@ -230,30 +222,32 @@ static void copy_on_a_stick()
 
 	g_longest_length = 0;
 	file = open_unbuffered(g_copy);
-	good = GetFileSize(file, NULL) == WHOLE && g_longest_length <= HEADER + MAP + 0x100000 && page_at(file, 0, HEADER, HEADER) &&
+	good = GetFileSize(file, NULL) == WHOLE && g_longest_length <= REOPENED_COPY_LIMIT && page_at(file, 0, HEADER, HEADER) &&
 		memcmp(g_page, header, sizeof(header[0])) == 0 && g_page[HEADER - 1] == 'm';
 	TEST_CHECK("GetFileSize", "such a copy at the next start: the whole length, and the map is in it", good);
 	CloseHandle(file);
 }
 
-/* the copy that the stick had, on another disk */
+/* Tests the length of a copy on a disk that does not write empty room out. It opens the file that copy_on_a_stick left
+   short: the game sees the whole length, and SetEndOfFile gives it to the disk. A Windows disk with too little room for
+   all copies is not given it. A copy that is shorter than its own map keeps its real length. Deletes the file at the end. */
 static void copy_on_any_other_disk()
 {
 	g_longest_length = 0;
 	HANDLE file = open_unbuffered(g_copy);
 	bool good = GetFileSize(file, NULL) == WHOLE && !g_longest_length;
 	TEST_CHECK("GetFileSize", "a short copy on any other disk, where a folder was moved to: the whole length too", good);
-	good = sized(file, WHOLE) && GetFileSize(file, NULL) == WHOLE && g_longest_length == WHOLE;
+	good = set_file_length(file, WHOLE) && GetFileSize(file, NULL) == WHOLE && g_longest_length == WHOLE;
 	TEST_CHECK("SetEndOfFile", "a map's copy on any other disk: it gets the whole length", good);
 #ifndef __ELF__
-	good = sized(file, HEADER + MAP);
+	good = set_file_length(file, HEADER + MAP);
 	g_little_room = true;
 	g_longest_length = 0;
-	good = good && sized(file, WHOLE) && GetFileSize(file, NULL) == WHOLE && !g_longest_length;
+	good = good && set_file_length(file, WHOLE) && GetFileSize(file, NULL) == WHOLE && !g_longest_length;
 	g_little_room = false;
 	TEST_CHECK("SetEndOfFile", "a Windows disk with too little room for all copies: it is not given the length", good);
 #endif
-	sized(file, HEADER);
+	set_file_length(file, HEADER);
 	CloseHandle(file);
 
 	file = open_unbuffered(g_copy);
@@ -273,7 +267,7 @@ static void copy_lengths()
 	g_fills_room = true;
 	HANDLE file = open_unbuffered("z:\\test\\other.bin");
 	g_longest_length = 0;
-	const bool good = sized(file, WHOLE / 16) && GetFileSize(file, NULL) == WHOLE / 16 && g_longest_length == WHOLE / 16;
+	const bool good = set_file_length(file, WHOLE / 16) && GetFileSize(file, NULL) == WHOLE / 16 && g_longest_length == WHOLE / 16;
 	TEST_CHECK("SetEndOfFile", "any other file on a disk that writes empty room out has its length on it", good);
 	CloseHandle(file);
 	DeleteFileA("z:\\test\\other.bin");
@@ -282,8 +276,9 @@ static void copy_lengths()
 
 /* ---- the way to the disk ---- */
 
-/* a map's copy: opened unbuffered, written 1 MB at a time and flushed at
-   its end. On the console the bytes are on the disk as they are written;
+/* a map's copy: opened unbuffered and flushed at its end. The test writes
+   1 MB at a time. The game writes up to 256 KB at a time by default.
+   On the console the bytes are on the disk as they are written;
    here a thread of the runtime's flushes them 4 MB and more at a time
    beside the game's, which reads the textures and sounds too. The write
    that begins a flush waits for its end where the disk is quick about it.
@@ -293,13 +288,16 @@ static void copy_lengths()
 
 /* Unbuffered map copies on three kinds of disk and an ordinary buffered file. */
 enum copy_case { QUICK, BUFFERED_FILE, SLOW, STOPPED, COPY_CASES };
-enum { BEGINS = 4, MOST = 32 }; /* megabytes: a flush's least, and a write's wait for its end */
-enum { WAITED = 500 };
+enum { FLUSH_START_MB = 4, MAX_PENDING_MB = 32 };
+/* A held flush covers the first batch. One more megabyte after this makes the writer wait. */
+enum { BEFORE_WAIT_MB = FLUSH_START_MB + MAX_PENDING_MB - 1 };
+enum { WRITE_WAIT_THRESHOLD_MS = 500 };
 
 struct copy_run
 {
-	int beside, here, last, left; /* flushes beside the game's thread, on it, at the game's own flush; megabytes behind the disk after that */
-	DWORD longest;                /* milliseconds of the longest write; one of WAITED waits for the disk */
+	int background_flushes, game_thread_flushes; /* during the writes */
+	int final_flushes, unflushed_mb; /* calls by the game at the end and data still pending afterwards */
+	DWORD longest;                /* longest write in milliseconds */
 	bool wrote;
 };
 static int g_begun_by_a_write, g_done_with_it; /* flushes on the quick disk; those that were done when the write returned */
@@ -316,11 +314,20 @@ static bool write_copy(HANDLE file, DWORD size)
 	return WriteFile(file, g_piece, size, &count, NULL) && count == size;
 }
 
-/* the megabytes of a copy, and the game's flush at its end */
+/* Write just enough of the copy to request a background flush. */
+static void start_flush(HANDLE file)
+{
+	for (int i = 0; i < FLUSH_START_MB; i++)
+		write_copy(file, sizeof(g_piece));
+}
+
+/* Writes a copy a megabyte at a time to the kind of disk or file that WHICH names, then flushes it as the game does at its
+   end. Puts the counts of flushes and the longest write into RUN. On the slow disk a flush takes 600 ms, so a write that
+   waits for a whole one is over WRITE_WAIT_THRESHOLD_MS. */
 static void fill_copy(HANDLE file, copy_case which, copy_run *run)
 {
 	/* (the held disk: up to the last write that may go on without it) */
-	const int pieces = which == STOPPED ? BEGINS + MOST - 1 : 30;
+	const int pieces = which == STOPPED ? BEFORE_WAIT_MB : 30;
 	g_flushes = g_flushes_here = g_flushes_done = g_written = g_on_disk = 0;
 	g_flush_ms = which == SLOW ? 600 : which == QUICK ? 20 : 0;
 	g_flush_held = which == STOPPED;
@@ -341,12 +348,12 @@ static void fill_copy(HANDLE file, copy_case which, copy_run *run)
 			g_done_with_it += g_flushes_done == g_flushes;
 		}
 	}
-	run->here = g_flushes_here;
-	run->beside = g_flushes - run->here;
+	run->game_thread_flushes = g_flushes_here;
+	run->background_flushes = g_flushes - run->game_thread_flushes;
 	g_flush_held = g_clock_set_back = false;
 	FlushFileBuffers(file);
-	run->last = g_flushes_here - run->here;
-	run->left = g_written - g_on_disk;
+	run->final_flushes = g_flushes_here - run->game_thread_flushes;
+	run->unflushed_mb = g_written - g_on_disk;
 	g_flush_ms = -1;
 }
 
@@ -354,30 +361,30 @@ static void fill_copy(HANDLE file, copy_case which, copy_run *run)
 static void failed_flush_on_the_way(HANDLE file)
 {
 	g_fail_flush = true;
-	for (int i = 0; i < BEGINS; i++)
-		write_copy(file, sizeof(g_piece));
+	start_flush(file);
 	bool failed = false;
 	for (int i = 0; i < 12000 && !failed; i++)
 	{
 		Sleep(5);
-		failed = !write_copy(file, 0x800);
+		failed = !write_copy(file, HEADER);
 	}
 	g_fail_flush = false;
 	FlushFileBuffers(file);
-	write_copy(file, 0x800);
+	write_copy(file, HEADER);
 	TEST_CHECK("WriteFile", "an unbuffered file: a flush on the way that fails makes a later write fail", failed);
 }
 
-/* the header that calls a map's copy whole comes after a flush the game does not ask the result of */
+/* Checks that a failed flush on an unbuffered file makes the next write
+   fail once. A buffered file accepts both writes. The game ignores the
+   flush result and then writes the header that marks the copy complete. */
 static void failed_flush_before_the_header(HANDLE file, copy_case which)
 {
 	g_fail_flush = true;
 	FlushFileBuffers(file);
 	g_fail_flush = false;
-	const bool first = write_copy(file, 0x800), second = write_copy(file, 0x800);
-	if (which == QUICK || which == BUFFERED_FILE)
-		TEST_CHECK("WriteFile", which == QUICK ? "an unbuffered file: after a flush that failed the next write fails, and the one after it does not"
-			: "any other file: a flush that failed fails no later write", first == (which == BUFFERED_FILE) && second);
+	const bool first = write_copy(file, HEADER), second = write_copy(file, HEADER);
+	TEST_CHECK("WriteFile", which == QUICK ? "an unbuffered file: after a flush that failed the next write fails, and the one after it does not"
+		: "any other file: a flush that failed fails no later write", first == (which == BUFFERED_FILE) && second);
 }
 
 static void copies_on_each_disk()
@@ -393,26 +400,31 @@ static void copies_on_each_disk()
 		fill_copy(file, which, &run);
 		/* (a busy PC may hold up one write in a copy: a runtime that waits does so in each) */
 		const bool slow_disk = which == SLOW || which == STOPPED;
-		for (int again = 0; again < 4 && slow_disk && run.wrote && run.longest >= WAITED; again++)
+		for (int again = 0; again < 4 && slow_disk && run.wrote && run.longest >= WRITE_WAIT_THRESHOLD_MS; again++)
 			fill_copy(file, which, &run);
 		wrote = wrote && run.wrote;
 		if (which == QUICK)
 			failed_flush_on_the_way(file);
-		failed_flush_before_the_header(file, which);
+		if (which == QUICK || which == BUFFERED_FILE)
+			failed_flush_before_the_header(file, which);
 		CloseHandle(file);
 		TEST_CHECK("DeleteFileA", "the file of a copy, closed right after its last flush", DeleteFileA("z:\\test\\copy.bin"));
 	}
 	const copy_run &quick = runs[QUICK], &buffered = runs[BUFFERED_FILE], &slow = runs[SLOW], &stopped = runs[STOPPED];
 	printf("     30 MB: %d flushes beside the game on a quick disk, %d on a slow one; the longest write %lu, %lu and %lu ms on one that is held up\n",
-		quick.beside, slow.beside, quick.longest, slow.longest, stopped.longest);
+		quick.background_flushes, slow.background_flushes, quick.longest, slow.longest, stopped.longest);
 	TEST_CHECK("WriteFile", "30 MB into an unbuffered file: flushed on the way, and never by the thread that writes",
-		wrote && quick.beside >= 5 && slow.beside >= 1 && stopped.beside == 1 && !quick.here && !slow.here && !stopped.here);
+		wrote && quick.background_flushes >= 5 && slow.background_flushes >= 1 && stopped.background_flushes == 1 &&
+			!quick.game_thread_flushes && !slow.game_thread_flushes && !stopped.game_thread_flushes);
 	/* (more than half: a busy PC may make a quick flush a slow one) */
 	TEST_CHECK("WriteFile", "a quick disk: the write that begins a flush returns when that is done", g_begun_by_a_write >= 5 && 2 * g_done_with_it > g_begun_by_a_write);
-	TEST_CHECK("WriteFile", "no write waits for a slow disk's flush, also when the calendar's clock is set back, nor for one that never ends", slow.longest < WAITED && stopped.longest < WAITED);
-	TEST_CHECK("FlushFileBuffers", "the game's own flush: once more, and nothing is behind the disk after it",
-		quick.last == 1 && slow.last == 1 && stopped.last == 1 && !quick.left && !slow.left && !stopped.left);
-	TEST_CHECK("WriteFile", "30 MB into any other file: flushed when the game asks alone", buffered.beside + buffered.here == 0 && buffered.last == 1);
+	TEST_CHECK("WriteFile", "no write waits for a slow disk's flush, also when the calendar's clock is set back, nor for one that never ends",
+		slow.longest < WRITE_WAIT_THRESHOLD_MS && stopped.longest < WRITE_WAIT_THRESHOLD_MS);
+	TEST_CHECK("FlushFileBuffers", "no writes remain pending after the game flushes",
+		quick.final_flushes == 1 && slow.final_flushes == 1 && stopped.final_flushes == 1 &&
+			!quick.unflushed_mb && !slow.unflushed_mb && !stopped.unflushed_mb);
+	TEST_CHECK("WriteFile", "30 MB into any other file: flushed when the game asks alone",
+		buffered.background_flushes + buffered.game_thread_flushes == 0 && buffered.final_flushes == 1);
 }
 
 /* 31 MB ahead of a disk that is held up: the next write waits for it */
@@ -422,7 +434,7 @@ static void copy_ahead_of_its_disk()
 	bool wrote = true;
 	g_flush_ms = 0;
 	g_flush_held = true;
-	for (int i = 0; i < BEGINS + MOST - 1; i++)
+	for (int i = 0; i < BEFORE_WAIT_MB; i++)
 		wrote = write_copy(file, sizeof(g_piece)) && wrote;
 	const DWORD begun = GetTickCount();
 	HANDLE disk = CreateThread(NULL, 0, disk_goes_on, NULL, 0, NULL);
@@ -436,15 +448,17 @@ static void copy_ahead_of_its_disk()
 	DeleteFileA("z:\\test\\copy.bin");
 }
 
-/* the game's flush comes while one runs beside it that will fail */
+/* Check how the game learns of a failed background flush when it calls
+   FlushFileBuffers while that flush is still running. If a map write
+   fails first, the later flush failure costs no further writes. Both
+   header writes succeed. Otherwise only the first header write fails. */
 static void flush_beside_a_failing_one(bool write_fails)
 {
 	HANDLE file = open_copy(FILE_FLAG_NO_BUFFERING);
 	g_flushes = 0;
 	g_flush_ms = 0;
 	g_flush_held = g_held_fails = true;
-	for (int i = 0; i < BEGINS; i++)
-		write_copy(file, sizeof(g_piece));
+	start_flush(file);
 	for (int i = 0; i < 1000 && !g_flushes; i++)
 		Sleep(1);
 	if (write_fails)
@@ -456,7 +470,7 @@ static void flush_beside_a_failing_one(bool write_fails)
 	}
 	HANDLE disk = CreateThread(NULL, 0, disk_goes_on, NULL, 0, NULL);
 	FlushFileBuffers(file);
-	const bool header = write_copy(file, 0x800), again = write_copy(file, 0x800);
+	const bool header = write_copy(file, HEADER), again = write_copy(file, HEADER);
 	if (write_fails)
 		TEST_CHECK("WriteFile", "a late failure of the same copy does not cost another try", header && again);
 	else
@@ -479,8 +493,7 @@ static DWORD WINAPI write_a_copy_that_flushes(void *file)
 {
 	const DWORD begun = GetTickCount();
 	g_file_work_begun = true;
-	for (int i = 0; i < BEGINS; i++)
-		write_copy((HANDLE)file, sizeof(g_piece));
+	start_flush((HANDLE)file);
 	g_flush_left = g_flushes == 1 && !g_flushes_done;
 	g_write_ms = GetTickCount() - begun;
 	g_file_work_done = true;
@@ -550,18 +563,27 @@ static int waited_for(DWORD (WINAPI *work)(void *), HANDLE file, bool *whole)
 	return most;
 }
 
-/* whether the runtime counts it as KIND; a busy PC may stop either thread for long in the middle, so with some tries. A
-   flush that an earlier one left has to be over, or the next begins none to wait for */
+/* Returns true if kind gets the most recorded wait time on any attempt.
+   Sets *whole if that attempt was also counted as described in waited_for.
+   Try up to ten times because a busy PC can delay either thread. A wait
+   that is really counted twice or in part fails every time.
+   Finish any earlier flush before each attempt so the next write
+   can start a flush of its own to wait for. */
 static bool waited_for_kind(DWORD (WINAPI *work)(void *), HANDLE file, int kind, bool *whole)
 {
+	bool right_kind = false;
 	for (int i = 0; i < 10; i++)
 	{
 		if (file)
 			FlushFileBuffers(file);
-		if (waited_for(work, file, whole) == kind)
+		if (waited_for(work, file, whole) != kind)
+			continue;
+		right_kind = true;
+		if (*whole)
 			return true;
 	}
-	return false;
+	*whole = false;
+	return right_kind;
 }
 
 static void game_waits()
@@ -569,12 +591,12 @@ static void game_waits()
 	bool whole[4];
 	port_game_waits before, after;
 	HANDLE checkpoint = test_open("n:\\savegame1.bin", GENERIC_READ | GENERIC_WRITE, OPEN_ALWAYS);
-	HANDLE copy = test_open("z:\\cache001.map", GENERIC_READ | GENERIC_WRITE, OPEN_ALWAYS, FILE_FLAG_NO_BUFFERING);
+	HANDLE copy = open_unbuffered("z:\\cache001.map");
 	write_copy(checkpoint, sizeof(g_piece));
 	port_host_game_waits(&before);
 	TEST_CHECK("SwitchToThread", "a wait for the checkpoint is counted as one", waited_for_kind(read_for_a_while, checkpoint, PORT_WORK_CHECKPOINT, &whole[0]));
 	g_flush_ms = 100;
-	TEST_CHECK("SwitchToThread", "a wait behind a map's copy that goes to the disk", waited_for_kind(write_a_copy_that_flushes, copy, PORT_WORK_COPY, &whole[1]));
+	TEST_CHECK("SwitchToThread", "waiting for a map copy to reach disk", waited_for_kind(write_a_copy_that_flushes, copy, PORT_WORK_COPY, &whole[1]));
 	g_flush_ms = -1;
 	TEST_CHECK("SwitchToThread", "a wait for a map's data", waited_for_kind(read_for_a_while, copy, PORT_WORK_LEVEL, &whole[2]));
 	TEST_CHECK("SwitchToThread", "a wait with no file in anybody's hand", waited_for_kind(no_file_work, NULL, PORT_WORK_NONE, &whole[3]));
@@ -587,7 +609,7 @@ static void game_waits()
 	/* (Windows counts a thread's time in steps of 16 ms: one too many for each of the five waits) */
 	TEST_CHECK("port_host_game_waits", "the processor time of the waits is no longer than they are",
 		after.own_ns - before.own_ns <= total_ns + 80000000);
-	/* two calls with work between them are no wait */
+	/* Two calls with work between them are no wait. The work here is four sleeps of 20 ms, 80000000 ns together. */
 	before = after;
 	const DWORD begun = GetTickCount();
 	for (int i = 0; i < 4; i++)
@@ -607,42 +629,48 @@ static void game_waits()
 }
 
 /* the longest that a write waits for the flush it began, in milliseconds (map_copies.c, PORT_FLUSH_WAIT_MS) */
-enum { MOST_WAIT = 150 };
+enum { FLUSH_WAIT_LIMIT_MS = 150 };
+enum { TEST_FLUSH_MS = 60, MIN_WAITED_MS = TEST_FLUSH_MS - 5, NEAR_LIMIT_FLUSH_MS = FLUSH_WAIT_LIMIT_MS - 10 };
 
-/* a map's copy waits for its flush, and the game for the file thread: the game goes first */
+/* Checks that a map write stops waiting for its background flush when
+   the game waits for the file thread. The game's final flush still waits
+   for that flush to finish. The next write waits normally again. */
 static void copy_gives_way_to_the_game()
 {
-	HANDLE copy = test_open("z:\\cache001.map", GENERIC_READ | GENERIC_WRITE, OPEN_ALWAYS, FILE_FLAG_NO_BUFFERING);
+	HANDLE copy = open_unbuffered("z:\\cache001.map");
 	bool whole;
 	DWORD alone;
 	/* nobody waits: the write that begins the flush stays for it */
 	g_flushes_done = g_flushes = 0;
-	g_flush_ms = 60;
+	g_flush_ms = TEST_FLUSH_MS;
 	DWORD begun = GetTickCount();
 	write_a_copy_that_flushes(copy);
 	alone = GetTickCount() - begun;
-	/* the game waits, on a disk that takes almost as long as a write waits at most. One that comes back sooner than
-	   either has gone on for the game. (A busy PC may hold it up for longer than that: with many tries) */
+	/* Check that the write returns while its flush is still running and
+	   before the normal wait limit. The game is waiting for the file
+	   thread. The flush takes just under that limit. Retry because a busy
+	   PC can delay the write past the limit. */
 	bool went_on = false;
 	for (int i = 0; i < 60 && !went_on; i++)
 	{
 		FlushFileBuffers(copy);
 		g_flushes_done = g_flushes = 0;
-		g_flush_ms = MOST_WAIT - 10;
+		g_flush_ms = NEAR_LIMIT_FLUSH_MS;
 		waited_for(write_a_copy_that_flushes, copy, &whole);
-		went_on = g_flush_left && g_write_ms < MOST_WAIT;
+		went_on = g_flush_left && g_write_ms < FLUSH_WAIT_LIMIT_MS;
 	}
-	printf("     a write that begins a flush of 60 ms: %lu ms; one of %d ms with the game waiting: %lu ms\n", alone, MOST_WAIT - 10, g_write_ms);
-	TEST_CHECK("WriteFile", "the write that begins a flush waits for it while the game does not wait", alone >= 55);
+	printf("     a write that begins a flush of %d ms: %lu ms; one of %d ms with the game waiting: %lu ms\n",
+		TEST_FLUSH_MS, alone, NEAR_LIMIT_FLUSH_MS, g_write_ms);
+	TEST_CHECK("WriteFile", "the write that begins a flush waits for it while the game does not wait", alone >= MIN_WAITED_MS);
 	TEST_CHECK("WriteFile", "and goes on without it when the game stands and waits", went_on);
 	/* the flush runs to its end, and the game's own waits for all of it */
 	FlushFileBuffers(copy);
 	TEST_CHECK("FlushFileBuffers", "the flush that was left goes to its end, and the last one waits for it", g_flushes_done == g_flushes && g_flushes == 2);
 	/* no slow disk for that: the next write waits again */
-	g_flush_ms = 60;
+	g_flush_ms = TEST_FLUSH_MS;
 	begun = GetTickCount();
 	write_a_copy_that_flushes(copy);
-	TEST_CHECK("WriteFile", "after a flush left for the game the next one is waited for", GetTickCount() - begun >= 55);
+	TEST_CHECK("WriteFile", "after a flush left for the game the next one is waited for", GetTickCount() - begun >= MIN_WAITED_MS);
 	g_flush_ms = -1;
 	FlushFileBuffers(copy);
 	CloseHandle(copy);

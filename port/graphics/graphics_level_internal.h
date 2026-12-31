@@ -7,12 +7,17 @@
 
 #include "graphics_pixel.h"
 
-/* Pointers to the game's tags, light map, level structure, scenario and
-   render globals. graphics_level.c supplies weak null definitions under
-   the game's Microsoft symbol names. Matching game definitions replace
-   them. Without a match the pointers stay null and shapes are made at
-   draw time. See port/runtime/gamepad_script.c for why these symbols
-   need weak definitions. */
+/* These pointers let the port find a loaded level and its textures.
+   graphics_level.c supplies weak null definitions under the game's
+   Microsoft symbol names. Matching game definitions replace them.
+   An unmatched pointer stays null.
+
+   port_level_arrived needs the tags, level structure and scenario.
+   Without any one of them, the port cannot prepare shapes from the
+   level before drawing. The light map and render globals supply
+   textures. A missing light map can use a bitmap from the render globals.
+   See port/runtime/gamepad_script_levels.h for why these symbols need weak
+   definitions. */
 extern volatile port_game_address port_level_tags __asm__("?g_tag_instances@@3PAUs_tag_instance@@A");
 extern volatile port_game_address port_level_lightmap __asm__("?g_level_baked_lighting@@3PAUs_lightmap_tag_view@@A");
 extern volatile port_game_address port_level_structure __asm__("?g_loaded_level_section@@3PAUs_structure_bsp_tag@@A");
@@ -27,7 +32,6 @@ extern volatile port_game_address port_level_globals __asm__("?g_render_globals_
 /* the bytes at an address of the game's, or NULL where they do not all lie in its memory */
 unsigned char const *port_level_at(DWORD address, DWORD bytes);
 DWORD port_level_dword(unsigned char const *at);
-unsigned port_level_word(unsigned char const *at);
 
 /* a table: how many, and where (the game keeps the two together) */
 struct port_level_table
@@ -58,8 +62,13 @@ void port_level_header_linear(DWORD format, int powers, DWORD *header, DWORD *si
    Return 0 if unavailable, 1 on success or 2 if reducing the bitmap
    can leave a single mip level and require another shape. */
 int port_level_bitmap(DWORD tag, DWORD index, DWORD *header, DWORD *size);
-/* First of the first 256 bitmaps in a different channel precision group,
-   or PORT_LEVEL_NONE if none is found. */
+/* Searches the first 256 bitmaps in the tag and returns the index of
+   the first one whose channel precision differs from that of the
+   bitmap at index. The reference bitmap can be anywhere in the tag.
+   Returns PORT_LEVEL_NONE if the search finds no match or the
+   reference bitmap is unavailable. The formats 5-6-5, 1-5-5-5 and
+   4-4-4-4 each form a separate precision group. All other formats
+   share one group. */
 DWORD port_level_other(DWORD tag, DWORD index);
 /* Builds a texture header for bitmap index using the handle at byte
    offset at in the render globals. Returns 1 if the header is available
@@ -81,6 +90,7 @@ enum
 #define PORT_LEVEL_BIT(way) (1u << (way))
 
 /* Build the header for an engine-supplied texture in the requested variant.
+   mode is the texture's number in e_engine_texture (shader_pass_records.h).
    Return 0 for no header, 1 for a texture or 2 for a render target that
    the caller must mark in the pass's surfaces mask. */
 int port_level_own(int mode, int way, DWORD *header, DWORD *size);
@@ -92,13 +102,14 @@ int port_level_own(int mode, int way, DWORD *header, DWORD *size);
 struct port_level_trail
 {
 	DWORD format, size;                  /* the texture's header */
-	/* twice selects the bright core. Bits 0 and 1 of clamped select u and v. */
-	unsigned char blend, twice, clamped, nearest;
+	/* Bits 0 and 1 of clamped stand for u and v. */
+	unsigned char blend, bright_core, clamped, nearest;
 };
 extern struct port_level_trail port_level_trails[PORT_LEVEL_TRAILS];
 extern int port_level_trail_count;
-/* Read a trail tag at game address data and keep each distinct combination
-   of texture header, blend, shader and sampler settings once. */
+/* Read a trail tag at game address data and keep distinct combinations
+   of texture header, blend, shader and sampler settings for textured trails
+   with supported blends. Try bitmap 0 and at most one other precision group. */
 void port_level_trail_keep(DWORD data);
 /* Set the device state for this trail. The caller supplies one temporary
    texture header per stage and restores the device state afterwards. */

@@ -9,9 +9,8 @@ from saves import harm, saves_in
 # Saves kept from one run to the next: a script's --saves NAME gives its run the two drives the game keeps saves on (u:
 # and t:) in build/menus/saves/NAME (build/menus/windows/saves/NAME-windows for Windows). --saves-new NAME begins
 # with them empty. So a path that changes settings is followed by one that starts the game again on what it saved.
-# --saves-harm KIND beside --saves NAME: the run gets a copy of them in NAME-KIND, with the save in the last folder by
-# name damaged (saves.py's HARMS). --saves-given NAME: no path makes the saves in NAME, a player's own or port/play's
-# (its --keep-saves) were laid there; both programs' runs get a fresh copy of them, in NAME-given.
+# --saves-harm KIND beside --saves NAME gives the run a copy in NAME-KIND. KIND selects what happens to the save
+# whose folder sorts last by name (HARMS in saves.py). "twin" makes a second intact copy. Other kinds damage the save.
 SAVES = "saves"
 SAVES_DRIVES = ("u", "t")
 # The saves on the run's writable drives: port/runtime keeps each save (a profile, a game variant) in a folder of its
@@ -52,29 +51,18 @@ def saves_at(saves, second):
 
 
 def saves_folder(own, program="", out=None):
-    """The folder of a script's kept saves (its settings OWN), or None, with the tables in OUT; each PROGRAM keeps its
-    own, so that both can play the paths at once."""
-    name = (own.get("--saves") or own.get("--saves-new") or own.get("--saves-given") or [None])[-1]
-    harm = "-" + own["--saves-harm"][-1] if "--saves-harm" in own else "-given" if "--saves-given" in own else ""
+    """Return the folder of a script's kept saves, or None if its settings OWN name none.
+    OUT is the folder of the tables, MENUS_OUT by default. PROGRAM is the ending of the folder's name: "" for the
+    Linux program, "-windows" for the Windows one. Each keeps its own saves, so that both can play the paths at once."""
+    name = (own.get("--saves") or own.get("--saves-new") or [None])[-1]
+    harm = "-" + own["--saves-harm"][-1] if "--saves-harm" in own else ""
     return name and os.path.join(out or MENUS_OUT, SAVES, name + harm + program)
 
 
-def given_saves(own, out=None):
-    """The folder of the saves a script's --saves-given names, or None while nobody has laid any there."""
-    folder = saves_folder({"--saves": own["--saves-given"]}, "", out)
-    return folder if os.path.isdir(os.path.join(folder, SAVES_DRIVES[0])) and saves_in(folder) else None
-
-
 def ready_saves(own, folder, program="", out=None):
-    """Prepare FOLDER for the run, deleting it first for --saves-new, --saves-harm and --saves-given: empty for the
-    first, a damaged copy for the second, a fresh copy for the third, else as it was left."""
-    if "--saves-given" in own:
-        source = given_saves(own, out)
-        if source is None:
-            raise SystemExit("menus/run.py: no saves in %s: copy the u and t folders of kept saves there (port/play's "
-                             "--keep-saves makes them)" % saves_folder({"--saves": own["--saves-given"]}, "", out))
-        shutil.rmtree(folder, ignore_errors=True)
-        shutil.copytree(source, folder)
+    """Prepare FOLDER for the run. Delete it first for --saves-new and --saves-harm.
+    Start empty for --saves-new. For --saves-harm, copy the saves and apply the requested change.
+    Otherwise keep the saves as the last run leaves them."""
     if "--saves-new" in own or "--saves-harm" in own:
         shutil.rmtree(folder, ignore_errors=True)
     if "--saves-harm" in own:
@@ -87,5 +75,6 @@ def ready_saves(own, folder, program="", out=None):
 
 
 def saves_env(folder, named=os.path.abspath):
-    """The settings that put the saves' drives in FOLDER, NAMED as the program names a host path."""
+    """Return the environment settings, as NAME=value words, that put the saves' drives in FOLDER.
+    NAMED is a function that turns a host path into the path that the program uses for it."""
     return ["HALO2_PORT_DRIVE_%s=%s" % (letter.upper(), named(os.path.join(folder, letter))) for letter in SAVES_DRIVES]

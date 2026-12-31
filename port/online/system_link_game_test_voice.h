@@ -1,10 +1,14 @@
 /* port: This file tests voice in the system link lobby and supplies the calls
    and counts shared by the voice tests. Start with voice_in_the_lobby for
    numbered frames from every headset, or speak_in_the_lobby for a sound file
-   that the host speaks. The turns in the map are in system_link_game_test_voice_map.h.
-   full_house_test.cpp includes both files too. */
+   that the host speaks. See system_link_game_test_voice_mail.h for the host's
+   recording and system_link_game_test_voice_map.h for the turns in the map.
+   full_house_test.cpp has its own lobby test and shares some map helpers. */
 #ifndef PORT_ONLINE_SYSTEM_LINK_GAME_TEST_VOICE_H
 #define PORT_ONLINE_SYSTEM_LINK_GAME_TEST_VOICE_H
+
+#include "network_voice.h"
+#include "voice_heard_test.h"
 
 /* ---- the talk with the scripted headset (PORT_TEST_VOICE 1) ----
    Every copy has the scripted headset on its first port (PORT_ONLINE_HEADSET 0,
@@ -15,18 +19,22 @@
    (voice_send_local_chat_data 0x53a20), its network carries them with its
    packets (network_observer_channel_write_voice 0x765c0, voice_receive_packet
    0x54810), and the far end's game gives them to its own engine
-   (voice_update_remote_talker 0x54410, voice_xhv_submit_packet 0x553b0).
+   (voice_submit_incoming_packet 0x53890, voice_xhv_submit_packet 0x553b0).
 
-   In the lobby, once the host's game counts every member as connected, all copies
-   talk at once for VOICE_LOBBY_TALK and listen for VOICE_LOBBY_LISTEN more. The
+   In the lobby, each copy waits for all players and connections. The host waits
+   for the clients to report ready and gives the signal. All copies talk at once
+   for VOICE_LOBBY_TALK and listen for VOICE_LOBBY_LISTEN more. The
    frames that the host relays can come out of order, and the engine must put
    them back. Then the host records and plays a voice message
    (voice_mail_on_the_host).
 
    In the map the players take turns of VOICE_TURN, in the order of their slots,
    by the game's tick count, so on every copy alike. The turn's player talks from
-   VOICE_TALK_FROM to VOICE_TALK_TO. In a map the voice goes by distance: the
-   talker's copy sends it to the players within voice_reach. In a game without
+   VOICE_TALK_FROM to VOICE_TALK_TO. A live talker's ordinary speech goes to
+   players within voice_reach. Voice counts a player as alive through the
+   first second after death and while it has no previous unit. A talker
+   that voice counts as dead reaches only listeners it counts as dead on
+   the same side, at any distance. In a game without
    gamepad actions, the gamepads rest after the walk. The first round gives
    each player one turn where the players already stand. At the start of each
    turn in the second round, the host tries to put the listeners VOICE_EDGE
@@ -36,41 +44,40 @@
    For ordinary speech between players who have not muted each other, a listener
    who stays inside must hear the talker. One who stays outside must hear nothing.
 
-   By radio (PORT_TEST_RADIO 1, a game of teams) the talker of a round outside
-   holds the white button while it talks, and VOICE_RADIO_AROUND before and
-   after. The game then sends its voice to its whole team, however far away, and
-   to nobody else (voice_observer_update_talk_button 0x57620,
-   voice_observer_update_local_talkers 0x57360). Whom the game counts as one team
-   it says itself (voice_players_on_same_side 0x57270). Everybody starts on the
+   In a team game with PORT_TEST_RADIO 1, the talker holds the white button
+   during speech in each outside round and for VOICE_RADIO_AROUND before
+   and after. Beyond ordinary voice range, teammates must hear the talker
+   unless either player has muted the other. Other teams must hear nothing
+   (voice_observer_update_talk_button
+   0x57620, voice_observer_update_local_talkers 0x57360). The test counts
+   nearby listeners under the ordinary voice rule. The game tells the test
+   which players share a team (voice_players_on_same_side 0x57270). Everybody starts on the
    first team, so with three machines or more the last client takes the second
    once the session has teams (radio_other_team). The lobby stops the countdown
    when there are more teams than the map's entry in the level tables takes, so
    the map comes from those tables. */
 
-bool voice_player_is_speaking(long player);
-bool voice_players_on_same_side(long player, long other);
-dword voice_get_local_player_mask(void);
 dword voice_get_player_mask(void);
 long voice_get_connected_members(void);
 
-enum	/* milliseconds, but for the number of turns */
+enum	/* milliseconds, but for the frame rate and the number of turns */
 {
 	/* Both deadlines run from the start of the lobby wait. */
 	VOICE_LOCAL_READY_MS = 10000,
 	VOICE_LOBBY_READY_MS = 30000,
 	VOICE_LOBBY_TALK = 4000,
 	VOICE_LOBBY_LISTEN = 1500,
+	VOICE_QUIET_AFTER = 1000,	/* from the end of speech until the game must show the talker as quiet */
 	VOICE_TURN = 8000,
 	VOICE_TALK_FROM = 1000,
 	VOICE_TALK_TO = 5000,
+	VOICE_MAP_TALK = VOICE_TALK_TO - VOICE_TALK_FROM,
+	VOICE_LEAST_FRAME_RATE = 20,	/* the game's frames a second while somebody talks, for a turn that can be judged */
 	VOICE_TURNS = 24,		/* the turns that are judged, and no later ones */
 	VOICE_RADIO_AROUND = 300	/* the white button goes down this long before a talk, and up after */
 };
 static const real VOICE_EDGE = 1.0f;	/* how far inside or outside a talker's reach a listener is put */
 static const real VOICE_MARGIN = 0.25f;	/* and who is nearer to its edge than this is neither */
-/* how far a place must be from every other player but the talker and from every place given
-   before it in the same turn, or two listeners stand in one spot */
-static const real VOICE_APART = 2.0f;
 
 static bool voice_asked;
 static bool voice_radio;	/* PORT_TEST_RADIO */
@@ -87,7 +94,7 @@ static bool radio_alone(void)
    range (8 without the hud globals) and 1.5 */
 static real voice_reach(void)
 {
-	return (g_hud_tag_settings ? g_hud_tag_settings->motion_sensor_range : 8.0f) + 1.5f;
+	return (g_hud_tag_settings ? g_hud_tag_settings->motion_sensor_range : k_default_voice_range) + k_voice_range_margin;
 }
 
 /* the headset's counts at one moment, from which a talk is counted: the frames it
@@ -106,7 +113,7 @@ static void voice_mark(s_voice_mark *mark)
 		/* the frames that a talker's game did not send to this copy until now
 		   are not lost ones */
 		port_voice_heard_anew((unsigned int)i);
-		port_voice_heard_from((unsigned int)i, &mark->heard[i]);
+		mark->heard[i] = voice_heard_now(i);
 	}
 }
 
@@ -125,9 +132,7 @@ struct s_voice_heard
 
 static void voice_since(const s_voice_mark *mark, long talker, s_voice_heard *heard)
 {
-	port_voice_heard now;
-	memset(&now, 0, sizeof(now));
-	port_voice_heard_from((unsigned int)talker, &now);
+	const port_voice_heard now = voice_heard_now(talker);
 	const port_voice_heard *then = &mark->heard[talker];
 	heard->frames = now.frames - then->frames;
 	heard->lost = now.lost - then->lost;
@@ -142,6 +147,15 @@ static void voice_since(const s_voice_mark *mark, long talker, s_voice_heard *he
 		heard->lost -= heard->swapped;
 }
 
+/* Builds the name the host waits for in a 48-byte buffer. Client 1 has no suffix. */
+static void client_event_file(char *name, long client, const char *event)
+{
+	if (client == 1)
+		sprintf(name, "client-%s", event);
+	else
+		sprintf(name, "client%ld-%s", client, event);
+}
+
 /* the copies wait for each other in the lobby before they talk: each client says
    that it is ready with the file "NAME-voice-ready", and the host says when, with
    the file "voice-lobby" */
@@ -149,9 +163,9 @@ static void voice_wait_in_the_lobby(const char *directory)
 {
 	bool hosting = this_is_the_host();
 	/* first until its own game has every member's player, its own too, and counts
-	   every member as connected. Until then the game sends its voice to nobody
-	   (voice_routing_build_route 0x565c0), and on a slow or lossy link it learns
-	   of the others late */
+	   every member as connected. The game can send voice to reachable members
+	   before then (voice_routing_build_route 0x565c0). On a slow or lossy link
+	   it learns of the others late */
 	dword everyone = (1 << members_expected) - 1;
 	unsigned int waited = port_link_test_milliseconds();
 	while (((voice_get_player_mask() & everyone) != everyone || !voice_get_local_player_mask() ||
@@ -173,11 +187,8 @@ static void voice_wait_in_the_lobby(const char *directory)
 		bool ready = true;
 		for (long k = 1; k < members_expected; k++)
 		{
-			char name[32];
-			if (k == 1)
-				strcpy(name, "client-voice-ready");
-			else
-				sprintf(name, "client%ld-voice-ready", k);
+			char name[48];
+			client_event_file(name, k, "voice-ready");
 			while (!file_there(directory, numbered(name)) && port_link_test_milliseconds() - waited < VOICE_LOBBY_READY_MS)
 			{
 				frame();
@@ -209,11 +220,11 @@ static void voice_wait_in_the_lobby(const char *directory)
 
    A client with PORT_TEST_SPEAKERS has no headset, and its game plays the
    talker on the speakers, which are port 4 of the engine
-   (voice_player_settings_update_passive 0x57960, voice_route_apply_port_state
+   (voice_player_settings_update_passive 0x57960, voice_route_apply_port_output
    0x57d60, voice_talker_apply_routes 0x57eb0). So the copy must see the talker
    on there, the talk must be fed to the sound device's voice source
-   (port_voice_speakers_fed), and by the end of the listen the device's mixer must
-   have taken all of it (port_voice_speakers_held 0). The script compares the
+   (port_voice_speakers_fed), and by the end of the listen the voice source must
+   hold no samples (port_voice_speakers_held 0). The script compares the
    copy's whole sound output with the file as well. */
 static long speak_milliseconds;
 static bool speakers_asked;
@@ -232,6 +243,15 @@ struct s_speak_look
 	long on_frames[SAMPLED_PLAYERS];
 	unsigned int held_most[SAMPLED_PLAYERS];
 };
+
+/* Counts one player's frames on the speakers and keeps the largest sample queue seen. */
+static void observe_speakers(long player, long &on_frames, unsigned int &held_most)
+{
+	unsigned int held = port_voice_speakers_held((unsigned int)player);
+	on_frames += port_voice_speakers_on((unsigned int)player) != 0;
+	if (held > held_most)
+		held_most = held;
+}
 
 /* the host speaks its file, and every copy goes on for VOICE_LOBBY_LISTEN after the talk */
 static void speak_and_look(bool hosting, s_speak_look *look)
@@ -254,26 +274,25 @@ static void speak_and_look(bool hosting, s_speak_look *look)
 		look->frames++;
 		for (long i = 0; !hosting && i < SAMPLED_PLAYERS; i++)
 		{
-			unsigned int held = port_voice_speakers_held((unsigned int)i);
+			observe_speakers(i, look->on_frames[i], look->held_most[i]);
 			if (others >> i & 1 && voice_player_is_speaking(i))
 			{
 				look->marked++;
 				look->talker = i;
 			}
-			look->on_frames[i] += port_voice_speakers_on((unsigned int)i) != 0;
-			if (held > look->held_most[i])
-				look->held_most[i] = held;
 		}
 	}
 	port_voice_talk(0, 0);	/* also when one long frame went over the whole listen: the talk in the map begins the file anew */
 }
 
-/* Reports how the client plays the talk through its speakers. The engine
-   receives got frames. If speakers is true, checks that the game routes the
-   talk to the speakers, feeds every frame to the sound device and finishes
-   playback. A client with a headset plays nothing on the speakers and only
-   reports the counts. */
-static void speak_on_the_speakers(const s_speak_look *look, unsigned int got, bool speakers)
+/* Reports how the client plays the talk through its speakers. look must name a
+   talker. got is how many frames of the talk this copy heard. speakers says
+   that the client has no headset. Then the function also checks that the game
+   routes the talk to the speakers and feeds at least got frames to the sound
+   device. It checks that the queue holds samples and ends empty.
+   A client with a headset plays nothing on the speakers and
+   only reports the counts. */
+static void check_speakers_played_talk(const s_speak_look *look, unsigned int got, bool speakers)
 {
 	long talker = look->talker;
 	unsigned int fed = port_voice_speakers_fed((unsigned int)talker) - look->fed_before[talker];
@@ -294,10 +313,7 @@ static void speak_on_the_speakers(const s_speak_look *look, unsigned int got, bo
 /* a client: what it heard of the host */
 static void speak_was_heard(const s_speak_look *look, bool speakers)
 {
-	port_voice_heard heard;
-	memset(&heard, 0, sizeof(heard));
-	if (look->talker != NONE)
-		port_voice_heard_from((unsigned int)look->talker, &heard);
+	const port_voice_heard heard = voice_heard_now(look->talker);
 	speak_lobby_talker = look->talker;
 	/* a copy with no headset counts the talk's frames as unknown ones, since
 	   they are not the scripted headset's (port_voice_hear) */
@@ -306,7 +322,15 @@ static void speak_was_heard(const s_speak_look *look, bool speakers)
 		speakers ? "engine" : "earpiece", got, look->talker, heard.lost, look->marked, look->frames);
 	check(look->talker != NONE && got > 0, "voice: this copy hears the host speak, and its game takes it as talking");
 	if (look->talker != NONE)
-		speak_on_the_speakers(look, got, speakers);
+		check_speakers_played_talk(look, got, speakers);
+}
+
+/* Checks that the voice engine is running and port 0 has the expected headset state. */
+static void check_lobby_headset(bool present)
+{
+	check(g_voice_xhv.initialized && g_voice_xhv.communicator_present[0] == present, present ?
+		"voice: the game has this copy's headset (voice_xhv_create 0x55810 reads it from the engine)" :
+		"voice: this copy has no headset, and the game's voice is up (voice_xhv_create 0x55810)");
 }
 
 static void speak_in_the_lobby(const char *directory)
@@ -316,12 +340,7 @@ static void speak_in_the_lobby(const char *directory)
 	bool hosting = this_is_the_host(), speakers = speakers_asked && !hosting;
 	voice_wait_in_the_lobby(directory);
 	step("voice: the host speaks in the lobby");
-	if (speakers)
-		check(g_voice_xhv.initialized && !g_voice_xhv.communicator_present[0],
-			"voice: this copy has no headset, and the game's voice is up (voice_xhv_create 0x55810)");
-	else
-		check(g_voice_xhv.initialized && g_voice_xhv.communicator_present[0],
-			"voice: the game has this copy's headset (voice_xhv_create 0x55810 reads it from the engine)");
+	check_lobby_headset(!speakers);
 	unsigned int given = port_voice_captured(0);
 	s_speak_look look;
 	speak_and_look(hosting, &look);
@@ -350,7 +369,8 @@ static void lobby_talk(s_lobby_talk *talk)
 	port_voice_talk(0, 1);
 	for (; now - start < VOICE_LOBBY_TALK + VOICE_LOBBY_LISTEN; now = port_link_test_milliseconds())
 	{
-		bool talks = now - start < VOICE_LOBBY_TALK, late = now - start >= VOICE_LOBBY_TALK + 1000;
+		bool talks = now - start < VOICE_LOBBY_TALK;
+		bool late = now - start >= VOICE_LOBBY_TALK + VOICE_QUIET_AFTER;
 		if (!talks)
 			port_voice_talk(0, 0);
 		frame();
@@ -370,7 +390,12 @@ struct s_lobby_heard
 	unsigned int changed, swapped, held;	/* frames */
 };
 
-static const unsigned int VOICE_LOBBY_ENOUGH = VOICE_LOBBY_TALK / PORT_VOICE_FRAME_MILLISECONDS * 9 / 10;	/* frames: nine in ten of a talk's */
+/* True if the count exceeds nine tenths of the voice frames scheduled for this talk. */
+static bool more_than_nine_tenths(unsigned int frames, unsigned int talk_ms)
+{
+	const unsigned int expected = talk_ms / PORT_VOICE_FRAME_MILLISECONDS;
+	return frames > expected * 9 / 10;
+}
 
 static void lobby_heard_from(const s_voice_mark *mark, const s_lobby_talk *talk, long player, s_lobby_heard *all)
 {
@@ -388,7 +413,7 @@ static void lobby_heard_from(const s_voice_mark *mark, const s_lobby_talk *talk,
 	printf("%s  player %ld: the engine held %u frames for an earlier one, dropped %u, gave up %u numbers, in %u runs\n",
 		who, player, order.held, order.late, order.given_up, order.runs);
 	all->others++;
-	all->whole += heard.frames > VOICE_LOBBY_ENOUGH;
+	all->whole += more_than_nine_tenths(heard.frames, VOICE_LOBBY_TALK);
 	all->shown += talk->marked[player] * 2 > talk->frames;
 	all->changed += heard.changed;
 	all->swapped += heard.swapped;
@@ -405,8 +430,7 @@ static void voice_in_the_lobby(const char *directory)
 	printf("%svoice in the lobby: the game's voice mode %ld, players %04lx, this copy's %04lx, headset %d\n", who,
 		g_voice_globals.mode, (unsigned long)voice_get_player_mask(), (unsigned long)voice_get_local_player_mask(),
 		(int)g_voice_xhv.communicator_present[0]);
-	check(g_voice_xhv.initialized && g_voice_xhv.communicator_present[0],
-		"voice: the game has this copy's headset (voice_xhv_create 0x55810 reads it from the engine)");
+	check_lobby_headset(true);
 
 	/* the talk and the listen: the game's frames while everybody talks, and from a
 	   second after it on, and in how many of each it took a player as talking */
@@ -436,7 +460,8 @@ static void voice_in_the_lobby(const char *directory)
 		check(talk.marked[i] * 2 > talk.frames,
 			"voice: the game takes this copy's own player as talking while its headset talks (voice_player_is_speaking 0x53750)");
 	}
-	check(given > VOICE_LOBBY_ENOUGH, "voice: the engine hands the game this copy's frames (more than nine in ten of a frame every 20 ms)");
+	check(more_than_nine_tenths(given, VOICE_LOBBY_TALK),
+		"voice: the engine hands the game this copy's frames (more than nine in ten of a frame every 20 ms)");
 	if (all.others != members_expected - 1 || all.whole != all.others)
 		printf("%sstop: voice in the lobby: this copy heard %ld of %ld other members\n", who, all.whole, all.others);
 	check(all.others == members_expected - 1 && all.whole == all.others,
@@ -448,5 +473,7 @@ static void voice_in_the_lobby(const char *directory)
 	check(all.shown == all.others, "voice: the game takes every other member as talking while it talks (the engine's IsTalking, 0x551c0)");
 	check(still == 0, "voice: a second after the talk the game takes nobody as talking");
 }
+
+#include "system_link_game_test_voice_mail.h"
 
 #endif

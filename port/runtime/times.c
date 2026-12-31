@@ -30,8 +30,9 @@
 #define PORT_UNIX_EPOCH_SECONDS 11644473600LL
 #define PORT_UNITS_PER_SECOND 10000000LL
 
-/* Discard fractions of 100 ns. The game compares stored file times
-   for exact equality (font_loading.cpp). */
+/* Convert Unix seconds and nanoseconds to a count of 100 ns intervals
+   since 1601-01-01 UTC. Discard fractions of an interval because the
+   game compares stored file times for exact equality (font_loading.cpp). */
 uint64_t port_file_time_from_unix(int64_t seconds, long nanoseconds)
 {
 	return (uint64_t)((seconds + PORT_UNIX_EPOCH_SECONDS) * PORT_UNITS_PER_SECOND + nanoseconds / 100);
@@ -102,18 +103,20 @@ LONG WINAPI port_CompareFileTime(const FILETIME *first, const FILETIME *second)
 	return a > b ? 1 : a < b ? -1 : 0;
 }
 
-/* the host's offset from UTC at that time, in seconds.
-   On failure FileTimeToLocalFileTime succeeds with the time unchanged. */
+/* Returns the seconds to add to UTC to get the host's local time at the
+   given time, which counts in seconds since 1970. Returns 0 if the host
+   cannot convert that time. FileTimeToLocalFileTime then succeeds and
+   leaves the time unchanged. */
+#ifdef _WIN32
+static long port_local_offset(int64_t seconds) { return port_host_local_offset(seconds); }
+#else
 static long port_local_offset(int64_t seconds)
 {
-#ifdef _WIN32
-	return port_host_local_offset(seconds);
-#else
 	struct tm parts;
 	time_t when = (time_t)seconds;
 	return localtime_r(&when, &parts) ? parts.tm_gmtoff : 0;
-#endif
 }
+#endif
 
 PORT_EXPORT(FileTimeToLocalFileTime, "_FileTimeToLocalFileTime@8");
 BOOL WINAPI port_FileTimeToLocalFileTime(const FILETIME *time, FILETIME *local_time)

@@ -1,6 +1,9 @@
 /* port/graphics/vulkan/compared_pages.h: which pages of the video memory a compared texture may lie in, a bit for each
-   page of 4,096 bytes. The game's memory pools ask at each allocation of every block whether it is busy, and a busy test
-   of memory without such a page need not look through the textures (counts.h's port_vulkan_memory_marked).
+   page of 4,096 bytes. A compared texture is one whose kept copy was last found or made the same as the memory
+   (compared_epoch in draw_rings.h), so its draws in the same epoch need not compare it again. A busy test of its memory
+   ends that, as the game may write there then.
+   The game's memory pools ask at each allocation of every block whether it is busy, and a busy test
+   of memory without such a page need not look through the textures (textures.h's port_vulkan_memory_marked).
    Part of graphics_vulkan.c.
 
    The rule: a texture whose compared_epoch is not 0 has the bit of every page of the video memory that its kept range or
@@ -21,9 +24,10 @@ static int port_vk_video_part(void const *low, void const *high, size_t *from, s
 	return a >= base && b <= end && a < b;
 }
 
-/* looks at, sets or clears the bits of the pages from FIRST to before PAST; returns whether any was set before */
 enum { PORT_VK_PAGES_LOOK, PORT_VK_PAGES_SET, PORT_VK_PAGES_CLEAR };
-/* Tests or updates the bits that tell a busy test which pages may hold compared textures. */
+/* Tests, sets or clears the bits for pages from first up to but excluding past.
+   A set bit tells a busy test that the page may hold a compared texture.
+   Returns 1 if any of these bits was set before the operation. */
 static int port_vk_pages(size_t first, size_t past, int op)
 {
 	uint64_t any = 0;
@@ -53,7 +57,7 @@ static void port_vk_pages_compared(void const *low, size_t bytes)
 
 /* Returns 1 if a busy test can skip the texture search when no page in the
    requested video memory range is marked. This is the default.
-   HALO2_PORT_BUSY_PAGES=0 makes every busy test search the textures. */
+   HALO2_PORT_BUSY_PAGES=0 disables this shortcut for busy tests of known memory ranges. */
 static int port_vk_busy_pages_wanted(void)
 {
 	static int on = -1;

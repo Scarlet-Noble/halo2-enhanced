@@ -1,15 +1,16 @@
-// A letter of a font. The game unpacks it into room for 4,096 dots before it takes it over into the picture that holds
-// all letters in use. The font file says how large the letter is, up to 128 by 128, and its packed dots can be more still.
-// @with src/render_device.cpp
+// Tests that a letter stays out of the picture if its dimensions or its packed data call for more than 4,096 dots.
+// The game has room to unpack that many dots before it copies the letter into the picture that holds all letters in
+// use. The font file allows dimensions up to 128 by 128. The packed data can yield even more dots.
+// @with src/rendering/render_device.cpp
 
-#include "../../../src/font_loading.cpp"
-#include "../../../src/font_character_loading.cpp"
-#include "../../../include/bitmap_sequences.h"
+#include "../../../src/menus_and_screens/text/font_loading.cpp"
+#include "../../../src/menus_and_screens/text/font_character_loading.cpp"
+#include "../../../include/rendering/bitmap_sequences.h"
 #include "record_pool_test.h"
 
 void __stdcall font_render_cache_add_character(long character_index);
 
-enum { ROOM = 4096, SIDE = k_glyph_bitmap_size, DOT = 0xffff, NO_DOT = 0x0fff };
+enum { ROOM = k_font_character_pixel_limit, SIDE = k_glyph_bitmap_size, DOT = 0xffff, NO_DOT = 0x0fff };
 
 extern real const g_real_math_two_pi = 6.2831855f;     /* read when the program starts */
 long g_texture_cache_frame_index;
@@ -26,7 +27,8 @@ void WINAPI D3DTexture_LockRect(D3DTexture *, UINT, D3DLOCKED_RECT *locked, void
 
 static s_font_character *letter;
 
-/* Packs a letter of so many full dots into its cache. */
+/* Packs a letter of the given size, with so many full dots, into the buffer for packed pixels. Also empties the
+   picture and starts its list of letters again, so the letter has no place in it yet. */
 static void letter_of(short width, short height, long dots)
 {
 	byte *packed = g_font_cache_pixel_buffer;
@@ -45,12 +47,18 @@ static void letter_of(short width, short height, long dots)
 		picture[i] = NO_DOT;
 }
 
+/* Pack the letter and ask the render cache to add it to the picture. */
+static void try_to_draw_letter(short width, short height, long dots)
+{
+	letter_of(width, height, dots);
+	font_render_cache_add_character(0);
+}
+
 /* Returns true if the letter takes the first slot, both opposite corners have ink,
    and the dot just to the right of the top row stays blank. */
 static bool shows(short width, short height, long dots)
 {
-	letter_of(width, height, dots);
-	font_render_cache_add_character(0);
+	try_to_draw_letter(width, height, dots);
 	return letter->render_index == 0 && g_glyph_cache.cursor.fields.next == 1 && picture[SIDE + 1] == DOT &&
 		picture[height * SIDE + width] == DOT && picture[SIDE + width + 1] == NO_DOT;
 }
@@ -58,8 +66,7 @@ static bool shows(short width, short height, long dots)
 /* Tells whether it stays out, without a place in the picture. */
 static bool stays_out(short width, short height, long dots)
 {
-	letter_of(width, height, dots);
-	font_render_cache_add_character(0);
+	try_to_draw_letter(width, height, dots);
 	return letter->render_index == NONE && g_glyph_cache.cursor.fields.next == 0 && picture[SIDE + 1] == NO_DOT;
 }
 

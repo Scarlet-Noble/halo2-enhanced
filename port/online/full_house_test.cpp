@@ -16,9 +16,12 @@
    a gamepad that walks, jumps, shoots and throws grenades, so players die and
    come back.
 
-   PORT_TEST_SCENE says who leaves, and when (full_house_test_scenes.h). It is by
-   the call that the quit of the pause menu (mp_pause_game_quit_confirmed 0x232c9e)
-   and of the lobby (session_lobby_begin_leave 0x199e3c) make:
+   PORT_TEST_SCENE says who leaves, and when (full_house_test_scenes.h). A copy
+   leaves with session_lobby_begin_leave 0x199e3c, the call that the quit of the
+   pause menu (mp_pause_game_quit_confirmed 0x232c9e) and of the lobby make. Only
+   the clients of scene 4 call session_lobby_leave_both directly. The other
+   copies reach it through session_lobby_begin_leave.
+   The scenes:
 
      0  nobody: the game goes on to its own end (PORT_TEST_TIME_LIMIT
         seconds per round, the variant's own limit without it), and the
@@ -52,14 +55,16 @@
    about more than the fighting: full_house_test_objective.h says how the
    copies play them and what each writes down. In a game of teams the talkers
    of every second turn in the map hold the white button: while alive they
-   reach their living teammates, however far. PORT_TEST_VARIANT2 and so on are the kinds of
-   the games that follow the first (and_another), and PORT_TEST_PRESET
+   reach their living teammates, however far, unless either player mutes the other.
+   PORT_TEST_VARIANT2 and so on are the kinds of
+   the games that follow the first (play_the_later_games), and PORT_TEST_PRESET
    takes one of the ready-made variants of the kind (choose_the_variant).
 
    PORT_TEST_SWITCH, PORT_TEST_BOARD, PORT_TEST_DRIVE, PORT_TEST_HITS and
-   PORT_TEST_MUTE at 1 add what full_house_test_world.h, _board.h, _drive.h,
-   _hits.h and _mute.h tell of. Muting also requires voice and more than one
-   local player. The mouse settings of port/window
+   PORT_TEST_MUTE at 1 add what full_house_test_switch.h, _board.h, _drive.h,
+   _hits.h and _mute.h tell of. With PORT_TEST_BOARD 2 players only turn over
+   the vehicles that lie on their roofs. Muting also requires voice and more
+   than one local player. The mouse settings of port/window
    give a copy what _mouse.h does. In every game a
    copy writes down who jumps on its screen (_jumps.h), what everybody looks like
    there (_looks.h, which PORT_TEST_FINDS is for) and which kinds of messages came
@@ -68,17 +73,26 @@
    With PORT_TEST_SLOW this copy sleeps so many milliseconds each frame
    of play_the_house, as on a PC that is slow at drawing.
 
-   After the frames in the map each copy writes where it had every player
-   (DIR/NAME-samples: the count, a word with bits for the players of this
-   copy, three words more, then the samples: the game time, the wall clock,
-   a word with bits for the players with a unit, a word unused, and 16
-   places). After the game each copy still in the session writes what its
-   results screen shows (DIR/NAME-results, a line of text for each player):
-   the script compares them.
+   After each stretch of play, each copy except one that gets booted writes
+   the player positions it sees to DIR/NAME-samples. A second stretch in
+   the same game replaces the first stretch's samples. The file starts
+   with the count, a word with bits for this copy's players and three more
+   words. Each sample holds the game time, the wall clock, a word with bits
+   for the players with a unit, one unused word and 16 positions.
+
+   After the game each copy still in the session writes what its results
+   screen shows to DIR/NAME-results, with a line for each player. The script
+   compares the results. For later games both file names end with the game
+   number.
 
    Usage: full_house_test host|client DIR MAP_ID PATH (a client has the map
    too: it may lead later). The settings are the game test's PORT_TEST_MEMBERS,
-   _CLIENT, _MAP_SECONDS and _TIME_LIMIT and the ones above. PATH can be
+   _CLIENT, _MAP_SECONDS and _TIME_LIMIT, the ones above and four more.
+   PORT_TEST_WAY says what the meetings of PORT_TEST_HITS are fought with
+   (_hits.h). PORT_TEST_LACKS 1 says that the last client lacks the first map
+   (one_lacks_the_map). PORT_TEST_HOUSES is the number of sessions on the network
+   (_meet.h). PORT_TEST_VOICE_LOST gives the extra number of lost frames
+   the test allows per turn of talk (_voice.h). PATH can be
    "tables", the first map of the game's own level tables, or
    "tables/NAME,NAME": a map for each game, and the list goes round. */
 
@@ -95,27 +109,29 @@
 #include "system_link_game_test_mute.h"
 #include "system_link_game_test_voice_map.h"
 
-void session_lobby_leave_both(bool close);
-void player_slot_sign_out(long index);
-bool window_manager_window_has_dialog(long channel, long index, long dialog_id);
+#include "game_variant_fields.h"
+#include "game_variant_presets.h"
+#include "player_slot_state.h"
+#include "session_lobby.h"	/* what the lobby's line says: e_lobby_status */
+#include "session_lobby_hosting.h"
+#include "screen_widgets.h"
+#include "ui_definition.h"
+#include "window_manager_events.h"
 
 /* what the results screen shows (postgame_statistics_build_rows 0x232d77 makes
    it as the game ends; the record it comes from goes when the main menu's map
    loads) */
+#include "postgame_statistics.h"
 #include "postgame_statistics_storage.h"
-#include "game_variant_presets.h"
-#include "session_lobby.h"	/* what the lobby's line says: e_lobby_status */
-#include "screen_widgets.h"
-extern long g_postgame_player_count;	/* the players on it */
-extern long g_postgame_team_count;	/* and the teams */
 extern long g_postgame_statistics_game_type;	/* the game's type */
 
 enum
 {
-	PLAYERS = 16,
+	PLAYERS = k_variant_player_limit,
+	LAST_MAP_ID_TO_TRY = 4096,	/* Map IDs can have gaps. Stop the search even if the name never matches. */
 	HOUSE_SAMPLES = 6000,	/* one in three frames: ten minutes */
-	WHOLE_GAME = 900000,	/* the longest play of a game that has to end by itself */
-	SECOND_PLAY = 32000,	/* after somebody left or came back: room for three turns of talk that a copy sees whole */
+	WHOLE_GAME = 900000,	/* milliseconds: the longest play of a game that has to end by itself */
+	SECOND_PLAY = 32000,	/* milliseconds, after somebody left or came back: room for three turns of talk that a copy sees whole */
 
 	/* PORT_TEST_SCENE, as told above */
 	SCENE_WHOLE = 0,
@@ -142,22 +158,22 @@ static struct
 	long own_mask;
 	long unused[3];
 	s_house_sample samples[HOUSE_SAMPLES];
-} house;
+} house_samples;
 
 static long scene;
 static long original_machine;		/* 0 for the original host, unchanged when another copy takes over */
 static long locals = 1;
-static long house_frames;		/* of all plays: every third is a sample */
+static long house_frames;		/* of all plays: every third is a sample until the buffer fills */
 static long house_play_frames;		/* the frames of this play */
 static long frame_sleep_milliseconds;		/* PORT_TEST_SLOW: milliseconds to sleep each frame of play_the_house, as on a PC that draws slowly */
 static real house_path[PLAYERS];	/* how far each player went here, in steps of less than 2 */
-static real house_last[PLAYERS][3];
+static real house_last_position[PLAYERS][3];
 static long house_seen[PLAYERS];	/* the frames it had a unit */
-static long house_units[PLAYERS];	/* how many units it had, one after another */
-static long house_unit[PLAYERS];
+static long house_unit_count[PLAYERS];	/* how many units it had, one after another */
+static long house_last_unit[PLAYERS];
 static long house_most;			/* the most players with a unit in one frame */
 
-/* the number of this game, from 1: others can follow the first (and_another) */
+/* the number of this game, from 1: others can follow the first (play_the_later_games) */
 static long house_game = 1;
 
 /* the name of a copy's file about this game: a later one's ends with its number.
@@ -179,7 +195,7 @@ static bool leads(void)
 /* the controllers from first to last - 1 sign in, each with a new profile */
 static void sign_in_controllers(long first, long last)
 {
-	static s_player_profile profiles[4];
+	static s_player_profile profiles[k_local_player_limit];
 	printf("%sstep: sign-in: a new profile for controllers %ld to %ld\n", who, first, last - 1);
 	for (long i = first; i < last; i++)
 	{
@@ -187,29 +203,27 @@ static void sign_in_controllers(long first, long last)
 		player_slot_set_profile(i, (s_player_profile_settings *)&profiles[i], NONE);
 	}
 	long users = 0;
-	for (long i = 0; i < 4; i++)
+	for (long i = 0; i < k_local_player_limit; i++)
 	{
 		XUID xuid;
 		users += network_session_interface_get_user_xuid(i, &xuid);
 	}
 	check(users == last, "every controller so far has a local user");
+	if (scene == SCENE_JOINS)
+		check(users == locals, "the repeated joins count only the signed-in users");
 }
 
 static void wait_for_files(const char *directory, const char *what, long from, long to, unsigned int limit);
 
 static bool drive_asked;		/* PORT_TEST_DRIVE (full_house_test_drive.h) */
 
-/* a time kept as "since then": never 0, which says there is none, and never
-   ahead of the clock, or the time since would be endless */
-static unsigned int marked(unsigned int now)
-{
-	return (now - 1) | 1;
-}
+static bool objective_put(long player, const real *target);
 
 #include "full_house_test_mouse.h"
+#include "full_house_test_board.h"
 #include "full_house_test_objective.h"
 #include "full_house_test_world.h"
-#include "full_house_test_board.h"
+#include "full_house_test_switch.h"
 #include "full_house_test_jumps.h"
 #include "full_house_test_looks.h"
 #include "full_house_test_hits.h"
@@ -220,28 +234,34 @@ static unsigned int marked(unsigned int now)
 #include "full_house_test_mute.h"
 #include "full_house_test_voice_map.h"
 
-/* what each gamepad does: runs in turns of two seconds, turning, and from
-   ten seconds on jumps, shoots and throws, every one at another time. The
-   X button stays up unless an action calls for it: a dead player's would ask for the betrayal boot */
+/* Sets this copy's gamepads for one frame, now milliseconds into the play.
+   Each player runs in turns of two seconds, turning. From ten seconds on it
+   also jumps, shoots, throws a grenade and strikes a blow, once in every eight
+   seconds. Each gamepad slot is 1700 ms ahead of the one before it.
+   Each machine has four slots, including unused ones, so every player
+   does this at another time. host_stick gets 1000 ms more, since it rests in
+   its first second. The kind of game and the settings then change what they
+   need (objective_pad and the calls after it). The X button stays up unless an
+   action calls for it: a dead player's would ask for the betrayal boot */
 static void house_pads(unsigned int now)
 {
 	for (long i = 0; i < locals; i++)
 	{
-		unsigned int t = now + (unsigned int)(original_machine * 4 + i) * 1700;
+		unsigned int pad_time = now + (unsigned int)(original_machine * k_local_player_limit + i) * 1700;
 		s_pad_state pad;
 		memset(&pad, 0, sizeof(pad));
-		host_stick(1000 + t, &pad);
-		pad.right_x = (t / 3000) % 2 ? 9000 : -7000;
+		host_stick(1000 + pad_time, &pad);
+		pad.right_x = (pad_time / 3000) % 2 ? 9000 : -7000;
 		if (now >= 10000)
 		{
-			unsigned int c = t % 8000;
-			if (c < 300)
+			unsigned int in_cycle = pad_time % 8000;
+			if (in_cycle < 300)
 				pad.analog[PAD_JUMP] = 255;
-			if (c >= 1000 && c < 4000)
+			if (in_cycle >= 1000 && in_cycle < 4000)
 				pad.analog[PAD_FIRE] = 255;
-			if (c >= 5000 && c < 5300)
+			if (in_cycle >= 5000 && in_cycle < 5300)
 				pad.analog[PAD_GRENADE] = 255;
-			if (c >= 6000 && c < 6300)
+			if (in_cycle >= 6000 && in_cycle < 6300)
 				pad.analog[PAD_BLOW] = 255;
 		}
 		objective_pad(i, now, &pad);
@@ -265,11 +285,11 @@ static void house_pads_still(void)
 		port_gamepad_set_state((int)i, 0, none, 0, 0, 0, 0);
 }
 
-/* a frame of the play: how far each player went, and in every third frame where all are */
+/* a frame of the play: how far each player went, and in every third frame where all are
+   until the sample buffer fills */
 static void house_sample(void)
 {
-	bool keep = house_frames++ % 3 == 0 && house.count < HOUSE_SAMPLES;
-	s_house_sample *sample = &house.samples[keep ? house.count : 0];
+	bool keep = house_frames++ % 3 == 0 && house_samples.count < HOUSE_SAMPLES;
 	long mask = 0, count = 0;
 	real places[PLAYERS][3];
 	memset(places, 0, sizeof(places));
@@ -280,45 +300,56 @@ static void house_sample(void)
 		mask |= 1 << i;
 		count++;
 		long unit = player_unit(i, NULL);
-		if (house_seen[i]++ && unit == house_unit[i])
+		if (house_seen[i]++ && unit == house_last_unit[i])
 		{
-			real d = separation(places[i], house_last[i]);
+			real d = separation(places[i], house_last_position[i]);
 			if (d < 2.0f)
 				house_path[i] += d;
 		}
 		else
-			house_units[i]++;
-		house_unit[i] = unit;
-		memcpy(house_last[i], places[i], sizeof(places[i]));
+			house_unit_count[i]++;
+		house_last_unit[i] = unit;
+		memcpy(house_last_position[i], places[i], sizeof(places[i]));
 	}
 	if (count > house_most)
 		house_most = count;
-	if (g_local_player_assignments)
-		for (long i = 0; i < 4; i++)
-			if (g_local_player_assignments->entries[i] != NONE)
-				house.own_mask |= 1 << (g_local_player_assignments->entries[i] & 15);
+	for (long i = 0; i < k_local_player_limit; i++)
+	{
+		long player = house_local_player(i);
+		if (player != NONE)
+			house_samples.own_mask |= 1 << player;
+	}
 	if (!keep)
 		return;
-	sample->game_time = g_game_time_globals ? g_game_time_globals->game_time : NONE;
+	s_house_sample *sample = &house_samples.samples[house_samples.count];
+	sample->game_time = game_ticks();
 	sample->clock = port_link_test_shared_milliseconds();
 	sample->unit_mask = mask;
 	memcpy(sample->position, places, sizeof(places));
-	house.count++;
+	house_samples.count++;
 }
 
 #include "full_house_test_meet.h"
 
-/* frames until the map is loaded and the game is on */
+/* True once the session is in the game and its map has loaded. */
+static bool ready_to_play(void)
+{
+	return g_session_lifecycle_state.state == _session_manager_state_in_game && map_is_loaded();
+}
+
+/* Runs frames for up to limit milliseconds while the map loads and
+   the session enters the game. Returns true if both are ready and
+   connects all local gamepads in that case. */
 static bool into_the_map(unsigned int limit)
 {
 	unsigned int start = port_link_test_milliseconds();
-	while (port_link_test_milliseconds() - start < limit && !(g_session_lifecycle_state.state == _session_manager_state_in_game && map_is_loaded()))
+	while (port_link_test_milliseconds() - start < limit && !ready_to_play())
 	{
 		frame();
 		pace();
 		objective_take_teams();
 	}
-	bool there = g_session_lifecycle_state.state == _session_manager_state_in_game && map_is_loaded();
+	bool there = ready_to_play();
 	printf("%sinto the map: %s after %u ms\n", who, there ? "there" : "not there", port_link_test_milliseconds() - start);
 	check(there, "the map is loaded and the session is in the game");
 	for (long i = 0; there && i < locals; i++)
@@ -326,11 +357,11 @@ static bool into_the_map(unsigned int limit)
 	return there;
 }
 
-/* plays for so many milliseconds, or until the game is over by itself */
+/* plays for so many milliseconds, or until this copy leaves the in-game state */
 static void play_the_house(unsigned int milliseconds)
 {
 	unsigned int start = port_link_test_milliseconds(), shown = start, longest = 0;
-	long ticks = g_game_time_globals ? g_game_time_globals->game_time : 0;
+	long ticks = game_ticks();
 	house_play_from = start;
 	while (port_link_test_milliseconds() - start < milliseconds && g_session_lifecycle_state.state == _session_manager_state_in_game)
 	{
@@ -364,7 +395,7 @@ static void play_the_house(unsigned int milliseconds)
 			c_network_game_session *s = session();
 			printf("%splaying for %u s: members %ld, players %ld, with a unit at once %ld at most, game time %ld\n", who,
 				(shown - start) / 1000, s ? s->member_count : -1L, s ? s->player_count : -1L, house_most,
-				g_game_time_globals ? g_game_time_globals->game_time : -1L);
+				game_ticks());
 			if (objective_time_is_up())
 				objective_says_what_holds();
 			fflush(NULL);
@@ -373,31 +404,31 @@ static void play_the_house(unsigned int milliseconds)
 	house_pads_still();
 	unsigned int took = port_link_test_milliseconds() - start;
 	printf("%splayed for %u ms: %ld ticks of the game in %ld frames, the longest %u ms; owner state %ld\n", who, took,
-		(g_game_time_globals ? g_game_time_globals->game_time : 0) - ticks, house_play_frames, longest, g_session_lifecycle_state.state);
+		game_ticks() - ticks, house_play_frames, longest, g_session_lifecycle_state.state);
 	house_play_frames = 0;
 	fflush(NULL);
 }
 
-/* a new play begins: what this copy wrote down of the last one goes */
-static void forget_the_walks(void)
+/* Clear the records for this stretch of play, including a second stretch after a player rejoins. */
+static void reset_play_records(void)
 {
 	world_anew();
 	jumps_anew();
 	hits_anew();
 	looks_anew();
 	words_anew();
-	house.count = house.own_mask = 0;
+	house_samples.count = house_samples.own_mask = 0;
 	house_most = 0;
 	memset(house_path, 0, sizeof(house_path));
 	memset(house_seen, 0, sizeof(house_seen));
-	memset(house_units, 0, sizeof(house_units));
+	memset(house_unit_count, 0, sizeof(house_unit_count));
 }
 
 static s_game_variant house_variant;	/* of this game (choose_the_variant) */
 
-/* who had a unit here and how many went somewhere. Some of the ready-made
-   variants let only so many live at once, the others wait (0x15d770) */
-static void house_walks(const char *directory, long players)
+/* Check movement, write this copy's observations and mark the current host with a leads file.
+   Some of the ready-made variants let only so many live at once, the others wait (0x15d770) */
+static void finish_play_report(const char *directory, long players)
 {
 	long there = 0, walked_ones = 0;
 	printf("%sthe players here (units, how far on foot):", who);
@@ -406,7 +437,7 @@ static void house_walks(const char *directory, long players)
 		{
 			there++;
 			walked_ones += house_path[i] > 1.0f;
-			printf(" %ld%s: %ld, %.0f;", i, house.own_mask >> i & 1 ? " (own)" : "", house_units[i], house_path[i]);
+			printf(" %ld%s: %ld, %.0f;", i, house_samples.own_mask >> i & 1 ? " (own)" : "", house_unit_count[i], house_path[i]);
 		}
 	printf(" %ld at once at most\n", house_most);
 	long living = house_variant.living_player_limit > 0 && house_variant.living_player_limit < players ? house_variant.living_player_limit : players;
@@ -417,8 +448,9 @@ static void house_walks(const char *directory, long players)
 	check(walked_ones >= (living < players ? there : players) * (duels ? 3 : 4) / 4, duels ? "and three in four of them walk here" : "and every one of them walks here");
 	char file[1024];
 	path(file, directory, house_file("samples"));
-	check(port_link_test_write(file, &house, (int)(sizeof(house) - sizeof(house.samples) + house.count * sizeof(house.samples[0]))) == 0,
-		"this copy's samples are written");
+	size_t header_bytes = sizeof(house_samples) - sizeof(house_samples.samples);
+	size_t bytes = header_bytes + house_samples.count * sizeof(house_samples.samples[0]);
+	check(port_link_test_write(file, &house_samples, (int)bytes) == 0, "this copy's samples are written");
 	world_ends(directory);
 	switch_ends();
 	board_ends(directory);
@@ -438,10 +470,11 @@ static char result_character(word c)
 	return c > ' ' && c < 127 ? (char)c : '_';
 }
 
-/* the results of the game as this copy's results screen shows them: a line
-   for each player with its identifier, name, score, place, the four
-   numbers of its row, its medals, and how often it killed each of the
-   others in the rows' order; and one for each team of a game of teams */
+/* Writes this copy's results screen and checks numeric team scores
+   against the points recorded across all rounds when the score is known.
+   Each player gets a line with the identifier, name, score, place,
+   four statistics, medals and kills against each player in row order.
+   Team games also have one line per team. */
 static void write_results(const char *directory)
 {
 	static char text[0x4000];
@@ -495,16 +528,14 @@ static void write_results(const char *directory)
 	check(port_link_test_write(file, text, at) == 0, "and they are written");
 }
 
-long game_variant_get_file_type(long index);
-void ui_game_variant_build_default(s_game_variant *variant, long type);
-void game_variant_set_setting(long index, void *base, long value);
-bool game_variant_validate_or_reset(s_game_variant *variant);
-
-/* the variant of this game (house_game): the kind's own, or the ready-made
-   one of its kind that PORT_TEST_PRESET (PORT_TEST_PRESET2 for the second
-   game, ...) counts from 1, built from the settings tag as the main menu
-   does for its list of saved ones (0x149f88). Every copy builds it: whether
-   it is a game of teams is in it */
+/* Builds the variant of this game (house_variant) and notes whether it is
+   played by teams, in rounds, and ready-made (objective_teams,
+   objective_in_rounds, objective_ready_made). It also reads what the meetings
+   are fought with (hits_way, PORT_TEST_WAY). The variant is the kind's own, or
+   the ready-made one of its kind that PORT_TEST_PRESET (PORT_TEST_PRESET2 for
+   the second game, ...) counts from 1, built from the settings tag as the main
+   menu does for its list of saved ones (0x149f88). Every copy builds it:
+   whether it is a game of teams is in it */
 static void choose_the_variant(void)
 {
 	char name[32];
@@ -521,8 +552,9 @@ static void choose_the_variant(void)
 	long weapon = hits_manner().weapon;
 	if (hits_asked && weapon)
 	{
-		house_variant.primary_starting_weapon = (char)weapon;	/* as the menu's "starting weapon" sets it, */
-		house_variant.secondary_starting_weapon = 1;		/* and none beside it */
+		/* Use the menu's starting weapon setting. */
+		house_variant.primary_starting_weapon = (char)weapon;
+		house_variant.secondary_starting_weapon = _starting_weapon_none;
 	}
 	if (preset <= 0)
 		return;
@@ -568,8 +600,8 @@ static const char *map_of_this_game(const char *names)
 	return name;
 }
 
-/* Selects the leader's map through the same call the lobby uses.
-   Returns true if the map has a path and the session accepts the selection. */
+/* Requests the leader's map without asking to stop the countdown as the lobby does.
+   Returns true if the map has a path and the party is live, even if this copy is not the leader. */
 static bool choose_the_map(long map_id, const char *map_path)
 {
 	/* with a second team the lobby's screen stops the countdown for a map
@@ -579,8 +611,13 @@ static bool choose_the_map(long map_id, const char *map_path)
 		const char *name = map_path[6] ? map_of_this_game(map_path + 7) : NULL;
 		map_id = name ? 0 : level_first_multiplayer_map();	/* the first */
 		map_path = level_get_scenario_path(NONE, map_id);
-		while (name && map_id < 4096 && !(map_path && strrchr(map_path, '\\') && strcmp(strrchr(map_path, '\\') + 1, name) == 0))
+		while (name && map_id < LAST_MAP_ID_TO_TRY)
+		{
+			const char *slash = map_path ? strrchr(map_path, '\\') : NULL;
+			if (slash && strcmp(slash + 1, name) == 0)
+				break;
 			map_path = level_get_scenario_path(NONE, ++map_id);
+		}
 	}
 	check(map_path != NULL, "the map has a path");
 	return map_path && network_session_interface_set_map_selection(NONE, map_id, map_path);
@@ -595,8 +632,9 @@ static void start_the_game(long map_id, const char *map_path)
 	long limit = port_link_test_setting_number("PORT_TEST_TIME_LIMIT", -1);
 	if (limit >= 0)
 		variant.round_time_limit = limit;
-	if (variant.round_limit >= 5)
-		variant.round_limit = 2;	/* four rounds instead of playing to three or four wins: with rounds so short many are drawn */
+	/* Short rounds often end in draws, so three or four wins can take too long. */
+	if (variant.round_limit >= _first_to_three_rounds)
+		variant.round_limit = _play_four_rounds;
 	if (objective_kind != KIND_SLAYER && (scene != SCENE_WHOLE || house_talks))
 		variant.score_limit = 0;	/* no score to win: three flags could end it before anybody leaves, or had their talk */
 	printf("%sthe game's time limit: %ld s\n", who, (long)variant.round_time_limit);
@@ -604,7 +642,7 @@ static void start_the_game(long map_id, const char *map_path)
 	frames(1000, NULL);
 	if (objective_teams)
 	{
-		/* everybody picks a team before the countdown */
+		/* Give each copy time to pick teams before the first team game's countdown. */
 		objective_take_teams();
 		frames(3000, NULL);
 	}
@@ -648,9 +686,15 @@ static void one_lacks_the_map(long map_id, const char *map_path, bool lacks)
 	house_maps_passed++;
 }
 
+/* True when the session is in the pre-game state. */
+static bool back_in_the_lobby(void)
+{
+	return g_session_lifecycle_state.state == _session_manager_state_pre_game;
+}
+
 /* the game's end: the leader asks for it, unless it is over by itself;
    then everybody goes back to the lobby together */
-static void end_the_house(const char *directory, long members, long players, bool by_itself)
+static void end_the_game(const char *directory, long members, long players, bool by_itself)
 {
 	if (by_itself)
 		check(g_session_lifecycle_state.state != _session_manager_state_in_game, "the game ends by itself, at its time limit");
@@ -660,7 +704,7 @@ static void end_the_house(const char *directory, long members, long players, boo
 		check(session_party_request_game_end(), "the leader ends the game as its pause menu does (session_party_request_game_end 0x19a1bd)");
 	}
 	unsigned int start = port_link_test_milliseconds();
-	while (port_link_test_milliseconds() - start < 90000 && !(g_session_lifecycle_state.state != _session_manager_state_in_game && menu_is_loaded()))
+	while (port_link_test_milliseconds() - start < 90000 && !game_over_and_menu_loaded())
 	{
 		frame();
 		/* a point may come after the play: the results have it */
@@ -670,28 +714,23 @@ static void end_the_house(const char *directory, long members, long players, boo
 	}
 	printf("%sthe game is over and the main menu's map loaded after %u ms; owner state %ld\n", who,
 		port_link_test_milliseconds() - start, g_session_lifecycle_state.state);
-	check(g_session_lifecycle_state.state != _session_manager_state_in_game && menu_is_loaded(), "the game is over and the main menu's map is loaded again");
+	check(game_over_and_menu_loaded(), "the game is over and the main menu's map is loaded again");
 	frames(5000, NULL);
-	check(house_is(members, players), "the session still has its members and players after the game");
+	check(wait_for_house_size(members, players), "the session still has its members and players after the game");
 	write_results(directory);
 	if (leads())
 	{
 		step("the leader: back to the lobby (session_party_return_to_lobby 0x19a942)");
 		session_party_return_to_lobby();
 	}
-	start = port_link_test_milliseconds();
-	while (g_session_lifecycle_state.state != _session_manager_state_pre_game && port_link_test_milliseconds() - start < 30000)
-	{
-		frame();
-		pace();
-	}
-	check(g_session_lifecycle_state.state == _session_manager_state_pre_game, "the session is back in the lobby");
-	check(house_is(members, players), "with its members and players");
+	wait_for_session_change(port_link_test_milliseconds(), 30000, back_in_the_lobby);
+	check(back_in_the_lobby(), "the session is back in the lobby");
+	check(wait_for_house_size(members, players), "with its members and players");
 }
 
 #include "full_house_test_scenes.h"
 
-static void and_another(const char *directory, long members, long players, long map_id, const char *map_path);
+static void play_the_later_games(const char *directory, long members, long players, long map_id, const char *map_path);
 
 /* a copy's whole run, from its start-up to its end */
 static void full_house(const char *directory, bool hosting, long map_id, const char *map_path)
@@ -726,11 +765,13 @@ static void full_house(const char *directory, bool hosting, long map_id, const c
 		return;
 
 	/* the game: whole, or until somebody leaves */
-	forget_the_walks();
+	reset_play_records();
 	play_the_house(whole ? WHOLE_GAME : milliseconds);
 	house_voice_report();
+	if (scene != SCENE_BOOT)
+		check_connections();	/* a betrayer's machine may be on its way out just now */
 	if (scene != SCENE_BOOT || g_session_lifecycle_state.state == _session_manager_state_in_game)
-		house_walks(directory, size.players);	/* but not on the copy that was booted */
+		finish_play_report(directory, size.players);	/* but not on the copy that was booted */
 	if (whole)
 		objective_ends(directory);
 	if (!somebody_leaves(directory, hosting, last, machines, &size))
@@ -742,9 +783,9 @@ static void full_house(const char *directory, bool hosting, long map_id, const c
 		tell(directory, client_file("played"));
 		wait_for_files(directory, "played", machines - size.members, machines, 60000);
 	}
-	end_the_house(directory, size.members, size.players, whole);
+	end_the_game(directory, size.members, size.players, whole);
 	if (whole)
-		and_another(directory, size.members, size.players, map_id, map_path);
+		play_the_later_games(directory, size.members, size.players, map_id, map_path);
 	tell(directory, client_file("done"));
 	if (leads())
 		wait_for_files(directory, "done", machines - size.members, machines, 60000);
@@ -753,7 +794,7 @@ static void full_house(const char *directory, bool hosting, long map_id, const c
 /* the games after the first, of the kinds PORT_TEST_VARIANT2, PORT_TEST_VARIANT3
    and so on give, until one is not there. The same people, as they are back in
    the lobby; what one kind of game leaves behind, the next must not find */
-static void and_another(const char *directory, long members, long players, long map_id, const char *map_path)
+static void play_the_later_games(const char *directory, long members, long players, long map_id, const char *map_path)
 {
 	char name[32];
 	for (;;)
@@ -771,13 +812,14 @@ static void and_another(const char *directory, long members, long players, long 
 			start_the_game(map_id, map_path);
 		if (!into_the_map(60000))
 			return;
-		forget_the_walks();
+		/* The same members start a new game. play_again checks connections after someone leaves or rejoins. */
+		reset_play_records();
 		objective_anew(false);
 		play_the_house(WHOLE_GAME);
 		house_voice_report();
-		house_walks(directory, players);
+		finish_play_report(directory, players);
 		objective_ends(directory);
-		end_the_house(directory, members, players, true);
+		end_the_game(directory, members, players, true);
 	}
 }
 
@@ -793,8 +835,8 @@ extern "C" int __cdecl full_house_test_main(int argc, char **argv)
 	}
 	port_link_test_report_faults();
 	members_expected = port_link_test_setting_number("PORT_TEST_MEMBERS", 2);
-	locals = port_link_test_setting_number("PORT_TEST_LOCAL", 1);
 	scene = port_link_test_setting_number("PORT_TEST_SCENE", SCENE_WHOLE);
+	locals = scene == SCENE_JOINS ? 1 : port_link_test_setting_number("PORT_TEST_LOCAL", 1);
 	long board = port_link_test_setting_number("PORT_TEST_BOARD", 0);
 	board_asked = board != 0;
 	board_roofs_only = board == 2;
@@ -808,7 +850,8 @@ extern "C" int __cdecl full_house_test_main(int argc, char **argv)
 	house_mutes = house_talks && locals > 1 && port_link_test_setting_number("PORT_TEST_MUTE", 0) != 0;
 	house_loss_allowance = (unsigned int)port_link_test_setting_number("PORT_TEST_VOICE_LOST", 0);
 	objective_kind = port_link_test_setting_number("PORT_TEST_VARIANT", KIND_SLAYER);
-	if (objective_kind < 0 || objective_kind >= KINDS || members_expected < 2 || locals < 1 || locals > 4 || members_expected * locals > PLAYERS)
+	if (objective_kind < 0 || objective_kind >= KINDS || members_expected < 2 ||
+		locals < 1 || locals > k_local_player_limit || members_expected * locals > PLAYERS)
 		return 2;
 	original_machine = hosting ? 0 : port_link_test_setting_number("PORT_TEST_CLIENT", 1);
 	if (hosting)

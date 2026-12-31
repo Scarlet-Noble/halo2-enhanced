@@ -18,6 +18,14 @@ extern "C" {
 #endif
 /* ---- the clock and the device, from outside (observe_test.c) ---- */
 
+/* test_at_frame sets the test clock to the first instant at which FRAME frames
+   are due from time zero. Start the mixer with test_clock(0) already in effect
+   for those frame numbers to match the device's clock.
+   test_mix_frame returns the device's frame count, including frames that pass without output.
+   test_pulse_attempts counts attempts to load PulseAudio's library by the name "libpulse.so.0".
+   test_sink_open says whether the mix goes to an output.
+   test_cursor returns a buffer's position in bytes. */
+
 void __cdecl test_clock(DWORD ms); /* from here on the test moves the time */
 void __cdecl test_advance(DWORD ms);
 void __cdecl test_at_frame(DWORD frame);
@@ -29,7 +37,7 @@ void __cdecl test_real_clock(void);
    of them into OUT, with two shorts per frame. */
 DWORD __cdecl test_samples(const WAVEFORMATEX *wave, const BYTE *data, DWORD size, short *out, DWORD count);
 void __cdecl test_watch_free(void *address);
-int __cdecl test_freed(void); /* how often that was given back since */
+int __cdecl test_freed(void); /* 1 if the address has been freed since test_watch_free, 0 otherwise */
 int __cdecl test_device_references(void);
 int __cdecl test_buffer_count(void);
 int __cdecl test_stream_count(void);
@@ -42,7 +50,7 @@ const struct voice_settings *__cdecl test_buffer_voice(LPDIRECTSOUNDBUFFER b);
 const struct voice_settings *__cdecl test_stream_voice(LPDIRECTSOUNDSTREAM s);
 DWORD __cdecl test_cursor(LPDIRECTSOUNDBUFFER b);
 LONG __cdecl test_pitch(LPDIRECTSOUNDSTREAM s);
-DWORD __cdecl test_rate(LPDIRECTSOUNDSTREAM s); /* samples a second, times 4096 */
+DWORD __cdecl test_rate(LPDIRECTSOUNDSTREAM s); /* samples a second, times rate_scale */
 const DSLFODESC *__cdecl test_lfo(LPDIRECTSOUNDSTREAM s, DWORD index);
 const DSENVELOPEDESC *__cdecl test_envelope(LPDIRECTSOUNDSTREAM s);
 LPDIRECTSOUNDBUFFER __cdecl test_output(LPDIRECTSOUNDSTREAM s);
@@ -53,6 +61,10 @@ int __cdecl printf(const char *, ...);
 }
 
 /* ---- the tests in C++ ---- */
+
+/* CHECK prints whether EXPR holds, under the name CALL. test.py counts the names. So CALL is one of the
+   game's calls, a method as stream.GetStatus or decoder.Process, or any other name that starts with
+   "test.". finish ends the output and gives the program's exit status, 1 if a check failed. */
 
 static int failed;
 static void check(const char *name, bool pass, int line)
@@ -76,6 +88,13 @@ static LPDIRECTSOUND open_device()
     return sound;
 }
 
+static WAVEFORMATEX pcm_format(unsigned bits, unsigned channels, DWORD rate = 48000)
+{
+    WORD align = bits / 8 * channels;
+    WAVEFORMATEX wave = {WAVE_FORMAT_PCM, (WORD)channels, rate, rate * align, align, (WORD)bits, 0};
+    return wave;
+}
+
 static DSBUFFERDESC buffer_desc(WAVEFORMATEX *format, DWORD size)
 {
     DSBUFFERDESC desc = {};
@@ -83,6 +102,18 @@ static DSBUFFERDESC buffer_desc(WAVEFORMATEX *format, DWORD size)
     desc.lpwfxFormat = format;
     desc.dwBufferBytes = size;
     return desc;
+}
+
+/* The caller keeps the samples until the buffer is released. */
+static LPDIRECTSOUNDBUFFER open_buffer(LPDIRECTSOUND sound, WAVEFORMATEX *wave, void *data, DWORD bytes, DWORD flags = 0)
+{
+    DSBUFFERDESC desc = buffer_desc(wave, 0);
+    desc.dwFlags = flags;
+    LPDIRECTSOUNDBUFFER b = NULL;
+    sound->CreateSoundBuffer(&desc, &b, NULL);
+    IDirectSoundBuffer_SetHeadroom(b, 0);
+    IDirectSoundBuffer_SetBufferData(b, data, bytes);
+    return b;
 }
 
 static LPDIRECTSOUNDSTREAM open_stream(LPDIRECTSOUND sound, WAVEFORMATEX *wave, DWORD capacity,
@@ -96,6 +127,7 @@ static LPDIRECTSOUNDSTREAM open_stream(LPDIRECTSOUND sound, WAVEFORMATEX *wave, 
     LPDIRECTSOUNDSTREAM stream = NULL;
     HRESULT hr = IDirectSound_CreateSoundStream(sound, &desc, &stream, NULL);
     CHECK(IDirectSound_CreateSoundStream, SUCCEEDED(hr) && stream);
+    IDirectSoundStream_SetHeadroom(stream, 0);
     return stream;
 }
 
@@ -113,9 +145,12 @@ static DWORD stream_status(LPDIRECTSOUNDSTREAM s)
     CHECK(stream.GetStatus, SUCCEEDED(hr));
     return status;
 }
-#else
-/* ---- the tests in C: they write the sounds or numbers that test.py judges ---- */
+#elif !defined(__aarch64__)
+/* The C test programs use native pointers in the game's records.
+   When __aarch64__ is defined, those fields are four bytes.
+   observe_test.c needs only the declarations above. */
 
+#include "routing.h"
 #include <string.h>
 #include <time.h>
 #include "../runtime/monotonic.h"
@@ -152,14 +187,20 @@ static inline void test_fill_pairs(int16_t *out, unsigned frames, int16_t (*left
     }
 }
 
+/* The effects image numbers its two rooms in reverse order. */
+enum { first_room_effect = 9, second_room_effect = 8, crosstalk_effect = 10 };
+
+ENTRY(IDirectSoundBuffer_SetHeadroom, 8);
+ENTRY(IDirectSoundStream_SetHeadroom, 8);
 ENTRY(XAudioDownloadEffectsImage, 16);
 ENTRY(XAudioSetEffectData, 12);
 
-/* A room as the game sets one: the effects image, then the description of
-   its effect. */
+/* Loads the effects image with EFFECT as the reverb index.
+   Returns 1 if the call succeeds and supplies an image.
+   As in the game, test_set_room then supplies the effect description. */
 static inline int test_load_effects(unsigned effect)
 {
-    DSEFFECTIMAGELOC location = {.dwI3DL2ReverbIndex = effect, .dwCrosstalkIndex = 10};
+    DSEFFECTIMAGELOC location = {.dwI3DL2ReverbIndex = effect, .dwCrosstalkIndex = crosstalk_effect};
     LPDSEFFECTIMAGEDESC image = NULL;
     return XAudioDownloadEffectsImage("room", &location, XAUDIO_DOWNLOADFX_XBESECTION, &image) == S_OK && image;
 }
@@ -172,5 +213,42 @@ static inline void test_set_room(unsigned effect, const port_dsi3dl2reverb *sett
     room.I3DL2Reverb = *settings;
     XAudioSetEffectData(effect, &room, NULL);
 }
+
+/* In the position and level tests the early reflections arrive together
+   0.15 s after the direct sound, so each path can be measured separately. */
+enum { test_room_delay = 3 * sound_output_rate / 20 };
+
+/* Fill a sound with samples at least 3000 from zero, the odd ones negative. */
+static inline void test_fill_level_samples(int16_t *samples, unsigned count)
+{
+    for (unsigned i = 0; i < count; ++i) {
+        int value = (int)(3000 + (i * 7919u) % 5000u);
+        samples[i] = (int16_t)(i % 2 ? -value : value);
+    }
+}
+
+/* The first room returns all five reflections together after test_room_delay
+   frames. ROLLOFF is its loss over distance. */
+static inline void test_set_reflection(float rolloff)
+{
+    test_set_room(first_room_effect, &(const port_dsi3dl2reverb){
+        .flDecayTime = 1, .flDecayHFRatio = 1, .flReflectionsDelay = (float)test_room_delay / sound_output_rate,
+        .lReverb = -10000, .flHFReference = 5000, .flRoomRolloffFactor = rolloff});
+}
+
+/* Loads the first room with only early reflections. Returns zero if the image fails to load. */
+static inline int test_load_reflection(void)
+{
+    if (!test_load_effects(first_room_effect))
+        return 0;
+    test_set_reflection(0);
+    return 1;
+}
+
+ENTRY(DirectSoundCreateBuffer, 8);
+ENTRY(IDirectSoundBuffer_SetMixBins, 8);
+ENTRY(IDirectSoundBuffer_SetMinDistance, 12);
+ENTRY(IDirectSoundBuffer_SetMaxDistance, 12);
+ENTRY(IDirectSoundBuffer_SetRolloffFactor, 12);
 #endif
 #endif

@@ -1,4 +1,6 @@
-/* Decoder format, finite callback input, bounded silent output and release. */
+/* Tests the game's in-memory music decoder (decoder.c): the format it reports, what it asks of the game's
+   read callback, silence within the packet for input that is no music, the end of the input, and the
+   release. */
 #include "checks.h"
 
 struct source {
@@ -24,9 +26,9 @@ int main()
     memset(src.bytes, 0x51, sizeof(src.bytes));
     WAVEFORMATEX format;
     memset(&format, 0xfd, sizeof(format));
-    XMediaObject *decoder = NULL;
-    WmaCreateInMemoryDecoder(read_source, &src, 1, &format, &decoder);
-    CHECK(WmaCreateInMemoryDecoder, decoder && format.wFormatTag == WAVE_FORMAT_PCM &&
+    XWmaFileMediaObject *decoder = NULL;
+    WmaCreateInMemoryDecoderEx(read_source, &src, PORT_WMA_YIELD_RATE, &format, &decoder);
+    CHECK(WmaCreateInMemoryDecoderEx, decoder && format.wFormatTag == WAVE_FORMAT_PCM &&
           format.nChannels == 2 && format.nSamplesPerSec == 44100 && format.nAvgBytesPerSec == 176400 &&
           format.nBlockAlign == 4 && format.wBitsPerSample == 16 && format.cbSize == 0);
     if (!decoder) return finish();
@@ -41,7 +43,7 @@ int main()
         bool silent = samples[0] == 0xaa && samples[17] == 0xaa;
         for (int j = 1; j <= 16; ++j)
             silent = silent && !samples[j];
-        CHECK(decoder.Process, SUCCEEDED(hr) && done == 16 && state == 0 && silent);
+        CHECK(decoder.Process, SUCCEEDED(hr) && done == 16 && state == XMEDIAPACKET_STATUS_SUCCESS && silent);
     }
     /* music.c reads the first 16 bytes to identify the container.
        It does not recognize this input, so it starts again at offset zero

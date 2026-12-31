@@ -3,37 +3,41 @@
    Value-initialization with new T() can clear that field. */
 
 #include <new>
+#include <string.h>
 #include "physics_allocator.h"
 
-/* Fill each block with 0xcd and keep its requested size and tag outside the block. */
-c_havok_block_release_view *g_havok_memory_allocator;
+/* The physics constructors allocate their blocks through this pointer. port_make_memory sets it. */
+c_physlib_block_release_view *g_physlib_memory_allocator;
 
 struct s_port_block
 {
 	unsigned char *start;
 	long size, tag;
 };
-static s_port_block port_blocks[64];
-static int port_block_count;
-static long port_room[0x4000];
-static long port_used;
 
-class c_port_memory : public c_havok_memory_allocator
+enum { k_maximum_test_blocks = 64, k_test_storage_longs = 0x4000 };
+static s_port_block port_blocks[k_maximum_test_blocks];
+static int port_block_count;
+static long port_room[k_test_storage_longs];
+static long port_bytes_used;
+
+/* Fills each block with 0xcd and records its requested size and tag in port_blocks.
+   Tests must leave enough room in port_blocks for every allocation and in port_room for the blocks,
+   including the rounding and the gap after each block. The allocator checks neither limit. */
+class c_port_memory : public c_physlib_memory_allocator
 {
 public:
 	virtual void *allocate_block(long size, long tag)
 	{
 		s_port_block &block = port_blocks[port_block_count++];
-		block.start = (unsigned char *)port_room + port_used;
+		block.start = (unsigned char *)port_room + port_bytes_used;
 		block.size = size;
 		block.tag = tag;
-		for (long i = 0; i < size; i++)
-		{
-			block.start[i] = 0xcd;
-		}
+		if (size > 0)
+			memset(block.start, 0xcd, size);
 		long const alignment = 16, gap = 16;
 		long const rounded_size = (size + alignment - 1) & ~(alignment - 1);
-		port_used += rounded_size + gap;
+		port_bytes_used += rounded_size + gap;
 		return block.start;
 	}
 };
@@ -42,7 +46,7 @@ public:
    retains its allocation size and holds one reference. */
 static void port_check_block(void *object, long size, long tag, char const *what)
 {
-	s_havok_block_header const *header = (s_havok_block_header const *)object;
+	s_physlib_block_header const *header = (s_physlib_block_header const *)object;
 	int found = 0;
 
 	for (int i = 0; i < port_block_count; i++)
@@ -61,5 +65,5 @@ static void port_make_memory(void)
 {
 	static long room[sizeof(c_port_memory) / sizeof(long)];
 
-	g_havok_memory_allocator = (c_havok_block_release_view *)::new (room) c_port_memory;
+	g_physlib_memory_allocator = (c_physlib_block_release_view *)::new (room) c_port_memory;
 }

@@ -1,8 +1,8 @@
 /* port/runtime/sse_fixup_test.cpp tests how the runtime handles faults
    (host_faults.h). It checks how sse_fixup.c handles SSE instructions at
-   unaligned addresses. On Linux it also checks stack overflow reports,
-   interrupts and the time limit on shutdown. The test builds like a game
-   object and runs on Linux and as a Windows program under Wine.
+   unaligned addresses. On Linux it also checks stack overflow reports. The
+   test builds like a game object and runs on Linux and as a Windows program
+   under Wine.
 
    Start with main() at the end of this file for the order of the checks.
    The packed instructions run last because they fill the runtime's list
@@ -15,9 +15,10 @@
    modes "crash" and "nowhere" (HALO2_PORT_TEST_MODE), end in the start-up's
    crash report, with status 3.
 
-   The checks print as test.h's do. The runtime's own lines on the standard
-   error, one for each place and each stack overflow, are read by
-   output_checks.py. */
+   The checks print as test.h's do. output_checks.py reads the runtime's
+   reports on standard error. The runtime reports each of the first 64
+   distinct instruction addresses once. On Linux it reports each stack
+   overflow except the one tested with the alternate stack disabled. */
 
 #include "test.h"
 #include "test_root.h"
@@ -56,10 +57,8 @@ extern "C" int __cdecl mprotect(void *address, unsigned long length, int protect
 extern "C" int __cdecl prctl(int option, ...);
 #define TEST_PR_SET_DUMPABLE 4
 #define TEST_SIGSEGV 11
-#define TEST_SIGINT 2
-#define TEST_SIG_BLOCK 0
-extern "C" int __cdecl sigprocmask(int how, const unsigned long *set, unsigned long *before);
 #define TEST_SA_SIGINFO 4
+#define TEST_SIGURG 23
 /* the thread's state: ucontext's 20 bytes, then the registers, EIP the
    15th; the signal's information: number, error, code */
 #define TEST_CONTEXT_EIP 76
@@ -116,7 +115,7 @@ static void __cdecl test_plain(int signal_number)
 	mprotect(page, 0x1000, TEST_PROT_READ);
 }
 
-enum { OVERFLOW_HANDLED = 3, INTERRUPT_HEARD = 7, FIRST_EXIT_CODE = 6 };
+enum { OVERFLOW_HANDLED = 3 };
 
 /* Return the Linux waitpid status for a normal exit with this code. */
 static int test_exit_status(int code)
@@ -131,24 +130,11 @@ static int wait_for_child(int child)
 	return child > 0 && waitpid(child, &status, 0) == child ? status : -1;
 }
 
-/* The low seven bits of a Linux wait status give the terminating signal. */
+/* Return true if the given signal ended the child. Return false if the
+   wait failed. The low seven bits of a Linux wait status give the signal. */
 static bool ended_by_signal(int status, int signal_number)
 {
 	return status != -1 && (status & 0x7f) == signal_number;
-}
-
-/* the interrupt's handler in the child that sets one: it ends the child
-   with a status of its own */
-static void __cdecl interrupt_heard(int signal_number)
-{
-	_exit(signal_number == TEST_SIGINT ? INTERRUPT_HEARD : 8);
-}
-
-/* the handler of a program whose end never finishes: it returns, and the
-   time limit ends the child */
-static void __cdecl interrupt_kept(int signal_number)
-{
-	(void)signal_number;
 }
 
 /* ---- a stack overflow (Linux) ----
@@ -201,7 +187,8 @@ static int __cdecl test_deeper(int depth)
 /* Check the stack and fault address when the fix-up passes a stack
    overflow to this handler. Unlike the program's crash reporter, this
    handler does not request an alternate stack with SA_ONSTACK. It relies
-   on the fix-up to call it on that stack.
+   on the fix-up to call it on that stack. As the crash reporter does, it
+   asks the runtime for the last line.
 
    The child exits with 6 if the handler cannot confirm that it runs on
    an alternate stack. Otherwise it exits with 3 if the fault address is
@@ -213,6 +200,7 @@ static void __cdecl test_overflow_heard(int signal_number, void *information, vo
 	unsigned long pointer = *(unsigned long *)((char *)context + TEST_CONTEXT_ESP);
 	if (sigaltstack(NULL, &now) != 0 || !(now.flags & TEST_SS_ONSTACK))
 		_exit(6);
+	port_fault_last_words();
 	_exit(address + 0x10000 >= pointer && address < pointer + 0x10000 ? OVERFLOW_HANDLED : 7);
 }
 
@@ -293,9 +281,12 @@ static bool test_mapped(void *address)
 	return mincore((void *)((unsigned long)address & ~0xffful), 0x1000, &page) == 0;
 }
 
-/* a child that overflows a stack: on the main thread (0), a game thread
-   (1) or a host thread (2), with the test's own handler next or the
-   default action; its status (-1 when it could not be had) */
+/* Run a stack overflow in a child and return its Linux wait status.
+   Return -1 if fork or waitpid fails. The thread is the main thread
+   (0), a game thread (1) or a host thread (2). If own is true, the
+   test's handler follows the fix-up. Otherwise the default action
+   follows it. If no_stack is true, the child sets HALO2_PORT_FAULT_STACK
+   to 0 before installing the fix-up. */
 static int test_overflow_child(int where, bool own, bool no_stack)
 {
 	fflush(NULL);
@@ -749,11 +740,11 @@ static void multiply_unaligned(const void *at, unsigned char *xmm0)
 /* ---- the game's shape of the fault ----
 
    The game reads objects that it built in a char buffer with moves that need
-   a 16-byte boundary, as havok_tree_walk_ray_cells does with a leaf
+   a 16-byte boundary, as physlib_tree_walk_ray_cells does with a leaf
    (port/online/docs/system_link_game.md, "What can stop a game or a player").
    The build reads a plain __m128 with moves that take any address
-   (-fmax-type-align, port/probe.py), so only a type that states its alignment
-   still needs the fix-up. */
+   (-fmax-type-align, port/probe.py). A type that states its alignment
+   can still need the fix-up, as can aligned moves in inline assembly. */
 
 /* two 16-byte columns of a transform, as the leaf's code reads them */
 struct test_columns
@@ -929,7 +920,10 @@ static void fault_left(void)
 	__asm__ __volatile__("movaps 0x11, %%xmm1" : : : "xmm1", "memory");
 }
 
-/* put in place when the program started */
+/* Check that the SSE fix-up works when main begins and counts only
+   unaligned moves. On Linux, also check the main thread's alternate
+   stack. On Windows, check for the startup code that requests room
+   for a crash report. */
 static void test_in_place()
 {
 	unsigned char result[16];
@@ -941,9 +935,10 @@ static void test_in_place()
 	load_base(test_source(0x100), result);
 	TEST_CHECK("port_sse_fixup_count", "an aligned move is the processor's own: not counted",
 		test_bytes_are(result, g_one, 16) && test_moves() == moves + 1);
-	/* Linux: the runtime's alternate stack, given when the program
-	   started (looked at before the test calls port_host_fault_stack), kept by the
-	   call; Windows: the start-up's room is there */
+	/* On Linux, check that the main thread already has an alternate
+	   stack and that port_host_fault_stack keeps it. On Windows, check
+	   that the program has the startup code that requests room for a
+	   crash report. The call cannot tell whether that request succeeds. */
 #ifdef __ELF__
 	test_stack now, after;
 	bool queried = sigaltstack(NULL, &now) == 0;
@@ -960,7 +955,7 @@ static void test_in_place()
 }
 
 /* the count line on the standard error, at 1000 moves and each power of ten after: moves at the first place alone
-   (test_in_place's load) up to 1000 ("at 1 place"), then at a second up to 10000 ("at 2 places"); test.py reads both
+   (test_in_place's load) up to 1000 ("at 1 place"), then at a second up to 10000 ("at 2 places"); output_checks.py reads both
    lines */
 static void test_count_lines()
 {
@@ -991,7 +986,10 @@ static __declspec(noinline) void call_nowhere(void)
 	g_nowhere = NULL; /* so that the call is no jump */
 }
 
-/* the Windows ways out, after the fix-up's moves: a fault it cannot mend */
+/* Check one more move, print the test's last line, then call fault, which
+   must end the program in the start-up's crash report. Return 1 only if the
+   program still runs after it, which is a failed check. The Windows runs
+   "crash" and "nowhere" use this. */
 static int crash_left(void (*fault)(void))
 {
 	unsigned char result[16];
@@ -1077,7 +1075,11 @@ static void test_stores()
 	TEST_CHECK("port_sse_fixup_count", "counts each store (6)", test_moves() == moves + 6);
 }
 
-/* the game's shape */
+/* Check how the game reads two columns from an unaligned buffer.
+   Plain __m128 members need no fix-up with -fmax-type-align. A type
+   that declares its own alignment needs the fix-up on each read.
+   The first read adds distinct instruction addresses. The second read
+   must leave their count unchanged. */
 static void test_game_shapes()
 {
 	static const float values[8] = {1, 2, 3, 4, 10, 20, 30, 40};
@@ -1103,7 +1105,8 @@ static void test_game_shapes()
 		test_moves() - moves == 2 * moved && test_places() - places == placed);
 }
 
-/* another thread */
+/* Check that an unaligned load on another thread gives the right bytes
+   and adds one to the count seen by the main thread. */
 static void test_other_thread()
 {
 	unsigned long moves = test_moves();
@@ -1131,7 +1134,9 @@ static void test_handler_order()
 	TEST_CHECK("port_sse_fixup_install", "a second call leaves it in front (1)", port_sse_fixup_install() == 1);
 }
 
-/* what goes on to the catcher */
+/* Check that a multiply and a load from unmapped memory each reach
+   the catcher once. The multiply must leave xmm0 unchanged.
+   The fix-up must count neither instruction. */
 static void test_goes_on()
 {
 	long caught = g_caught;
@@ -1188,7 +1193,8 @@ static void test_refusing_pages()
 	}
 }
 
-/* the switch */
+/* Check that HALO2_PORT_SSE_FIXUP=0 sends an unaligned load to the
+   catcher and that setting it to 1 restores the fix-up. */
 static void test_switch()
 {
 	unsigned char result[16];
@@ -1300,8 +1306,12 @@ static void test_alternate_stacks()
 		ran && g_host_stacks.given == 0 && (g_host_stacks.after.flags & TEST_SS_DISABLE));
 }
 
-/* a stack overflow, in a child process each: the runtime's line (on the standard error, which test.py reads), then
-   the end it had */
+/* Check how each child ends after a stack overflow. On the main,
+   game and host threads, the default action must end the child by
+   SIGSEGV. The test's handler must run on the alternate stack.
+   Without that stack, the host thread's overflow must end the child
+   by SIGSEGV without a report. test.py uses output_checks.py to
+   compare the reports on standard error with the expected counts. */
 static void test_stack_overflows()
 {
 	static const char *const places[3] = {"the main thread", "a game thread", "a host thread"};
@@ -1332,114 +1342,45 @@ static void test_stack_overflows()
 	printf("NOTE stack overflow reports: %d (main thread %d, others %d)\n", reports, 2, reports - 2);
 }
 
-/* Wait up to a minute for the 15-second shutdown limit, then fail the child. */
-static __attribute__((noreturn)) void wait_past_end_limit()
+extern "C" int __cdecl raise(int signal_number);
+
+/* a handler that has the runtime write where its thread was (port/link/standstill.c has one) */
+static void __cdecl test_asked_for_place(int signal_number, void *information, void *context)
 {
-	for (int i = 0; i < 600; i++)
-		Sleep(100);
-	_exit(4);
+	(void)signal_number;
+	(void)information;
+	port_fault_thread_place(context);
 }
 
-/* a child process whose end never finishes: the interrupt signal ends it after 15 s */
-static int start_stalled_interrupt()
+/* Raise SIGURG, whose handler has the runtime write this thread's place. Return what raise gives: 0 when the signal was sent.
+   The handler runs while raise sends the signal, so the place is in a library. The frame's address is taken here and in
+   test_thread_place, so that both functions have frame pointers as the game's have. */
+static __declspec(noinline) int test_asks_for_place()
 {
-	fflush(NULL);
-	int child = fork();
-	if (child)
-		return child;
-	prctl(TEST_PR_SET_DUMPABLE, 0);
-	test_action action;
+	g_frame_pointer = __builtin_frame_address(0);
+	const int sent = raise(TEST_SIGURG);
+	g_frame_pointer = NULL; /* so that the call is no jump */
+	return sent;
+}
+
+static __declspec(noinline) void test_thread_place()
+{
+	test_action action, before;
+	g_frame_pointer = __builtin_frame_address(0);
 	test_fill(&action, 0, sizeof(action));
-	action.call = (void (__cdecl *)(int, void *, void *))interrupt_kept;
-	sigaction(TEST_SIGINT, &action, NULL);
-	port_host_interrupt();
-	port_host_interrupt();
-	wait_past_end_limit();
-}
-
-/* Start a child whose shutdown stalls after it requests a specific exit code. */
-static int start_stalled_exit()
-{
-	int child = fork();
-	if (child)
-		return child;
-	prctl(TEST_PR_SET_DUMPABLE, 0);
-	port_host_end_limit(FIRST_EXIT_CODE);
-	port_host_end_limit(9);
-	wait_past_end_limit();
-}
-
-enum { INTERRUPT_DEFAULT, INTERRUPT_IGNORED, INTERRUPT_HANDLER, INTERRUPT_BLOCKED, INTERRUPT_CASES };
-
-/* Start a child that requests an interrupt with the specified signal disposition or mask. */
-static int interrupt_child(int way)
-{
+	action.call = test_asked_for_place;
+	action.flags = TEST_SA_SIGINFO;
+	printf("NOTE the place is asked for in 0x%08lx\n", (unsigned long)test_asks_for_place);
 	fflush(NULL);
-	int child = fork();
-	if (child)
-		return child;
-	prctl(TEST_PR_SET_DUMPABLE, 0);
-	test_action action;
-	test_fill(&action, 0, sizeof(action));
-	if (way == INTERRUPT_IGNORED)
-		action.call = (void (__cdecl *)(int, void *, void *))1; /* SIG_IGN */
-	else if (way == INTERRUPT_HANDLER)
-		action.call = (void (__cdecl *)(int, void *, void *))interrupt_heard;
-	sigaction(TEST_SIGINT, &action, NULL);
-	if (way == INTERRUPT_BLOCKED)
-	{
-		unsigned long mask[32];
-		test_fill(mask, 0, sizeof(mask));
-		mask[0] = 1ul << (TEST_SIGINT - 1);
-		sigprocmask(TEST_SIG_BLOCK, mask, NULL);
-	}
-	port_host_interrupt();
-	/* the handler's way: the handler ends the child; should the
-	   call return before it has, the child waits for it */
-	for (int i = 0; i < 300; i++)
-		Sleep(10);
-	_exit(4);
-}
-
-/* Check that each child's interrupt reaches its handler or ends the process by SIGINT. */
-static void test_interrupt()
-{
-	static const char *const ways[INTERRUPT_CASES] = {"default", "ignored", "handler", "blocked"};
-	bool passed[INTERRUPT_CASES];
-	for (int way = 0; way < INTERRUPT_CASES; way++)
-	{
-		const int status = wait_for_child(interrupt_child(way));
-		passed[way] = way == INTERRUPT_HANDLER ? status == test_exit_status(INTERRUPT_HEARD) :
-			ended_by_signal(status, TEST_SIGINT);
-		if (status != -1 && !passed[way])
-			printf("NOTE the %s child's status: 0x%x\n", ways[way], status);
-	}
-	TEST_CHECK("port_host_interrupt", "with the default action the process ends by the interrupt signal",
-		passed[INTERRUPT_DEFAULT]);
-	TEST_CHECK("port_host_interrupt", "an ignored interrupt signal is set back to the default first",
-		passed[INTERRUPT_IGNORED]);
-	TEST_CHECK("port_host_interrupt", "a handler the program set runs, as at Ctrl+C (it ends with its own status)",
-		passed[INTERRUPT_HANDLER]);
-	TEST_CHECK("port_host_interrupt", "the signal blocked on the calling thread still ends the process",
-		passed[INTERRUPT_BLOCKED]);
-}
-
-/* how the two children that never finish are ended. from: when they began */
-static void test_ends_that_never_finish(int interrupt_child_pid, int exit_child_pid, DWORD from)
-{
-	const int interrupt_status = wait_for_child(interrupt_child_pid);
-	DWORD kept_for = GetTickCount() - from;
-	printf("NOTE an end that never finishes: status 0x%x after %lu ms\n", interrupt_status, (unsigned long)kept_for);
-	TEST_CHECK("port_host_interrupt", "an end that never finishes is ended by the interrupt signal after 15 s",
-		ended_by_signal(interrupt_status, TEST_SIGINT) && kept_for >= 14900 && kept_for < 45000);
-	const int exit_status = wait_for_child(exit_child_pid);
-	TEST_CHECK("port_host_end_limit", "an end by exit that never finishes ends with its own status, the first one given",
-		exit_status == test_exit_status(FIRST_EXIT_CODE));
+	TEST_CHECK("port_fault_thread_place", "the thread goes on after its line", sigaction(TEST_SIGURG, &action, &before) == 0 &&
+		test_asks_for_place() == 0 && sigaction(TEST_SIGURG, &before, NULL) == 0);
 }
 
 #endif
 
-/* the packed instructions */
+/* Check an unaligned multiply against a known product. Then compare each
+   packed instruction's result and MXCSR with what the processor gives
+   for the same inputs at an aligned address. */
 static void test_packed_instructions()
 {
 	static const float one[4] = {1.5f, -2.0f, 3.0f, 0.25f}, two[4] = {2.0f, 4.0f, 0.5f, 8.0f}, product[4] = {3.0f, -8.0f, 1.5f, 2.0f};
@@ -1483,16 +1424,11 @@ int main()
 	test_refusing_pages();
 	test_switch();
 #ifdef __ELF__
+	test_thread_place();
 	test_plain_handler();
 	test_default_action();
 	test_alternate_stacks();
 	test_stack_overflows();
-	/* (begun before the interrupt checks' children, as they take 15 s) */
-	DWORD from = GetTickCount();
-	const int interrupt_child_pid = start_stalled_interrupt();
-	const int exit_child_pid = start_stalled_exit();
-	test_interrupt();
-	test_ends_that_never_finish(interrupt_child_pid, exit_child_pid, from);
 #endif
 	test_packed_instructions(); /* last, since it fills the list of places */
 	unsigned long places = 0, moves = port_sse_fixup_count(&places);

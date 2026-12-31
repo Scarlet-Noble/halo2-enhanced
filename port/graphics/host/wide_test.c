@@ -1,12 +1,14 @@
-/* Tests how the Vulkan backend writes triangle records and sets the
-   depth of their corners. Start with main for the comparisons on random
-   draws and test_corners_depth for the check at each pixel.
+/* Tests how the Vulkan backend writes triangle records, sets corner
+   depth and selects shader keys for alpha tests. Start with main for
+   the list of checks, test_random_draws for the record comparisons
+   and test_corners_depth for the check at each pixel.
 
    The test compares records written from SSE registers by port_vk_record_wide
    in vulkan/corners_wide.h with records written one number at a time.
    It also checks that looking up corners by vertex index gives the same
    records and counts as supplying whole triangles. Where the lighter
-   calculation applies, its corners must match the full calculation bit for bit.
+   calculation applies, its corners must match the full calculation bit for bit,
+   also where the triangles of a draw share their vertices.
 
    Each draw has a random pixel state (stages on and off, their texture modes with the
    cube map's and the dot-product reads' among them, sizes, linear or not,
@@ -21,7 +23,8 @@
    its levels on the stages on, its planes on the stages read) and the
    count of triangles past level 0 the same.
 
-   Then the corners' own depth, with the depth on w (port_vk_nearest): no
+   Then the corners' own depth, with the depth on w (port_vk_nearest). It is
+   one depth for all three corners, a lower bound on the depth of every pixel. No
    pixel of a triangle may lie before it, however thin the triangle is or
    however far it goes away from the eye, or the card leaves out pixels it
    should draw.
@@ -37,6 +40,8 @@
 #include <string.h>
 
 #include "../graphics.h"
+#include "../graphics_triangles_internal.h"   /* PORT_DEPTH_WINDOW_Z */
+#include "../graphics_shader_internal.h"   /* OP_MODE and PORT_SHADER_COMPARE_NEVER */
 
 #define TEST_NAME "wide"
 #include "host_test.h"
@@ -73,9 +78,22 @@ static float test_odd(void)
 	}
 }
 
+/* The texture modes this test uses, as in enum port_texture_mode (graphics_pixel.h), and 0 for a stage that is off. */
+enum
+{
+	TEST_TEXTURE_OFF = 0, TEST_TEXTURE_FLAT = 1, TEST_TEXTURE_VOLUME_OR_SHADOW = 2, TEST_TEXTURE_CUBE = 3,
+	TEST_TEXTURE_COORDINATES = 4, TEST_TEXTURE_DOT_FLAT = 9, TEST_TEXTURE_DOT_CUBE = 11,
+	TEST_TEXTURE_REFLECTION = 12, TEST_TEXTURE_DOT = 17
+};
+
+/* Fill in a random pixel state. The table of modes gives the common flat read four chances. */
 static void test_draw_state(struct port_pixel_state *state)
 {
-	static DWORD const modes[] = { 0, 1, 1, 1, 1, 2, 3, 4, 9, 11, 12, 17 };
+	static DWORD const modes[] = {
+		TEST_TEXTURE_OFF, TEST_TEXTURE_FLAT, TEST_TEXTURE_FLAT, TEST_TEXTURE_FLAT, TEST_TEXTURE_FLAT,
+		TEST_TEXTURE_VOLUME_OR_SHADOW, TEST_TEXTURE_CUBE, TEST_TEXTURE_COORDINATES, TEST_TEXTURE_DOT_FLAT,
+		TEST_TEXTURE_DOT_CUBE, TEST_TEXTURE_REFLECTION, TEST_TEXTURE_DOT
+	};
 	static float const biases[] = { 0.0f, 0.0f, 0.0f, -0.0f, 0.5f, -0.5f, 1.0f, -3.0f, 0.25f, 16.0f };
 	DWORD stage;
 	memset(state, 0, sizeof(*state));
@@ -102,6 +120,7 @@ static void test_draw_state(struct port_pixel_state *state)
 	state->depth_offset_slope = test_between(-2.0f, 2.0f);
 }
 
+/* Fill in a random triangle. Nine times in sixteen, change it into one of the special cases below. */
 static void test_triangle(struct port_triangle *triangle, struct port_pixel_state const *state)
 {
 	DWORD kind = test_next() % 16;
@@ -112,7 +131,7 @@ static void test_triangle(struct port_triangle *triangle, struct port_pixel_stat
 	{
 		triangle->x[i] = cx + test_between(-reach, reach);
 		triangle->y[i] = cy + test_between(-reach, reach);
-		triangle->z[i] = test_between(0.0f, 16777215.0f);
+		triangle->z[i] = test_between(0.0f, (float)PORT_DEPTH_MAX);
 		triangle->w[i] = test_between(0.1f, 200.0f);
 		triangle->fog[i] = test_between(0.0f, 1.0f);
 		for (k = 0; k < 4; k++)
@@ -139,7 +158,9 @@ static void test_triangle(struct port_triangle *triangle, struct port_pixel_stat
 		triangle->x[i] = triangle->x[(i + 1) % 3];
 		triangle->y[i] = triangle->y[(i + 1) % 3] + (test_next() % 2 ? 0.0f : 1.0f / 4096.0f);
 		break;
-	case 4:   /* far outside */
+	/* Far outside: x up to just over twice the rasterizer's limit, sometimes y within 2 of the wide form's limit of
+	   32768 */
+	case 4:
 		triangle->x[test_next() % 3] = test_between(-2100000.0f, 2100000.0f);
 		if (test_next() & 1)
 			triangle->y[test_next() % 3] = (test_next() & 1 ? 1.0f : -1.0f) * (32768.0f + (float)(test_next() % 5) - 2.0f);
@@ -150,9 +171,10 @@ static void test_triangle(struct port_triangle *triangle, struct port_pixel_stat
 		break;
 	case 6: case 7: case 8:
 	{
-		/* a right triangle whose stages change by about as many texels a
-		   pixel as takes some stage past level 0: a half of log2(rho)
-		   and the bias at 0, 0.25 or 0.5, give or take a few last bits */
+		/* Make a right triangle with texture changes near the thresholds for reading past level 0.
+		   For each stage, choose the texels per pixel so that log2(texels per pixel) plus the
+		   stage's bias is 0, 0.25 or 0.5. Then vary the texture change by a few bits in the
+		   last place to try values on both sides. */
 		static float const levels[] = { 0.0f, 0.25f, 0.5f };
 		float side = (float)(1 + test_next() % 64);
 		triangle->x[0] = triangle->x[2] = floorf(cx) + 0.5f;
@@ -186,18 +208,21 @@ static int test_weighed(struct port_triangle const *triangle)
 		!(triangle->w[0] == triangle->w[1] && triangle->w[1] == triangle->w[2]);
 }
 
-/* the floats a shader reads, the same bits in both; the first that is not
-   (its number among the triangle's), or -1 */
+enum { PLANE_FLOATS_PER_STAGE = 12, PLANE_FLOATS = PORT_TEXTURE_STAGES * PLANE_FLOATS_PER_STAGE };
+
+/* Compare the floats a shader reads in two triangles' records, bit by bit.
+   Returns the number of the first float that differs, or -1 if none does.
+   on has a bit for each stage whose level of detail counts, planes one for each stage whose planes count. */
 static int test_same(float const *a, float const *b, DWORD on, DWORD planes)
 {
 	int i;
 	for (i = 0; i < PORT_PIXEL_TRIANGLE_FLOATS; i++)
 	{
 		int at = i - PORT_PIXEL_RECORD;
-		if (at >= PORT_PIXEL_RECORD_LODS && at < PORT_PIXEL_RECORD_LODS + 4 && !(on & (1u << at)))
+		if (at >= PORT_PIXEL_RECORD_LODS && at < PORT_PIXEL_RECORD_LODS + PORT_TEXTURE_STAGES && !(on & (1u << at)))
 			continue;
-		if (at >= PORT_PIXEL_RECORD_LOD_PLANES && at < PORT_PIXEL_RECORD_LOD_PLANES + 48 &&
-			!(planes & (1u << ((at - PORT_PIXEL_RECORD_LOD_PLANES) / 12))))
+		if (at >= PORT_PIXEL_RECORD_LOD_PLANES && at < PORT_PIXEL_RECORD_LOD_PLANES + PLANE_FLOATS &&
+			!(planes & (1u << ((at - PORT_PIXEL_RECORD_LOD_PLANES) / PLANE_FLOATS_PER_STAGE))))
 			continue;
 		if (memcmp(&a[i], &b[i], sizeof(float)) != 0)
 			return i;
@@ -205,8 +230,8 @@ static int test_same(float const *a, float const *b, DWORD on, DWORD planes)
 	return -1;
 }
 
-/* the triangles as vertices in a random order, three each, and
-   each triangle's three numbers among them */
+/* Write the triangles' corners to vertices in a random order.
+   places[t] receives the numbers of triangle t's three corners among them. */
 static void test_places(struct port_triangle const *triangles, unsigned count, struct port_vertex_out *vertices,
 	unsigned (*places)[3])
 {
@@ -250,14 +275,14 @@ static float test_step(float x)
 
 #define TEST_DEPTHS 60000
 
-/* Allow a level triangle's depth to trail its corners by eight depth steps
+/* A level triangle has one w at all three corners. Allow its depth to trail its corners by eight depth steps
    plus one part in 65536. Compare the three corners with a tighter relative tolerance. */
 #define TEST_DEPTH_ABSOLUTE_STEPS 8.0f
 #define TEST_DEPTH_RELATIVE_DIVISOR 65536.0f
 #define TEST_CORNER_RELATIVE_TOLERANCE 0x1p-22f
 
-/* Makes a triangle with depths as a level has them, near and far alike: of any shape, thin as a hair, smaller than a
-   pixel, or level (one w). */
+/* Makes a random triangle with depths as the game's scenes have them, near and far alike. It has any shape. It can be
+   thin as a hair, smaller than a pixel, or level (one w). */
 static void test_deep_triangle(struct port_triangle *triangle)
 {
 	float const cx = test_between(0.0f, 640.0f), cy = test_between(0.0f, 480.0f), reach = test_next() % 4 ? 30.0f : 1.5f;
@@ -280,12 +305,13 @@ static void test_deep_triangle(struct port_triangle *triangle)
 		triangle->w[1] = triangle->w[2] = triangle->w[0];
 }
 
-/* Returns the word of the depth at a pixel, by the steps of the software path and the shader (port_shader_depth_word). */
+/* Returns the depth word at a pixel as the software path and shader (port_shader_depth_word) calculate it.
+   Skips their near and far clip tests. */
 static float test_depth_word(float const plane[5], int x, int y, float offset)
 {
 	float const over = plane[0] + plane[1] * ((float)x - plane[3]) + plane[2] * ((float)y - plane[4]);
 	float const w = (over > 0.0f ? 1.0f / over : 0.0f) + offset;
-	return w >= 16777215.0f ? 16777215.0f : w <= 0.0f ? 0.0f : floorf(w + 0.5f);
+	return w >= (float)PORT_DEPTH_MAX ? (float)PORT_DEPTH_MAX : w <= 0.0f ? 0.0f : floorf(w + 0.5f);
 }
 
 /* Counts the pixels of a triangle that lie before its corners' own depth, and those of a level one that lie more than a
@@ -334,6 +360,8 @@ static void test_pixels(struct port_triangle const *triangle, float offset, floa
 		}
 }
 
+enum { TEST_SPIRV_HEADER_WORDS = 5, TEST_DEPTH_GREATER = 14 };
+
 /* Returns whether the shader of a draw with this depth says that no pixel lies before its corners: it then has an
    OpExecutionMode of three words, the last of them DepthGreater. */
 static int test_says_nearest(int depth)
@@ -345,55 +373,113 @@ static int test_says_nearest(int depth)
 	memset(&key, 0, sizeof(key));
 	key.depth = depth;
 	words = port_shader_fragment(&key, &count);
-	for (at = 5; words && at + 2 < count && words[at] >> 16; at += words[at] >> 16)
-		said |= words[at] == (3u << 16 | 16u) && words[at + 2] == 14u;
+	for (at = TEST_SPIRV_HEADER_WORDS; words && at + 2 < count && words[at] >> 16; at += words[at] >> 16)
+		said |= words[at] == (3u << 16 | OP_MODE) && words[at + 2] == TEST_DEPTH_GREATER;
 	free(words);
 	return said;
 }
 
-/* Check the key even for an unset function or a value outside the usual comparison range. */
+/* Stipple rows and groups of four packed texels need the same vector type. */
+static void test_integer_vectors(void)
+{
+	struct port_shader_key key = {0};
+	struct port_fragment f = {0};
+	uint32_t rows;
+	size_t count;
+	key.stipple = 1;
+	key.fixed[0] = PORT_FIXED_SET | PORT_FIXED_FOURS;
+	f.key = &key;
+	port_spirv_start(&f.s);
+	port_fragment_uniforms(&f);
+	rows = f.t_ivec4;
+	port_fragment_textures(&f);
+	test_check("stipple rows and packed texels share one integer vector type",
+		!f.s.failed && rows && f.t_ivec4 == rows);
+	free(port_spirv_finish(&f.s, &count));
+}
+
+/* In the lighter water shader, the sample and its gradients must share
+   the products that put the coordinates over q. Stop at the gradient read
+   because the subsequent combiner may legitimately repeat products. */
+static void test_bump_coordinates(void)
+{
+	struct port_shader_key key = {0};
+	size_t count = 0, at, earlier;
+	uint32_t *words;
+	int gradients = 0, repeated = 0;
+	key.light = key.program = 1;
+	key.reads = 3;
+	key.modes[0] = PORT_MODE_FLAT;
+	key.modes[1] = PORT_MODE_BUMP;
+	words = port_shader_fragment(&key, &count);
+	for (at = TEST_SPIRV_HEADER_WORDS; words && at < count && words[at] >> 16; at += words[at] >> 16)
+	{
+		if ((words[at] & 0xffff) == OP_IMAGE_SAMPLE_BY)
+		{
+			gradients = 1;
+			break;
+		}
+		if (words[at] != (5u << 16 | OP_FMUL) || at + 4 >= count)
+			continue;
+		/* A product has a type and result ID followed by its two operands. */
+		for (earlier = TEST_SPIRV_HEADER_WORDS; earlier < at; earlier += words[earlier] >> 16)
+			if (words[earlier] == words[at] && words[earlier + 3] == words[at + 3] && words[earlier + 4] == words[at + 4])
+				repeated++;
+	}
+	test_check("the lighter water shader uses gradients without repeating any coordinate product", gradients && !repeated);
+	free(words);
+}
+
+/* Check the alpha test's part of a shader key (port_shader_key_of). A test that is off, unset or always passes gives 0.
+   Any other comparison keeps its value, even one outside the usual range. */
 static void test_alpha_key(void)
 {
-	static DWORD const functions[] = { 0, D3DCMP_ALWAYS, D3DCMP_EQUAL, 0x200, 0xffffffffu };
+	static DWORD const functions[] = { 0, D3DCMP_ALWAYS, D3DCMP_EQUAL, PORT_SHADER_COMPARE_NEVER, 0xffffffffu };
 	static struct port_pixel_state state;
 	struct port_shader_key key;
 	unsigned i;
 	int good = 1;
 	for (i = 0; i < sizeof(functions) / sizeof(functions[0]); i++)
 	{
+		int const always_passes = functions[i] == 0 || functions[i] == D3DCMP_ALWAYS;
 		state.alpha_function = functions[i];
 		state.alpha_test = 0;
 		port_shader_key_of(&state, &key);
 		good &= key.alpha_function == 0;
 		state.alpha_test = 1;
 		port_shader_key_of(&state, &key);
-		good &= key.alpha_function == (i < 2 ? 0 : functions[i]);
+		good &= key.alpha_function == (always_passes ? 0 : functions[i]);
 	}
 	test_check("disabled, unset and always-pass alpha tests share a key, other comparisons keep their value", good);
 }
 
-/* Checks which shaders say so, and that the setting takes it out. */
+/* Check that a shader using w depth tells the card that no pixel lies
+   before its corners. A shader using z depth omits this guarantee.
+   Turning off the early depth test removes it for w depth too. */
 static void test_nearest_told(void)
 {
 	test_check("the shader of a draw on w tells the card that no pixel lies before its corners, one on z does not",
-		test_says_nearest(2) && !test_says_nearest(1));
+		test_says_nearest(D3DZB_USEW) && !test_says_nearest(PORT_DEPTH_WINDOW_Z));
 	port_shader_nearest_told(0);
-	test_check("and with the early test off no shader does", !test_says_nearest(2));
+	test_check("and with the early test off no shader does", !test_says_nearest(D3DZB_USEW));
 	port_shader_nearest_told(1);
 }
 
-/* Checks the corners' depth of random triangles, written both ways, against the depth at each of their pixels. */
+/* Check the corners' depth of each random triangle against the depth at
+   each of its pixels. Choose one recording mode at random per triangle.
+   The wide mode can fall back to writing one number at a time. */
 static void test_corners_depth(void)
 {
 	static struct port_pixel_state state;
 	unsigned long pixels = 0, before = 0, behind = 0, uneven = 0;
 	long d;
 	memset(&state, 0, sizeof(state));
-	state.depth = 2;
+	state.depth = D3DZB_USEW;
 	for (d = 0; d < TEST_DEPTHS; d++)
 	{
 		struct port_triangle triangle;
-		float room[PORT_PIXEL_TRIANGLE_FLOATS + 4], *record = (float *)(((uintptr_t)room + 15) & ~(uintptr_t)15), corners;
+		float record[PORT_PIXEL_TRIANGLE_FLOATS] __attribute__((aligned(16)));
+		float corners;
 		unsigned long counts[TEST_RECORD_COUNTS];
 		int i;
 		test_deep_triangle(&triangle);
@@ -415,6 +501,8 @@ static void test_corners_depth(void)
 	printf("corners' depth: %lu pixels, %lu before it, %lu of level triangles far behind it\n", pixels, before, behind);
 }
 
+/* ---- the random draws (test_random_draws) ---- */
+
 /* a draw of random triangles, written out and named by their places among its vertices */
 struct test_draw
 {
@@ -429,16 +517,21 @@ struct test_tally
 {
 	unsigned long total, wide, scalar_triangles, past;   /* triangles: all, written wide, one at a time, past level 0 */
 	unsigned long different, past_different;   /* triangles whose floats differ, draws whose count past level 0 does */
-	unsigned long placed, placed_counts;       /* records and counts that differ when made from the places */
-	unsigned long light, light_different;      /* the lighter way's triangles within the planes, and wrong ones */
+	unsigned long placed, placed_counts;       /* draw comparisons with different records or counts, respectively */
+	unsigned long light, light_different;      /* the lighter way's triangles within the planes, and draws with a wrong one */
+	unsigned long meshed, meshed_different;    /* the same where triangles share vertices */
+	unsigned long meshed_corners;              /* and the corners that these triangles took */
 };
 
+typedef float test_draw_records[TEST_MOST * PORT_PIXEL_TRIANGLE_FLOATS] __attribute__((aligned(16)));
+
 /* Compare records from whole triangles and from indexed vertices with each recording method.
-   FIRST is the first corner's offset in floats. */
-static void test_record_both_ways(struct test_draw const *draw, size_t first, float *const way[TEST_RECORD_WAYS],
+   FIRST is the first corner's offset in floats. Both buffers start with the same filler, so the parts
+   that no call writes compare equal. */
+static void test_record_both_ways(struct test_draw const *draw, size_t first, test_draw_records way[TEST_RECORD_WAYS],
 	unsigned long counts[TEST_RECORD_WAYS][TEST_RECORD_COUNTS], struct test_tally *tally)
 {
-	static float from_places[TEST_MOST * PORT_PIXEL_TRIANGLE_FLOATS + 4];
+	static test_draw_records from_places;
 	size_t const bytes = (size_t)draw->count * PORT_PIXEL_TRIANGLE_FLOATS * sizeof(float);
 	int k;
 	for (k = 0; k < TEST_RECORD_WAYS; k++)
@@ -453,10 +546,30 @@ static void test_record_both_ways(struct test_draw const *draw, size_t first, fl
 	}
 }
 
-/* the lighter way's corners of the draw by the short rule and by the full one, with a near and a far plane */
+/* Compare the lighter path's corners with the full calculation for each triangle that can share vertices.
+   On success, add the number of such triangles to *shared and return the number of corners written.
+   A triangle counts even if no other triangle uses its vertices.
+   If the results differ or the vertex list cannot be allocated, increment *different and return 0. */
+static unsigned long test_light_draw(struct test_draw const *draw, unsigned const (*places)[3], unsigned long *shared,
+	unsigned long *different)
+{
+	static float corners[3 * TEST_MOST][PORT_PIXEL_CORNER_FLOATS];
+	static uint32_t numbers[3 * TEST_MOST];
+	unsigned i, written = 0;
+	long const count = port_vulkan_light_test(&draw->state, draw->vertices, 3 * draw->count, places, draw->count, corners[0],
+		numbers);
+	*different += count < 0;
+	for (i = 0; count > 0 && i < 3 * (unsigned)count; i++)
+		written = numbers[i] >= written ? numbers[i] + 1 : written;
+	*shared += count > 0 ? (unsigned long)count : 0;
+	return written;
+}
+
+/* Compare the lighter path's shared and full rules between the clip planes, for the draw's triangles as they are and for
+   others that name the same vertices at random, so that most are named several times. */
 static void test_light_corners(struct test_draw *draw, float depth_far, struct test_tally *tally)
 {
-	unsigned t;
+	unsigned mesh[TEST_MOST][3], t;
 	draw->state.depth_near_test = 1.0f;
 	draw->state.depth_far = depth_far;
 	for (t = 0; t < 3 * draw->count; t++)
@@ -464,16 +577,15 @@ static void test_light_corners(struct test_draw *draw, float depth_far, struct t
 		draw->vertices[t].x = test_step(draw->vertices[t].x);
 		draw->vertices[t].y = test_step(draw->vertices[t].y);
 	}
-	for (t = 0; t < draw->count; t++)
-	{
-		int const same = port_vulkan_light_test(&draw->state, draw->vertices, draw->places[t]);
-		tally->light += same != 0;
-		tally->light_different += same < 0;
-	}
+	(void)test_light_draw(draw, (unsigned const (*)[3])draw->places, &tally->light, &tally->light_different);
+	for (t = 0; t < 3 * draw->count; t++)
+		mesh[t / 3][t % 3] = test_next() % (1 + draw->count);
+	tally->meshed_corners += test_light_draw(draw, (unsigned const (*)[3])mesh, &tally->meshed, &tally->meshed_different);
 }
 
-/* the wide form's floats and count held against those of one number at a time; the first five faults are told */
-static void test_compare_ways(struct test_draw const *draw, long number, float *const way[TEST_RECORD_WAYS],
+/* Compare the wide and scalar records and their counts of triangles past level 0.
+   Report the first five count differences and the first five triangles with different floats. */
+static void test_compare_ways(struct test_draw const *draw, long number, test_draw_records way[TEST_RECORD_WAYS],
 	unsigned long counts[TEST_RECORD_WAYS][TEST_RECORD_COUNTS], struct test_tally *tally)
 {
 	DWORD const needs = port_pixel_lookup_needs(draw->state.texture_modes, counts[TEST_SCALAR][ACTIVE_STAGES]);
@@ -496,15 +608,11 @@ static void test_compare_ways(struct test_draw const *draw, long number, float *
 static void test_random_draws(void)
 {
 	static struct test_draw draw;
-	static float room[TEST_RECORD_WAYS][TEST_MOST * PORT_PIXEL_TRIANGLE_FLOATS + 4];
+	static test_draw_records way[TEST_RECORD_WAYS];
 	struct test_tally tally = { 0 };
-	float *way[TEST_RECORD_WAYS];
 	unsigned t;
 	long d;
-	int k;
 	test_state = 0x243f6a8885a308d3ull;
-	for (k = 0; k < TEST_RECORD_WAYS; k++)
-		way[k] = (float *)(((uintptr_t)room[k] + 15) & ~(uintptr_t)15);
 	for (d = 0; d < TEST_DRAWS; d++)
 	{
 		unsigned long counts[TEST_RECORD_WAYS][TEST_RECORD_COUNTS];
@@ -516,7 +624,7 @@ static void test_random_draws(void)
 			test_triangle(&draw.triangles[t], &draw.state);
 		test_places(draw.triangles, draw.count, draw.vertices, draw.places);
 		test_record_both_ways(&draw, first, way, counts, &tally);
-		test_light_corners(&draw, d & 1 ? 100.0f : 16777215.0f, &tally);
+		test_light_corners(&draw, d & 1 ? 100.0f : (float)PORT_DEPTH_MAX, &tally);
 		tally.total += draw.count;
 		tally.past += counts[TEST_SCALAR][PAST_LEVEL_ZERO];
 		tally.wide += counts[TEST_WIDE][WIDE_TRIANGLES];
@@ -529,10 +637,18 @@ static void test_random_draws(void)
 	test_check("and its counts are the same", tally.placed_counts == 0);
 	test_check("the lighter corners within the planes have the same bits as by the full rule",
 		tally.light > tally.total / 3 && tally.light_different == 0);
+	test_check("and so have the corners that triangles share", tally.meshed > tally.total / 6 && tally.meshed_different == 0);
+	/* (Without sharing there would be three corners a triangle. A draw's triangles name at most one vertex more than there
+	   are triangles (test_light_corners). A vertex may take two corners, one with its own w and one with a w of 1.
+	   Only triangles that can share count in the tally. We expect fewer than two corners per such triangle
+	   on average.) */
+	test_check("a vertex that several triangles name is written once", tally.meshed_corners < 2 * tally.meshed);
 	test_check("both forms met, and both answers", tally.wide > tally.total / 2 &&
 		tally.scalar_triangles > tally.total / 50 && tally.past > tally.total / 50 && tally.past < tally.total);
 	printf("random records %lu: %lu written wide, %lu one at a time, %lu past level 0; different %lu\n", tally.total,
 		tally.wide, tally.scalar_triangles, tally.past, tally.different);
+	printf("lighter corners: %lu triangles of %lu shared theirs; %lu of a mesh took %lu corners\n", tally.light, tally.total,
+		tally.meshed, tally.meshed_corners);
 }
 
 int main(void)
@@ -541,5 +657,7 @@ int main(void)
 	test_corners_depth();
 	test_nearest_told();
 	test_alpha_key();
+	test_integer_vectors();
+	test_bump_coordinates();
 	return test_done();
 }

@@ -20,7 +20,7 @@ typedef int port_v4si __attribute__((vector_size(16)));
 
 /* The array comes first for brace initializers. Let the vector supply
    alignment so -fmax-type-align still applies through pointers. Only
-   ARM needs an explicit 16 to preserve the layout of game structures. */
+   32-bit ARM needs an explicit 16 to preserve the layout of game structures. */
 #if defined(__arm__)
 #define PORT_M128_ALIGNED __attribute__((aligned(16)))
 #else
@@ -50,7 +50,6 @@ static inline __m128 port_m128i(port_v4si v) { return port_m128((port_v4sf)v); }
 #define PORT_MAXPS(a, b) __builtin_ia32_maxps((a), (b))
 #define PORT_CMPLTPS(a, b) __builtin_ia32_cmpltps((a), (b))
 #define PORT_CMPLEPS(a, b) __builtin_ia32_cmpleps((a), (b))
-#define PORT_SQRTSS(a) port_sqrtss(a)
 #define PORT_MOVMSKPS(a) __builtin_ia32_movmskps(a)
 #define PORT_SHUFPS(a, b, i) __builtin_ia32_shufps((a), (b), (i))
 /* Take the square root of element 0 and leave elements 1 to 3 unchanged.
@@ -74,7 +73,6 @@ static inline int port_movmskps(port_v4sf a)
 #define PORT_MAXPS(a, b) port_maxps((a), (b))
 #define PORT_CMPLTPS(a, b) ((port_v4sf)((a) < (b)))
 #define PORT_CMPLEPS(a, b) ((port_v4sf)((a) <= (b)))
-#define PORT_SQRTSS(a) port_sqrtss(a)
 #define PORT_MOVMSKPS(a) port_movmskps(a)
 #define PORT_SHUFPS(a, b, i) \
 	__builtin_shufflevector((a), (b), (i) & 3, (i) >> 2 & 3, 4 + ((i) >> 4 & 3), 4 + ((i) >> 6 & 3))
@@ -92,9 +90,11 @@ static inline __m128 _mm_add_ss(__m128 a, __m128 b) { a.m128_f32[0] += b.m128_f3
 static inline __m128 _mm_sub_ss(__m128 a, __m128 b) { a.m128_f32[0] -= b.m128_f32[0]; return a; }
 static inline __m128 _mm_mul_ss(__m128 a, __m128 b) { a.m128_f32[0] *= b.m128_f32[0]; return a; }
 static inline __m128 _mm_div_ss(__m128 a, __m128 b) { a.m128_f32[0] /= b.m128_f32[0]; return a; }
-static inline __m128 _mm_sqrt_ss(__m128 a) { return port_m128(PORT_SQRTSS(a.v)); }
-/* Use the table on other processors and on x86 when requested.
-   Standalone ELF tests can omit the runtime and its selector. */
+static inline __m128 _mm_sqrt_ss(__m128 a) { return port_m128(port_sqrtss(a.v)); }
+/* _mm_rsqrt_ss approximates 1 / sqrt(x) for element 0 and leaves elements 1 to 3 unchanged.
+   It uses the table in reciprocal.h on other processors, and on x86 when
+   HALO2_PORT_RECIPROCAL=table sets port_reciprocal_by_table.
+   Standalone ELF tests can omit the runtime and this selector, so the symbol is weak there. */
 #ifdef PORT_X86_VECTORS
 #ifdef __cplusplus
 extern "C" {
@@ -153,9 +153,9 @@ static inline __m128 _mm_load_ps(float const *p) { return port_m128(*(port_v4sf 
 static inline void _mm_store_ps(float *p, __m128 a) { *(port_v4sf *)p = a.v; }
 static inline void _mm_store_ss(float *p, __m128 a) { *p = a.m128_f32[0]; }
 
-/* Prefetch into every cache level (T0) or without polluting the caches
-   (NTA). The values are what the compilers' __builtin_prefetch takes as its
-   locality: 3 for prefetcht0, 0 for prefetchnta. */
+/* Ask the processor to fetch data before the game reads it.
+   T0 suggests keeping it in every cache level. NTA suggests little or no reuse.
+   The locality argument to __builtin_prefetch is 3 for prefetcht0 and 0 for prefetchnta. */
 #define _MM_HINT_T0 3
 #define _MM_HINT_NTA 0
 #define _mm_prefetch(p, h) __builtin_prefetch((p), 0, (h))

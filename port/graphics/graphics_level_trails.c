@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "graphics_level_internal.h"
+#include "graphics_plan.h"
 
 /* What leaves a trail behind it, a rocket, a grenade, a spark of an
    explosion, has a definition of the trail among the level's tags. The
@@ -14,7 +15,11 @@
 struct port_level_trail port_level_trails[PORT_LEVEL_TRAILS];
 int port_level_trail_count;
 
-/* Byte offsets in s_contrail_definition, including its embedded shader. */
+/* The first five values are byte offsets in s_contrail_definition,
+   including its embedded shader. TRAIL_BYTES is the size of the record.
+   TRAIL_TEXTURED is the shader mode that this file handles.
+   TRAIL_BRIGHT_CORE is a bit of the combiner flags. In the sampler flags
+   bit 0 selects the nearest texel, and bits 1 and 2 clamp u and v. */
 enum
 {
 	TRAIL_BITMAP = 0x34,
@@ -23,7 +28,8 @@ enum
 	TRAIL_BLEND_MODE = 0x66,
 	TRAIL_SAMPLER_FLAGS = 0x6a,
 	TRAIL_BYTES = 0xf0,
-	TRAIL_TEXTURED = 1
+	TRAIL_TEXTURED = 1,
+	TRAIL_BRIGHT_CORE = 2
 };
 
 /* Source factor, destination factor and operation in render_state_set_blend_mode order. */
@@ -45,25 +51,26 @@ static DWORD const port_trail_blends[][3] = {
 	[TRAIL_INVERSE_CONSTANT] = {PORT_BLEND_INV_CONSTANT_COLOR, D3DBLEND_CONSTANTCOLOR, D3DBLENDOP_ADD}
 };
 
-/* Keep one copy of each trail shape that contrail_set_shader can draw. */
+/* Keep distinct shapes for textured trails drawn by contrail_set_shader.
+   Keep at most PORT_LEVEL_TRAILS shapes across all trail tags. */
 void port_level_trail_keep(DWORD data)
 {
 	unsigned char const *t = port_level_at(data, TRAIL_BYTES);
 	struct port_level_trail one;
 	unsigned blend;
 	int other;
-	if (!t || port_level_word(t + TRAIL_SHADER_MODE) != TRAIL_TEXTURED)
+	if (!t || port_word16(t + TRAIL_SHADER_MODE) != TRAIL_TEXTURED)
 		return;
-	blend = port_level_word(t + TRAIL_BLEND_MODE);
+	blend = port_word16(t + TRAIL_BLEND_MODE);
 	if (blend >= sizeof(port_trail_blends) / sizeof(port_trail_blends[0]))
 		return;
 	memset(&one, 0, sizeof(one));
 	one.blend = (unsigned char)blend;
-	one.twice = (t[TRAIL_COMBINER_FLAGS] & 2) != 0;
+	one.bright_core = (t[TRAIL_COMBINER_FLAGS] & TRAIL_BRIGHT_CORE) != 0;
 	one.clamped = t[TRAIL_SAMPLER_FLAGS] >> 1 & 3;
 	one.nearest = t[TRAIL_SAMPLER_FLAGS] & 1;
 
-	/* Try bitmap 0 and, if the set contains one, a bitmap with different
+	/* Try bitmap 0 and, if the first 256 bitmaps contain one, a bitmap with different
 	   channel precision. Each can require a different shader shape. */
 	for (other = 0; other < 2; other++)
 	{
@@ -94,53 +101,65 @@ enum
 	TRAIL_FADE_TO_HALF = 0x0c14a034
 };
 
-/* Build the trail's colour and alpha stages, then fade them by vertex alpha. */
+/* The low three nibbles select destinations for CD, AB and their sum, low to high. */
+enum
+{
+	TRAIL_AB_TO_R0 = PORT_REG_R0 << 4,
+	TRAIL_AB_TO_R0_CD_TO_V0 = TRAIL_AB_TO_R0 | PORT_REG_V0,
+	TRAIL_SUM_TO_R0 = PORT_REG_R0 << 8
+};
+
+/* The final combiner takes both color and alpha from R0, through inputs D and G. */
+enum { TRAIL_FINAL_ALPHA_R0 = (PORT_INPUT_ALPHA | PORT_REG_R0) << PORT_FINAL_G_SHIFT };
+
+/* Build the trail's color and alpha stages. The blend mode determines
+   whether vertex alpha fades color, alpha, both or neither. */
 static void port_level_trail_program(struct port_level_trail const *one, D3DPIXELSHADERDEF *p)
 {
-	/* The bright core takes three colour stages. A plain trail takes one. */
-	int const fade_stage = one->twice ? 3 : 1;
+	/* The bright core takes three color stages. A plain trail takes one. */
+	int const fade_stage = one->bright_core ? 3 : 1;
 	memset(p, 0, sizeof(*p));
-	p->PSTextureModes = 1;
+	p->PSTextureModes = PORT_MODE_FLAT;
 	p->PSAlphaInputs[0] = TRAIL_BITMAP_AND_TINT_ALPHA;
-	p->PSAlphaOutputs[0] = 0xc4;
-	p->PSRGBInputs[0] = one->twice ? TRAIL_SQUARE_BITMAP : TRAIL_BITMAP_TIMES_TINT;
-	p->PSRGBOutputs[0] = 0xc0;
-	if (one->twice)
+	p->PSAlphaOutputs[0] = TRAIL_AB_TO_R0_CD_TO_V0;
+	p->PSRGBInputs[0] = one->bright_core ? TRAIL_SQUARE_BITMAP : TRAIL_BITMAP_TIMES_TINT;
+	p->PSRGBOutputs[0] = TRAIL_AB_TO_R0;
+	if (one->bright_core)
 	{
 		p->PSRGBInputs[1] = TRAIL_SQUARE_RESULT;
-		p->PSRGBOutputs[1] = 0xc0;
+		p->PSRGBOutputs[1] = TRAIL_AB_TO_R0;
 		p->PSRGBInputs[2] = TRAIL_TINT_WITH_CORE;
-		p->PSRGBOutputs[2] = 0xc00;
+		p->PSRGBOutputs[2] = TRAIL_SUM_TO_R0;
 	}
 
 	/* The blend mode determines how vertex alpha fades the trail.
-	   Premultiplied alpha applies the fade to both alpha and colour. */
+	   Premultiplied alpha applies the fade to both alpha and color. */
 	switch (one->blend)
 	{
 	case TRAIL_ALPHA: case TRAIL_PREMULTIPLIED:
 		p->PSAlphaInputs[fade_stage] = TRAIL_FADE_ALPHA;
-		p->PSAlphaOutputs[fade_stage] = 0xc00;
+		p->PSAlphaOutputs[fade_stage] = TRAIL_SUM_TO_R0;
 		if (one->blend == TRAIL_ALPHA)
 			break;
 		/* fall through */
 	case TRAIL_ADD: case TRAIL_SUBTRACT: case TRAIL_MAXIMUM:
 		p->PSRGBInputs[fade_stage] = TRAIL_FADE_TO_BLACK;
-		p->PSRGBOutputs[fade_stage] = 0xc00;
+		p->PSRGBOutputs[fade_stage] = TRAIL_SUM_TO_R0;
 		break;
 	case TRAIL_MULTIPLY: case TRAIL_MINIMUM:
 		p->PSRGBInputs[fade_stage] = TRAIL_FADE_TO_WHITE;
-		p->PSRGBOutputs[fade_stage] = 0xc00;
+		p->PSRGBOutputs[fade_stage] = TRAIL_SUM_TO_R0;
 		break;
 	case TRAIL_DOUBLE_MULTIPLY:
 		p->PSRGBInputs[fade_stage] = TRAIL_FADE_TO_HALF;
-		p->PSRGBOutputs[fade_stage] = 0xc00;
+		p->PSRGBOutputs[fade_stage] = TRAIL_SUM_TO_R0;
 		break;
 	default:
 		break;
 	}
 	p->PSCombinerCount = (DWORD)fade_stage + 1;
-	p->PSFinalCombinerInputsABCD = 0xc;
-	p->PSFinalCombinerInputsEFG = 0x1c00;
+	p->PSFinalCombinerInputsABCD = PORT_REG_R0;
+	p->PSFinalCombinerInputsEFG = TRAIL_FINAL_ALPHA_R0;
 }
 
 /* the trail's bitmap alone on stage 0, and how it is filtered. A shape needs its header alone, no texels */
@@ -174,7 +193,7 @@ void port_level_trail_states(struct port_level_trail const *one, struct D3DBaseT
 	D3D__RenderState[D3DRS_SRCBLEND] = blend[0];
 	D3D__RenderState[D3DRS_DESTBLEND] = blend[1];
 	D3D__RenderState[D3DRS_BLENDOP] = blend[2];
-	D3D__RenderState[D3DRS_COLORWRITEENABLE] = 0x10101u;
+	D3D__RenderState[D3DRS_COLORWRITEENABLE] = PORT_WRITE_RGB;
 	D3D__RenderState[D3DRS_FOGENABLE] = 0;
 	D3D__RenderState[D3DRS_SOLIDOFFSETENABLE] = 0;
 	D3D__RenderState[D3DRS_STENCILENABLE] = 0;

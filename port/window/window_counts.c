@@ -8,7 +8,7 @@
    port_window_counts_lines logs running totals and measurements since
    the previous report every N frames shown.
 
-   Other window files and system calls report work from any thread.
+   The other window files and the backends report work, from any thread.
    The lock protects updates to the sums. */
 
 #include <pthread.h>
@@ -18,16 +18,17 @@
 
 #include "window_parts.h"
 
-/* a stretch this long between two takings of the events is counted (seconds): a window
-   unanswered for some seconds is what a desktop calls not responding */
+/* A stretch this long between two takings of the events is counted (seconds) unless
+   the window has its own thread. A window unanswered for some seconds is what a
+   desktop calls not responding. */
 #define PORT_WINDOW_UNANSWERED 0.5
 
 /* the sums; the times in seconds */
 struct port_window_sums
 {
-	/* the frames shown, those the window could not draw (hidden or minimised, or a
-	   drawing that failed), those shown twice as the window had changed, the full
-	   screen's switches, and the times it was put over its display again */
+	/* the frames whose last drawing attempt succeeded, those whose last attempt
+	   failed (even if the first succeeded), those shown twice as the window had changed,
+	   the full screen's switches, and the times it was put over its display again */
 	unsigned long frames, undrawn, redraws, switches, refits;
 	/* the system's events, the game's reads of the window's port, and the answers
 	   within long frames */
@@ -35,11 +36,12 @@ struct port_window_sums
 	/* the time in the window's calls: the opening, the frames' showing and their events,
 	   the calls before the reads, the answers */
 	double open_time, show_time, events_time, read_time, answer_time;
-	/* of the showing: its parts (PORT_WINDOW_PART_...), and the hand-overs that wait for
-	   the display's refresh */
+	/* of the showing: its parts (PORT_WINDOW_PART_...), and the hand-overs while the renderer
+	   accepts the refresh wait, even when Wayland focus loss suspends it */
 	double show_part[PORT_WINDOW_PARTS], wait_time;
 	/* the events by where they were taken: their parts, the takings and the messages by
-	   kind; and the frames that left them to the game's next read */
+	   kind; and the frames that skip the event pump after a gamepad read because the
+	   queue appears empty or the window's own thread handles the messages */
 	double event_part[PORT_WINDOW_SOURCES][PORT_WINDOW_EVENT_PARTS];
 	unsigned long takings[PORT_WINDOW_SOURCES], messages[PORT_WINDOW_SOURCES][PORT_WINDOW_MESSAGE_KINDS];
 	unsigned long left_to_read;
@@ -278,13 +280,15 @@ unsigned long port_window_reads(void)
 	return reads;
 }
 
-/* ---- the lines of the log (lock held) ---- */
+/* ---- the lines of the log. port_window_counts_lines computes the frame
+   checksum before it takes the counts lock. It holds the lock while the
+   port_window_line_* functions print the report. ---- */
 
 /* how much a time grew since the last lines, for each of COUNT frames or reads, in parts of
    a second (1e3: milliseconds, 1e6: microseconds) */
-static double port_window_each(double now, double last, unsigned long count, double parts)
+static double port_window_each(double now, double last, unsigned long count, double units_per_second)
 {
-	return count ? (now - last) * parts / count : 0.0;
+	return count ? (now - last) * units_per_second / count : 0.0;
 }
 
 /* The line of the frames and of the window's own time. PORT: the gamepad port that the keyboard and mouse stand for, from
@@ -301,7 +305,7 @@ static void port_window_line_frames(double since, int port)
 	if (port >= 0)
 		snprintf(read, sizeof(read), "%lu reads of port %d", now->reads, port + 1);
 	if (port_window_refresh_wanted())
-		snprintf(waiting, sizeof(waiting), "; of the showing, the hand-over that waits for the display's refresh "
+		snprintf(waiting, sizeof(waiting), "; of the showing, hand-over while the renderer accepts the refresh wait "
 			"%.3f ms a frame", port_window_each(now->wait_time, last->wait_time, frames, 1e3));
 	fprintf(stderr, "port window: %lu frames shown (%.2f a second over the last %lu), %lu events, %s; "
 		"the window's own time: "
@@ -388,7 +392,7 @@ static void port_window_line_picture(const struct port_window_picture *picture, 
 		fullscreen ? " (full screen)" : "", now->switches, now->redraws, now->refits, now->undrawn);
 }
 
-/* the frame itself: its pixels that are not black (LIT) and the checksum of its colours
+/* the frame itself: its pixels that are not black (LIT) and the checksum of its colors
    (port_window_frame_sum), which tell what screen the game is at */
 static void port_window_line_frame(const struct port_window_frame *frame, unsigned long lit, unsigned long sum, double at)
 {
@@ -397,10 +401,13 @@ static void port_window_line_frame(const struct port_window_frame *frame, unsign
 		frame->height, lit, (unsigned long)frame->width * frame->height, sum);
 }
 
-/* A checksum of every pixel's colour bytes in the order of the rows (blue, green, red; the
-   fourth is not shown), and in *LIT the pixels that are not black. Two frames with the same
-   sum are the same picture for every purpose here. It is the 32-bit FNV-1a sum: it starts at
-   2166136261, and each byte is xor-ed into it before it is multiplied by 16777619 */
+/* Returns a 32-bit FNV-1a checksum of the frame and puts the number of nonblack
+   pixels in *LIT. Read each row in order, taking blue, green and red from each
+   pixel. Skip the fourth byte because the window does not show it.
+   Start at 2166136261. For each byte, apply XOR to the sum and the byte,
+   then multiply the result by 16777619 and keep the low 32 bits.
+   The checksum helps compare frames in the log. It omits the dimensions,
+   and different pictures can have the same checksum. */
 static unsigned long port_window_frame_sum(const struct port_window_frame *frame, unsigned long *lit)
 {
 	unsigned long sum = 2166136261ul;
@@ -411,10 +418,10 @@ static unsigned long port_window_frame_sum(const struct port_window_frame *frame
 		const unsigned char *pixel = frame->pixels + (size_t)y * frame->pitch;
 		for (x = 0; x < frame->width; x++, pixel += 4)
 		{
-			*lit += (pixel[0] | pixel[1] | pixel[2]) != 0;
-			sum = ((sum ^ pixel[0]) * 16777619ul) & 0xfffffffful;
-			sum = ((sum ^ pixel[1]) * 16777619ul) & 0xfffffffful;
-			sum = ((sum ^ pixel[2]) * 16777619ul) & 0xfffffffful;
+			unsigned rgb = port_window_rgb(frame, pixel);
+			*lit += rgb != 0;
+			for (unsigned channel = 0; channel < 3; channel++, rgb >>= 8)
+				sum = ((sum ^ (rgb & 255)) * 16777619ul) & 0xfffffffful;
 		}
 	}
 	return sum;
@@ -446,14 +453,14 @@ void port_window_counts_lines(const struct port_window_frame *frame, const struc
 
 /* ---- the status ---- */
 
-unsigned long port_window_whole(double seconds, double parts)
+unsigned long port_window_seconds_to_units(double seconds, double units_per_second)
 {
-	return (unsigned long)(unsigned long long)(seconds * parts);
+	return (unsigned long)(unsigned long long)(seconds * units_per_second);
 }
 
 static unsigned long port_window_microseconds(double seconds)
 {
-	return port_window_whole(seconds, 1e6);
+	return port_window_seconds_to_units(seconds, 1e6);
 }
 
 void port_window_counts_status(struct port_window_status *status)
@@ -483,7 +490,7 @@ void port_window_counts_status(struct port_window_status *status)
 		for (part = 0; part < PORT_WINDOW_EVENT_PARTS; part++)
 		{
 			status->event_part_microseconds[source][part] = port_window_microseconds(now->event_part[source][part]);
-			status->event_part_nanoseconds[source][part] = port_window_whole(now->event_part[source][part], 1e9);
+			status->event_part_nanoseconds[source][part] = port_window_seconds_to_units(now->event_part[source][part], 1e9);
 		}
 	memcpy(status->messages, now->messages, sizeof(status->messages));
 	memcpy(status->takings, now->takings, sizeof(status->takings));

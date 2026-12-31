@@ -58,13 +58,13 @@ extern "C" void __cdecl port_half_blank_wait(__int64 until);
 extern "C" void __cdecl port_half_blank_pace(int half);
 
 #define VBLANK_COUNT (*(__int64 volatile *)&g_vertical_blank_counts.current)
-#define LAST_FRAME_VBLANK_COUNT (*(__int64 *)&g_main_time_last_frame_vblank_count)
+#define LAST_FRAME_VBLANK_COUNT (*(__int64 *)&g_main_time_last_frame_target_vblank)
 #define k_maximum_frame_seconds 10.0f
 
 /* the refreshes that a picture of a running level stays, at the least */
 static short least_interval(void)
 {
-	return port_frame_rate() > 30 && !game_mode_uses_network() ? 1 : 2;
+	return port_frame_rate() > 30 && !game_simulation_uses_network() ? 1 : 2;
 }
 
 /* The picture's interval. The console's two are for a level, the main menu and the Press Start screen;
@@ -74,7 +74,7 @@ static short wanted_interval(void)
 	short const display = g_runtime_device_configuration.interval;
 	short const least = least_interval();
 	if (g_current_game->is_running &&
-		(g_current_game->game_type != _game_loop_state_main_menu || window_manager_main_menu_focused()) && display < least)
+		(g_current_game->game_mode != _game_mode_main_menu || window_manager_main_menu_focused()) && display < least)
 		return least;
 	return display;
 }
@@ -117,7 +117,7 @@ double port_picture_clock(void)
 static bool wants_halves(void)
 {
 	return port_frame_rate() == 120 && main_time_is_synced_to_vblank() && g_runtime_device_configuration.interval == 1 &&
-		g_current_game->game_type != _game_loop_state_main_menu && !game_mode_uses_network();
+		g_current_game->game_mode != _game_mode_main_menu && !game_simulation_uses_network();
 }
 
 bool port_wait_by_halves(void)

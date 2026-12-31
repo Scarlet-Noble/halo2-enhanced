@@ -4,17 +4,19 @@ import json
 import os
 import shutil
 import types
+from unittest.mock import patch
 
 import run
 from driver import beside, watches
 from harness import outcome, script_copy
-from tests.common import HERE, ROOT, capture, check, line, load_drive, refused, scratch
+from tests.common import HERE, ROOT, capture, check, check_rejected, line, load_drive, refused, scratch
 
 
 @check
 def driver_dry_run():
     """link.py gets the driver as its sample module, with the run's own copy of the script, the watches and the
-    options; a dry run writes none of the files."""
+    options; a dry run writes none of the files. The driver replaces the 22 steps that tutorial.txt has between its
+    hand-over marks: 4 for volume 5, 14 for volume 0 and 4 for volume 3."""
     out = os.path.join(scratch(), "drive-dry")
     code, text = capture(["--script", "tutorial", "--name", "drv", "--seconds", "90", "--out", out, "--drive",
                           "--drive-opt", "charge=2", "--dry-run"])
@@ -63,26 +65,19 @@ def driver_refused():
 def hand_over_marks():
     """The marks between which the driver takes over come in pairs; a script without them stays whole."""
     begins, ends = script_copy.HAND_OVER + "\n", script_copy.GIVEN_BACK + "\n"
-    for bad in (begins + "+1t stick left 0 0\n", ends + begins, begins + begins + ends):
-        try:
-            script_copy.drive_cut(bad)
-        except ValueError:
-            continue
-        raise AssertionError("taken: %r" % bad)
+    check_rejected(script_copy.drive_cut, (begins + "+1t stick left 0 0\n", ends + begins, begins + begins + ends))
     assert script_copy.drive_cut("1 press a-button\n") == ("1 press a-button\n", [], 0)
 
 
 @check
 def beside_words():
-    """The words that link.py hands on to the driver."""
+    """Check how the driver parses the arguments from link.py.
+    It collects repeated --opt values and accepts a missing --held.
+    It rejects a missing --log, an option without a value and an unknown option."""
     assert beside.split_words(["--script", "S", "--log", "G", "--opt", "a=1", "--opt", "b=2"]) == {
         "--script": "S", "--log": "G", "--held": None, "--opt": ["a=1", "b=2"]}
-    for bad in (["--script", "S"], ["--script", "S", "--log"], ["--script", "S", "--log", "G", "--watch", "x"]):
-        try:
-            beside.split_words(bad)
-        except ValueError:
-            continue
-        raise AssertionError("taken: %s" % bad)
+    check_rejected(beside.split_words, (["--script", "S"], ["--script", "S", "--log"],
+                                        ["--script", "S", "--log", "G", "--watch", "x"]))
 
 
 class BesideRun:
@@ -167,14 +162,16 @@ def beside_loaded_again():
     r.errors = ["port runtime: gamepad script: 8.00 s (line 3): start-button down"]
     first = r.sample()
     first.s["kept"] = 5
-    was = first.beside_me()[0]
+    was = first.make_followers()[0]
     was.trail, was.falls = [(1.0, 2.0, 3.0)], 4
+    was.last_tick, was.boarding = 120, {"handle": 7, "step": "held"}
     r.change_driver("\nMARK = 1\n", 1)
     r.errors, r.seconds = [], 2.0
     second = r.sample()
     assert second is not first and second.s["kept"] == 5 and r.beside.made == 3
-    now = second.beside_me()[0]
+    now = second.make_followers()[0]
     assert now is not was and (now.trail, now.falls) == ([(1.0, 2.0, 3.0)], 4), vars(now)
+    assert now.last_tick == 120 and now.boarding == {"handle": 7, "step": "held"}, vars(now)
     assert now.log == second.log != was.log, vars(now)
     r.sample()
     r.sample()
@@ -207,3 +204,30 @@ def driver_lines_of_the_log():
     with open(log, "w") as f:
         f.write("drive: 1.0 s tick 3 volumes 7 pos - goal -\ndrive: 9.0 s t20: goal 27 done (inside 120 ticks)\n")
     assert outcome.driver_lines(log) == ["9.0 s t20: goal 27 done (inside 120 ticks)"]
+
+
+@check
+def script_read_once():
+    """Check that a dry run with the driver opens the original script only once."""
+    path = run.find_script("tutorial")
+    with patch("builtins.open", wraps=open) as opened:
+        code, _ = capture(["--script", "tutorial", "--drive", "--dry-run"])
+    assert code == 0
+    assert sum(call.args[0] == path for call in opened.call_args_list) == 1
+
+
+@check
+def watches_wait_for_reload():
+    """Watches from reloading take precedence and leave a level's requests for the next sample."""
+    asked = []
+    view = types.SimpleNamespace(watch=lambda *words: asked.append(words))
+    run_beside = beside.Beside({"--log": os.path.join(scratch(), "watches.log"), "--held": None}, None)
+    with run_beside.log:
+        run_beside.grow(view)
+        run_beside.wanted = ["reload"]
+        run_beside.driver = types.SimpleNamespace(s={"watch_more": ["level"]})
+        run_beside.grow(view)
+        assert run_beside.wanted is None and "watch_more" in run_beside.driver.s
+        run_beside.grow(view)
+        run_beside.grow(view)
+    assert asked == [("reload",), ("level",)]

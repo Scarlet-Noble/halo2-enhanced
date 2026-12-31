@@ -46,7 +46,7 @@ s_loaded_scenario *g_scenario;
 short g_scenario_loaded_structure;
 
 /* Advance to the next occupied slot. Return true if there is a record there.
-   The tests supply this iterator because they do not link src/data_iterator.cpp. */
+   The tests supply this iterator because they do not link src/base/data_iterator.cpp. */
 __attribute__((used)) bool data_datum_iterator_next(s_data_datum_iterator *iterator)
 {
 	iterator->index = record_pool_get_next_used_index(iterator->data, iterator->index + 1);
@@ -129,7 +129,7 @@ bool __stdcall object_move_to_clear_spot(long index, long, point3f const *positi
 
 bool object_get_platform_velocity(long, vector3f *, bool) { return false; }
 
-/* The biped radius and vehicle bounds are zero, so every offset leads to the vehicle centre. */
+/* The biped radius and vehicle bounds are zero, so every offset leads to the vehicle center. */
 static byte machine_definition[sizeof(s_biped_definition)];
 static s_tag_instance machine_tag;
 s_tag_instance *g_tag_instances = &machine_tag;
@@ -151,25 +151,34 @@ s_game_time_globals *g_game_time_globals = &game_time;
 bool cutscene_is_playing() { return scene; }
 bool __stdcall units_find_attacking_or_dying(long *) { return false; }
 bool ai_is_respawn_blocked() { return enemy_near; }
-bool game_is_cooperative() { return players_state()->player_count > 1; }
+bool game_has_coop_players() { return players_state()->player_count > 1; }
 bool game_allows_cooperative_respawn() { return !legendary; }
 bool simulation_machine_is_ready(s_machine_address const *) { return true; }
 bool biped_is_airborne(long index) { return airborne >> slot_of(index) & 1; }
 
-/* ---- script object lists, with the pool sizes from src/object_list_storage.cpp ---- */
+/* ---- script object lists, with the pool sizes from src/scripts/object_list_storage.cpp ---- */
 
 static s_record_pool list_heads, list_references;
 s_record_pool *g_object_list_headers = &list_heads, *g_object_list_references = &list_references;
-enum { k_lists = 48, k_references = 128, k_record_bytes = 12, k_bits_per_word = 32 };
+enum { k_lists = 48, k_references = 128, k_record_bytes = 12 };
+
+/* Count the bitmap words needed for one bit per record, including a partial last word. */
+static constexpr long bitmap_word_count(long count)
+{
+	return (count + k_record_pool_bit_mask) >> k_record_pool_word_shift;
+}
+static_assert(bitmap_word_count(0) == 0 && bitmap_word_count(32) == 1 && bitmap_word_count(33) == 2,
+	"only a nonempty group of 32 records needs a bitmap word");
+
 static byte head_records[k_lists * k_record_bytes], reference_records[k_references * k_record_bytes];
-static dword heads_used[(k_lists + k_bits_per_word - 1) / k_bits_per_word];
-static dword references_used[(k_references + k_bits_per_word - 1) / k_bits_per_word];
+static dword heads_used[bitmap_word_count(k_lists)];
+static dword references_used[bitmap_word_count(k_references)];
 
 static void object_pool_begin(s_record_pool *pool, byte *data, dword *bitmap, long count)
 {
 	memset(pool, 0, sizeof(*pool));
 	memset(data, 0, count * k_record_bytes);
-	memset(bitmap, 0, (count + k_bits_per_word - 1) / k_bits_per_word * sizeof(*bitmap));
+	memset(bitmap, 0, bitmap_word_count(count) * sizeof(*bitmap));
 	pool->maximum_count = count;
 	pool->size = k_record_bytes;
 	pool->valid = true;
@@ -211,13 +220,21 @@ void script_places(long number, short flag)
 	script_calls(g_hs_place_at_flag_builtin);
 }
 
+/* Send the first player to flag 8 and deny the third player room to follow.
+   Leave the refusal in place until the test allows a retry. */
+void deny_third_player_room_to_follow()
+{
+	refused = 1 << 2;
+	script_places(0, 8);
+}
+
 real place_of(long number) { return units[number].bounds_center.x; }
 
 long object_list_from_players();
 
 long script_player(long place)
 {
-	long reference, unit = script_list_head_object(object_list_from_players(), &reference);
+	long reference, unit = object_list_begin_walk(object_list_from_players(), &reference);
 	while (place-- > 0 && unit != NONE)
 		unit = object_list_advance_reference(&reference);
 	return unit == NONE ? -1 : slot_of(unit);
@@ -225,7 +242,7 @@ long script_player(long place)
 
 /* ---- a game ---- */
 
-static void game_begin(long game_type, long players, long without_unit)
+static void game_begin(long game_mode, long players, long without_unit)
 {
 	static s_record_pool pool, objects;
 	static s_current_game game;
@@ -242,7 +259,7 @@ static void game_begin(long game_type, long players, long without_unit)
 	deleted = NONE;
 	scene = enemy_near = legendary = false;
 	memset(&game, 0, sizeof(game));
-	game.game_type = game_type;
+	game.game_mode = game_mode;
 	g_current_game = &game;
 	g_scenario = &scenario;
 	game_time.ticks_per_second = TEST_TICKS_PER_SECOND;
@@ -257,7 +274,8 @@ static void game_begin(long game_type, long players, long without_unit)
 	objects.data = headers;
 	g_object_headers = &objects;
 
-	/* Give each player a biped at x = the player's number. The last slot holds the vehicle. */
+	/* Put a biped at x = N in each player slot N and the vehicle in the last slot.
+	   Each player controls the matching biped except the player named by without_unit. */
 	for (long i = 0; i <= MOST_PLAYERS; i++)
 	{
 		s_object_header_datum *header = (s_object_header_datum *)headers + i;
@@ -268,17 +286,19 @@ static void game_begin(long game_type, long players, long without_unit)
 		units[i].first_child_index = NONE;
 		units[i].parent_seat_index = NONE;
 		memset(units[i].weapon_object_indices, NONE, sizeof(units[i].weapon_object_indices));
-		units[i].controlling_player = i < players && i != without_unit ? HANDLE(i) : NONE;
+		units[i].controlling_player = NONE;
 	}
 	for (long i = 0; i < players; i++)
 	{
 		s_player_datum *player = PLAYER(i);
 		player->identifier = k_test_handle_salt;
 		player->flags_word = k_player_connected_flag;
-		player->unit_index = i == without_unit ? NONE : HANDLE(i);
+		player->unit_index = NONE;
 		player->previous_unit_index = NONE;
 		player->user_index = NONE;
 		player->kept_unit_index = NONE;
+		if (i != without_unit)
+			player_set_unit(HANDLE(i), HANDLE(i));
 	}
 
 	object_pool_begin(&list_heads, head_records, heads_used, k_lists);
@@ -286,12 +306,12 @@ static void game_begin(long game_type, long players, long without_unit)
 	machine_tag.bytes = machine_definition;
 }
 
-void campaign_begin(long players, long without_unit) { game_begin(_game_state_campaign, players, without_unit); }
-void multiplayer_begin(long players) { game_begin(_game_state_multiplayer, players, NONE); }
+void campaign_begin(long players, long without_unit) { game_begin(_game_mode_campaign_level, players, without_unit); }
+void multiplayer_begin(long players) { game_begin(_game_mode_multiplayer, players, NONE); }
 
 s_players_globals *players_state() { return (s_players_globals *)player_globals; }
-bool everybody_has_fallen() { return ((s_game_players_view *)player_globals)->every_player_is_dead; }
-bool somebody_has_fallen() { return ((s_game_players_view *)player_globals)->any_player_dead; }
+bool everybody_has_fallen() { return players_state()->every_player_is_dead; }
+bool somebody_has_fallen() { return players_state()->any_player_dead; }
 
 void falls(long number)
 {

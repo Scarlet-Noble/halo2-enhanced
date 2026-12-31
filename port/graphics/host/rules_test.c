@@ -3,8 +3,9 @@
    test.py can check the report. Others keep every rule and must produce no report. Some test how
    the stand-in counts calls across threads or tracks resources when a device hangs.
 
-   The program draws nothing of the game. It records most commands that break a rule without
-   sending them to the driver.
+   The program draws nothing of the game. Most cases that break a command rule stop before
+   submitting the command buffer. The stand-in can still pass a command to the driver
+   while recording it, even when it reports a fault.
 
        rules_test NAME
 
@@ -29,7 +30,9 @@ PORT_VULKAN_CALLS(X)
    Look up both calls by name as the backend does. */
 static VkResult (PORT_VKAPI *flush_ranges)(VkDevice, uint32_t, const VkMappedMemoryRange *);
 static VkResult (PORT_VKAPI *invalidate_ranges)(VkDevice, uint32_t, const VkMappedMemoryRange *);
-/* a buffer's barrier */
+
+/* Match buffer_barrier in vulkan_watch.h. This program loads the watch's exports as function
+   pointers, so it cannot include the header that declares them as functions. */
 typedef struct
 {
 	uint32_t sType;
@@ -45,11 +48,11 @@ enum
 	STAGE_TOP = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
 	STAGE_TRANSFER = VK_PIPELINE_STAGE_TRANSFER_BIT,
 	STAGE_HOST = VK_PIPELINE_STAGE_HOST_BIT,
-	STAGE_COLOUR = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+	STAGE_COLOR = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
 	ACCESS_TRANSFER_READ = VK_ACCESS_TRANSFER_READ_BIT,
 	ACCESS_TRANSFER_WRITE = VK_ACCESS_TRANSFER_WRITE_BIT,
 	ACCESS_HOST_READ = VK_ACCESS_HOST_READ_BIT,
-	ACCESS_COLOUR_WRITE = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+	ACCESS_COLOR_WRITE = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
 	USE_FROM = VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
 	USE_INTO = VK_IMAGE_USAGE_TRANSFER_DST_BIT,
 	USE_SAMPLED = VK_IMAGE_USAGE_SAMPLED_BIT,
@@ -129,28 +132,37 @@ static void open_instance(void)
 	family = i;
 }
 
-/* a command pool and its command buffer */
+/* Allocate one primary command buffer from the current pool or stop with the caller's diagnostic. */
+static VkCommandBuffer allocate_primary(char const *failure)
+{
+	VkCommandBufferAllocateInfo allocate;
+	VkCommandBuffer buffer = NULL;
+	memset(&allocate, 0, sizeof(allocate));
+	allocate.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+	allocate.commandPool = pool;
+	allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	allocate.commandBufferCount = 1;
+	if (vkAllocateCommandBuffers(device, &allocate, &buffer) != VK_SUCCESS)
+		stop(failure);
+	return buffer;
+}
+
+/* Create a pool for the chosen queue family and allocate its first command buffer. */
 static void commands_of_new_pool(void)
 {
 	VkCommandPoolCreateInfo pool_info;
-	VkCommandBufferAllocateInfo allocate;
 	memset(&pool_info, 0, sizeof(pool_info));
 	pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
 	pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
 	pool_info.queueFamilyIndex = family;
 	if (vkCreateCommandPool(device, &pool_info, NULL, &pool) != VK_SUCCESS)
 		stop("no command pool");
-	memset(&allocate, 0, sizeof(allocate));
-	allocate.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-	allocate.commandPool = pool;
-	allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-	allocate.commandBufferCount = 1;
-	if (vkAllocateCommandBuffers(device, &allocate, &commands) != VK_SUCCESS)
-		stop("no command buffer");
+	commands = allocate_primary("no command buffer");
 }
 
-/* the device with a queue, a command buffer and a fence, one feature (-1: none) and one extension (NULL: none) asked of
-   it; what the card said */
+/* Opens the device with a queue, a command buffer and a fence. Returns the result of vkCreateDevice.
+   If that call fails, nothing else is made. feature is the place of one feature to ask for (-1: none).
+   extension is the name of one extension to ask for (NULL: none). */
 static VkResult open_device_with(int feature, char const *extension)
 {
 	static float const priority = 1.0f;
@@ -219,15 +231,22 @@ static uint32_t kind_of(uint32_t allowed, VkFlags with, VkFlags without)
 	return (uint32_t)kind;
 }
 
-static VkDeviceMemory memory_of(VkDeviceSize size, uint32_t kind)
+/* Request one allocation and return the result of vkAllocateMemory, including a refusal. */
+static VkResult try_allocate_memory(VkDeviceSize size, uint32_t kind, VkDeviceMemory *memory)
 {
 	VkMemoryAllocateInfo info;
-	VkDeviceMemory memory = 0;
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
 	info.allocationSize = size;
 	info.memoryTypeIndex = kind;
-	if (vkAllocateMemory(device, &info, NULL, &memory) != VK_SUCCESS)
+	return vkAllocateMemory(device, &info, NULL, memory);
+}
+
+/* Allocate memory for a case that cannot proceed without it. */
+static VkDeviceMemory memory_of(VkDeviceSize size, uint32_t kind)
+{
+	VkDeviceMemory memory = 0;
+	if (try_allocate_memory(size, kind, &memory) != VK_SUCCESS)
 		stop("no memory");
 	return memory;
 }
@@ -246,8 +265,8 @@ static VkBuffer buffer_of(VkDeviceSize size, VkFlags uses)
 }
 
 /* Creates a buffer and binds it to memory of its own. For a copy destination it prefers cached memory
-   that meets the other requirements. The stand-in reports an uncached copy destination when its memory
-   is mapped and cached, coherent memory visible to the host is available. */
+   that meets the other requirements. With simulated memory types, the stand-in reports an uncached copy
+   destination when its memory is mapped and cached, coherent memory visible to the host is available. */
 static VkBuffer whole_buffer(VkFlags uses, VkFlags with, VkFlags without, VkDeviceMemory *memory)
 {
 	VkBuffer const buffer = buffer_of(BYTES, uses);
@@ -261,8 +280,8 @@ static VkBuffer whole_buffer(VkFlags uses, VkFlags with, VkFlags without, VkDevi
 	return buffer;
 }
 
-/* an image of SIDE by SIDE, one level, asked for in this layout: what the card said (image_of ends the program unless
-   it was made) */
+/* Asks for an image of SIDE by SIDE with one level in this layout. Returns the result of vkCreateImage.
+   image_of ends the program unless the image was made. */
 static VkResult image_made(uint32_t format, VkFlags uses, uint32_t layout, VkImage *image)
 {
 	VkImageCreateInfo info;
@@ -384,6 +403,13 @@ static void layout_out(VkImage image, VkFlags parts, uint32_t from)
 		STAGE_TRANSFER, ACCESS_TRANSFER_READ, 1);
 }
 
+/* Record the first layout change of a color image for reads by the fragment shader. */
+static void layout_for_shader_read(VkImage image)
+{
+	layout_parts(image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		STAGE_TOP, 0, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT, 1);
+}
+
 /* the whole of an image's first level, the parts asked for, from the start of a buffer */
 static void region_of(VkBufferImageCopy *region, VkFlags parts)
 {
@@ -400,6 +426,13 @@ static void copy_in(VkBuffer buffer, VkImage image, VkFlags parts, uint32_t layo
 	VkBufferImageCopy region;
 	region_of(&region, parts);
 	vkCmdCopyBufferToImage(commands, buffer, image, layout, 1, &region);
+}
+
+/* Record the initial layout change and the copy into a new color image in the current command buffer. */
+static void record_image_upload(VkBuffer buffer, VkImage image)
+{
+	layout_first(image, VK_IMAGE_ASPECT_COLOR_BIT);
+	copy_in(buffer, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 }
 
 static void copy_out(VkImage image, VkBuffer buffer)
@@ -424,6 +457,16 @@ static void to_processor(VkBuffer buffer)
 	vkCmdPipelineBarrier(commands, STAGE_TRANSFER, STAGE_HOST, 0, 0, NULL, 1, &barrier, 0, NULL);
 }
 
+/* Describe a mapped range starting at the first byte of the allocation. */
+static VkMappedMemoryRange make_mapped_range(VkDeviceMemory memory, VkDeviceSize size)
+{
+	VkMappedMemoryRange range = { 0 };
+	range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+	range.memory = memory;
+	range.size = size;
+	return range;
+}
+
 /* a buffer's bytes written by the processor and flushed if asked. It stays mapped */
 static void fill(VkDeviceMemory memory, int flush)
 {
@@ -433,11 +476,7 @@ static void fill(VkDeviceMemory memory, int flush)
 	memset(at, 0x5a, BYTES);
 	if (flush)
 	{
-		VkMappedMemoryRange range;
-		memset(&range, 0, sizeof(range));
-		range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-		range.memory = memory;
-		range.size = BYTES;
+		VkMappedMemoryRange const range = make_mapped_range(memory, BYTES);
 		if (!flush_ranges || flush_ranges(device, 1, &range) != VK_SUCCESS)
 			stop("the memory was not flushed");
 	}
@@ -446,18 +485,19 @@ static void fill(VkDeviceMemory memory, int flush)
 /* Make the card's writes to the mapped buffer visible to the processor. */
 static void invalidate_buffer_memory(VkDeviceMemory memory)
 {
-	VkMappedMemoryRange range;
-	memset(&range, 0, sizeof(range));
-	range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-	range.memory = memory;
-	range.size = BYTES;
+	VkMappedMemoryRange const range = make_mapped_range(memory, BYTES);
 	if (!invalidate_ranges || invalidate_ranges(device, 1, &range) != VK_SUCCESS)
 		stop("the memory was not asked to be seen");
 }
 
-/* what module_of's shader does: nothing; a sum of two floats, plain or marked as a step of its own; a signed remainder;
-   a float held within bounds by the clamp that leaves its answer for NaN open, or by the one that does not. The
-   plain sum, the remainder and the open clamp must be reported, the other two not */
+/* What module_of's shader does. The stand-in must report the step of SUM, REMAINDER and OPEN_CLAMP.
+   It must not report the step of OWN_SUM and CLAMP.
+   NO_STEP: nothing.
+   SUM: a plain sum of two floats.
+   OWN_SUM: the same sum, marked NoContraction as a step of its own.
+   REMAINDER: a signed remainder.
+   OPEN_CLAMP: a float held within bounds by FClamp, which leaves its answer for NaN open.
+   CLAMP: the same by NClamp, which does not leave it open. */
 enum { NO_STEP, SUM, OWN_SUM, REMAINDER, OPEN_CLAMP, CLAMP };
 
 /* a compute shader with one such step and groups of ACROSS by DOWN, as the words of SPIR-V 1.0; WIDE: it names the
@@ -500,11 +540,11 @@ static VkShaderModule module_of(uint32_t across, uint32_t down, int wide, int st
 	if (step == REMAINDER)
 		/* %10 = OpSMod %8 %9 %9 */
 		words[n++] = 5u << 16 | 139, words[n++] = 8, words[n++] = 10, words[n++] = 9, words[n++] = 9;
-	else if (step >= OPEN_CLAMP)
+	else if (step == OPEN_CLAMP || step == CLAMP)
 		/* %12 = OpExtInst %5 %11 NClamp (81) or FClamp (43) %6 %6 %6 */
 		words[n++] = 8u << 16 | 12, words[n++] = 5, words[n++] = 12, words[n++] = 11, words[n++] = step == CLAMP ? 81 : 43,
 			words[n++] = 6, words[n++] = 6, words[n++] = 6;
-	else if (step)
+	else if (step == SUM || step == OWN_SUM)
 		/* %7 = OpFAdd %5 %6 %6 */
 		words[n++] = 5u << 16 | 129, words[n++] = 5, words[n++] = 7, words[n++] = 6, words[n++] = 6;
 	words[n++] = 1u << 16 | 253;                            /* OpReturn */
@@ -518,8 +558,8 @@ static VkShaderModule module_of(uint32_t across, uint32_t down, int wide, int st
 	return module;
 }
 
-/* a sampler. SLANT asks for anisotropy up to 2, which is a feature */
-static VkSampler sampler_of(int slant)
+/* Create a sampler, optionally enabling anisotropy up to 2 for textures viewed at a slant. */
+static VkSampler sampler_of(int anisotropy)
 {
 	VkSamplerCreateInfo info;
 	VkSampler sampler = 0;
@@ -527,7 +567,7 @@ static VkSampler sampler_of(int slant)
 	info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
 	info.addressModeU = info.addressModeV = info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
 	info.maxAnisotropy = 1.0f;
-	if (slant)
+	if (anisotropy)
 	{
 		info.anisotropyEnable = 1;
 		info.maxAnisotropy = 2.0f;
@@ -550,8 +590,9 @@ static VkQueryPool queries_of(uint32_t count)
 	return queries;
 }
 
-/* a pass of one colour image: kept (loaded) from this layout, with this
-   access of the colour stage before it */
+/* Creates a render pass for one color image and returns the result of vkCreateRenderPass.
+   On success, *pass holds the new handle. The pass loads the image from first_layout.
+   access specifies the preceding access at the color attachment output stage. */
 static VkResult pass_made(uint32_t first_layout, VkFlags access, VkRenderPass *pass)
 {
 	VkAttachmentDescription attachment;
@@ -576,10 +617,10 @@ static VkResult pass_made(uint32_t first_layout, VkFlags access, VkRenderPass *p
 	subpass.pColorAttachments = &reference;
 	memset(&order, 0, sizeof(order));
 	order.srcSubpass = VK_SUBPASS_EXTERNAL;
-	order.srcStageMask = STAGE_COLOUR;
+	order.srcStageMask = STAGE_COLOR;
 	order.srcAccessMask = access;
-	order.dstStageMask = STAGE_COLOUR;
-	order.dstAccessMask = ACCESS_COLOUR_WRITE;
+	order.dstStageMask = STAGE_COLOR;
+	order.dstAccessMask = ACCESS_COLOR_WRITE;
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
 	info.attachmentCount = 1;
@@ -591,11 +632,13 @@ static VkResult pass_made(uint32_t first_layout, VkFlags access, VkRenderPass *p
 	return vkCreateRenderPass(device, &info, NULL, pass);
 }
 
-/* a pipeline layout of so many sets (at most 16) and so many bytes of push constants, let go again: what the card said */
-static VkResult layout_made(uint32_t sets, uint32_t pushed, VkPipelineLayout *layout)
+/* Makes a pipeline layout of so many sets (at most 16) and so many bytes of push constants, then destroys it.
+   Returns the result of vkCreatePipelineLayout. */
+static VkResult layout_made(uint32_t sets, uint32_t pushed)
 {
 	VkDescriptorSetLayoutCreateInfo set_info;
 	VkDescriptorSetLayout set = 0, list[16];
+	VkPipelineLayout layout = 0;
 	VkPushConstantRange range;
 	VkPipelineLayoutCreateInfo info;
 	VkResult result;
@@ -615,9 +658,9 @@ static VkResult layout_made(uint32_t sets, uint32_t pushed, VkPipelineLayout *la
 	info.pSetLayouts = list;
 	info.pushConstantRangeCount = pushed ? 1 : 0;
 	info.pPushConstantRanges = &range;
-	result = vkCreatePipelineLayout(device, &info, NULL, layout);
+	result = vkCreatePipelineLayout(device, &info, NULL, &layout);
 	if (result == VK_SUCCESS)
-		vkDestroyPipelineLayout(device, *layout, NULL);
+		vkDestroyPipelineLayout(device, layout, NULL);
 	vkDestroyDescriptorSetLayout(device, set, NULL);
 	return result;
 }
@@ -659,7 +702,7 @@ static VkDescriptorPool make_descriptor_pool(uint32_t type, uint32_t sets_most, 
 	return sets;
 }
 
-/* Request one set and return the driver's result, including a refusal when the pool is full. */
+/* Request one set and return the result of vkAllocateDescriptorSets. The stand-in refuses a full pool. */
 static VkResult allocate_one_set(VkDescriptorPool sets, VkDescriptorSetLayout layout, VkDescriptorSet *set)
 {
 	VkDescriptorSetAllocateInfo info;
@@ -708,33 +751,20 @@ static void all_back(void)
 static void ahead_of_frame(VkBuffer buffer, VkImage image, int frame_first, int swapped)
 {
 	VkCommandBuffer const frame = commands;
-	VkCommandBufferAllocateInfo allocate;
-	VkCommandBuffer ahead = NULL, given[2];
+	VkCommandBuffer const ahead = allocate_primary("no second command buffer");
+	VkCommandBuffer given[2];
 	VkSubmitInfo info;
-	memset(&allocate, 0, sizeof(allocate));
-	allocate.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-	allocate.commandPool = pool;
-	allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-	allocate.commandBufferCount = 1;
-	if (vkAllocateCommandBuffers(device, &allocate, &ahead) != VK_SUCCESS)
-		stop("no second command buffer");
 	begin();
 	if (frame_first)
-	{
-		layout_first(image, VK_IMAGE_ASPECT_COLOR_BIT);
-		copy_in(buffer, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-	}
+		record_image_upload(buffer, image);
 	commands = ahead;
 	begin();
-	if (frame_first)
-		layout_out(image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-	else
+	if (!frame_first)
 	{
-		layout_first(image, VK_IMAGE_ASPECT_COLOR_BIT);
-		copy_in(buffer, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+		record_image_upload(buffer, image);
 		commands = frame;
-		layout_out(image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 	}
+	layout_out(image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 	commands = frame;
 	if (vkEndCommandBuffer(frame) != VK_SUCCESS || vkEndCommandBuffer(ahead) != VK_SUCCESS)
 		stop("the commands were not ended");
@@ -752,9 +782,10 @@ static void ahead_of_frame(VkBuffer buffer, VkImage image, int frame_first, int 
 	vkDeviceWaitIdle(device);
 }
 
-/* Return a set with one binding and put its pipeline layout in whole.
+/* Return a descriptor set with one binding. Store the pipeline layout that uses
+   this set's descriptor set layout in *pipeline_layout.
    These binding tests create the pipeline layout before asking for the pool. */
-static VkDescriptorSet set_of_one(uint32_t type, VkPipelineLayout *whole)
+static VkDescriptorSet set_of_one(uint32_t type, VkPipelineLayout *pipeline_layout)
 {
 	VkDescriptorSetLayout const layout = make_set_layout(type);
 	VkPipelineLayoutCreateInfo info;
@@ -764,7 +795,7 @@ static VkDescriptorSet set_of_one(uint32_t type, VkPipelineLayout *whole)
 	info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
 	info.setLayoutCount = 1;
 	info.pSetLayouts = &layout;
-	if (vkCreatePipelineLayout(device, &info, NULL, whole) != VK_SUCCESS)
+	if (vkCreatePipelineLayout(device, &info, NULL, pipeline_layout) != VK_SUCCESS)
 		stop("no pool of sets");
 	sets = make_descriptor_pool(type, 1, 1);
 	if (allocate_one_set(sets, layout, &set) != VK_SUCCESS)
@@ -772,18 +803,21 @@ static VkDescriptorSet set_of_one(uint32_t type, VkPipelineLayout *whole)
 	return set;
 }
 
+/* Each rule_ function from here on runs one or more cases of the list at the end. Its parameter is the
+   variant that the case's line gives: which of its ways to break the rule, where it has several.
+   A function with two ways names the parameter after the second (stale, below, past).
+   A function with one way does not use it. */
+
 /* a set with a texture's place that nothing was written to, bound for drawing */
 static void rule_empty_place(int variant)
 {
-	VkPipelineLayout whole = 0;
-	VkDescriptorSet const set = set_of_one(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &whole);
+	VkPipelineLayout pipeline_layout = 0;
+	VkDescriptorSet const set = set_of_one(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &pipeline_layout);
 	begin();
-	vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, whole, 0, 1, &set, 0, NULL);
+	vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, 0, 1, &set, 0, NULL);
 }
 
 /* ---- what a card refuses when the device is opened ---- */
-
-/* (VARIANT is the number that the rule's line in the list gives: which of its ways to break it, where it has several) */
 
 /* 64-bit floats in shaders, which a card may not have */
 static void rule_feature_refused(int variant)
@@ -798,6 +832,50 @@ static void rule_extension_refused(int variant)
 
 /* ---- every rule kept ---- */
 
+struct copy_resources
+{
+	VkDeviceMemory source_memory, destination_memory, image_memory;
+	VkBuffer source, destination;
+	VkImage image;
+};
+
+/* Allocate two transfer buffers with the requested memory properties and an image between them. */
+static struct copy_resources make_copy_resources(uint32_t format, VkFlags required, VkFlags forbidden)
+{
+	struct copy_resources copy = { 0 };
+	copy.source = whole_buffer(VK_BUFFER_USAGE_TRANSFER_SRC_BIT, required, forbidden, &copy.source_memory);
+	copy.destination = whole_buffer(VK_BUFFER_USAGE_TRANSFER_DST_BIT, required, forbidden, &copy.destination_memory);
+	copy.image = whole_image(format, USE_FROM | USE_INTO, &copy.image_memory);
+	return copy;
+}
+
+/* Begin recording and copy the source buffer into the new image. */
+static void record_copy_in(struct copy_resources const *copy)
+{
+	begin();
+	record_image_upload(copy->source, copy->image);
+}
+
+/* Copy the image to the destination buffer and wait for completion. Noncoherent memory still needs invalidation. */
+static void copy_back_and_wait(struct copy_resources const *copy)
+{
+	layout_out(copy->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	copy_out(copy->image, copy->destination);
+	to_processor(copy->destination);
+	run();
+}
+
+/* Destroy the image and both buffers before freeing their memory. */
+static void destroy_copy_resources(struct copy_resources const *copy)
+{
+	vkDestroyImage(device, copy->image, NULL);
+	vkDestroyBuffer(device, copy->destination, NULL);
+	vkDestroyBuffer(device, copy->source, NULL);
+	vkFreeMemory(device, copy->image_memory, NULL);
+	vkFreeMemory(device, copy->destination_memory, NULL);
+	vkFreeMemory(device, copy->source_memory, NULL);
+}
+
 /* Check a round trip from the source buffer through an image to the destination, then free everything in order.
    With stale set, both buffers use noncoherent memory. Flush the source before the copy and invalidate
    the destination before reading it. */
@@ -805,50 +883,47 @@ static void rule_clean(int stale)
 {
 	VkFlags const required = stale ? SEEN : SEEN | COHERENT;
 	VkFlags const forbidden = stale ? COHERENT : 0;
-	VkDeviceMemory source_memory = 0, destination_memory = 0, image_memory = 0;
-	VkBuffer source = 0, destination = 0;
-	VkImage image = 0;
+	struct copy_resources const copy = make_copy_resources(VK_FORMAT_R8G8B8A8_UNORM, required, forbidden);
 	void *at = NULL;
-	source = whole_buffer(VK_BUFFER_USAGE_TRANSFER_SRC_BIT, required, forbidden, &source_memory);
-	destination = whole_buffer(VK_BUFFER_USAGE_TRANSFER_DST_BIT, required, forbidden, &destination_memory);
-	image = whole_image(VK_FORMAT_R8G8B8A8_UNORM, USE_FROM | USE_INTO, &image_memory);
-	fill(source_memory, stale);
-	begin();
-	layout_first(image, VK_IMAGE_ASPECT_COLOR_BIT);
-	copy_in(source, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-	layout_out(image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-	copy_out(image, destination);
-	to_processor(destination);
-	run();
-	if (vkMapMemory(device, destination_memory, 0, BYTES, 0, &at) != VK_SUCCESS || !at)
+	fill(copy.source_memory, stale);
+	record_copy_in(&copy);
+	copy_back_and_wait(&copy);
+	if (vkMapMemory(device, copy.destination_memory, 0, BYTES, 0, &at) != VK_SUCCESS || !at)
 		stop("the second buffer was not mapped");
 	if (stale)
-		invalidate_buffer_memory(destination_memory);
+		invalidate_buffer_memory(copy.destination_memory);
 	printf("%s rules the bytes copied into the image and out of it are the ones written\n",
 		((unsigned char *)at)[0] == 0x5a && ((unsigned char *)at)[BYTES - 1] == 0x5a ? "PASS" : "FAIL");
-	vkUnmapMemory(device, destination_memory);
-	vkUnmapMemory(device, source_memory);
-	vkDestroyImage(device, image, NULL);
-	vkDestroyBuffer(device, destination, NULL);
-	vkDestroyBuffer(device, source, NULL);
-	vkFreeMemory(device, image_memory, NULL);
-	vkFreeMemory(device, destination_memory, NULL);
-	vkFreeMemory(device, source_memory, NULL);
+	vkUnmapMemory(device, copy.destination_memory);
+	vkUnmapMemory(device, copy.source_memory);
+	destroy_copy_resources(&copy);
 }
 
 /* ---- an object named after it was destroyed, or a buffer used without memory ---- */
 
+struct image_upload
+{
+	VkDeviceMemory source_memory, image_memory;
+	VkBuffer source;
+	VkImage image;
+};
+
+/* Allocate the source and image and begin recording up to the point just before the copy. */
+static struct image_upload begin_upload(VkFlags buffer_uses)
+{
+	struct image_upload upload = { 0 };
+	upload.source = whole_buffer(buffer_uses, SEEN | COHERENT, 0, &upload.source_memory);
+	upload.image = whole_image(VK_FORMAT_R8G8B8A8_UNORM, USE_INTO, &upload.image_memory);
+	begin();
+	layout_first(upload.image, VK_IMAGE_ASPECT_COLOR_BIT);
+	return upload;
+}
+
 static void rule_buffer_gone(int variant)
 {
-	VkDeviceMemory source_memory = 0, image_memory = 0;
-	VkBuffer buffer = 0;
-	VkImage image = 0;
-	buffer = whole_buffer(VK_BUFFER_USAGE_TRANSFER_SRC_BIT, SEEN | COHERENT, 0, &source_memory);
-	image = whole_image(VK_FORMAT_R8G8B8A8_UNORM, USE_INTO, &image_memory);
-	begin();
-	layout_first(image, VK_IMAGE_ASPECT_COLOR_BIT);
-	vkDestroyBuffer(device, buffer, NULL);
-	copy_in(buffer, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	struct image_upload const upload = begin_upload(VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+	vkDestroyBuffer(device, upload.source, NULL);
+	copy_in(upload.source, upload.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 }
 
 static void rule_image_gone(int variant)
@@ -863,17 +938,12 @@ static void rule_image_gone(int variant)
 
 static void rule_memory_gone(int variant)
 {
-	VkDeviceMemory source_memory = 0, image_memory = 0;
-	VkBuffer buffer = 0;
-	VkImage image = 0;
-	buffer = whole_buffer(VK_BUFFER_USAGE_TRANSFER_SRC_BIT, SEEN | COHERENT, 0, &source_memory);
-	image = whole_image(VK_FORMAT_R8G8B8A8_UNORM, USE_INTO, &image_memory);
-	begin();
-	layout_first(image, VK_IMAGE_ASPECT_COLOR_BIT);
-	vkFreeMemory(device, source_memory, NULL);
-	copy_in(buffer, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	struct image_upload const upload = begin_upload(VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+	vkFreeMemory(device, upload.source_memory, NULL);
+	copy_in(upload.source, upload.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 }
 
+/* Leave the source unbound so the stand-in sees a buffer without memory. */
 static void rule_no_memory(int variant)
 {
 	VkDeviceMemory image_memory = 0;
@@ -882,8 +952,21 @@ static void rule_no_memory(int variant)
 	buffer = buffer_of(BYTES, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
 	image = whole_image(VK_FORMAT_R8G8B8A8_UNORM, USE_INTO, &image_memory);
 	begin();
-	layout_first(image, VK_IMAGE_ASPECT_COLOR_BIT);
-	copy_in(buffer, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	record_image_upload(buffer, image);
+}
+
+/* Describe a 2D color view of the image's only level and layer. */
+static VkImageViewCreateInfo make_color_view_info(VkImage image, uint32_t format)
+{
+	VkImageViewCreateInfo info = { 0 };
+	info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+	info.image = image;
+	info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+	info.format = format;
+	info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	info.subresourceRange.levelCount = 1;
+	info.subresourceRange.layerCount = 1;
+	return info;
 }
 
 static void rule_view_of_gone(int variant)
@@ -894,14 +977,7 @@ static void rule_view_of_gone(int variant)
 	VkImageView view = 0;
 	image = whole_image(VK_FORMAT_R8G8B8A8_UNORM, USE_SAMPLED | USE_INTO, &image_memory);
 	vkDestroyImage(device, image, NULL);
-	memset(&info, 0, sizeof(info));
-	info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-	info.image = image;
-	info.viewType = VK_IMAGE_VIEW_TYPE_2D;
-	info.format = VK_FORMAT_R8G8B8A8_UNORM;
-	info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-	info.subresourceRange.levelCount = 1;
-	info.subresourceRange.layerCount = 1;
+	info = make_color_view_info(image, VK_FORMAT_R8G8B8A8_UNORM);
 	printf("result %d\n", (int)vkCreateImageView(device, &info, NULL, &view));
 }
 
@@ -1018,7 +1094,9 @@ static void rule_kind_protected(int variant)
 	vkBindImageMemory(device, image, memory_of(needs.size, kind_of(needs.memoryTypeBits, PROTECTED, 0)), 0);
 }
 
-/* an image and a buffer side by side in one piece */
+/* Tests whether the stand-in reports an image and a buffer that share one allocation.
+   It reports this when the card's bufferImageGranularity exceeds one byte.
+   The buffer starts at the first aligned offset after the image. */
 static void rule_one_piece(int variant)
 {
 	VkDeviceMemory memory = 0;
@@ -1041,45 +1119,32 @@ static void rule_one_piece(int variant)
    invalidation. Otherwise skip the source flush and stop after recording the first copy. */
 static void rule_stale(int unseen)
 {
-	VkDeviceMemory source_memory = 0, destination_memory = 0, image_memory = 0;
-	VkBuffer source = 0, destination = 0;
-	VkImage image = 0;
-	source = whole_buffer(VK_BUFFER_USAGE_TRANSFER_SRC_BIT, SEEN, COHERENT, &source_memory);
-	destination = whole_buffer(VK_BUFFER_USAGE_TRANSFER_DST_BIT, SEEN, COHERENT, &destination_memory);
-	image = whole_image(VK_FORMAT_R8G8B8A8_UNORM, USE_FROM | USE_INTO, &image_memory);
-	fill(source_memory, unseen);
-	begin();
-	layout_first(image, VK_IMAGE_ASPECT_COLOR_BIT);
-	copy_in(source, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-	if (unseen)
-	{
-		layout_out(image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-		copy_out(image, destination);
-		to_processor(destination);
-		run();
-		vkDestroyBuffer(device, destination, NULL);
-		vkFreeMemory(device, destination_memory, NULL);
-	}
+	struct copy_resources const copy = make_copy_resources(VK_FORMAT_R8G8B8A8_UNORM, SEEN, COHERENT);
+	fill(copy.source_memory, unseen);   /* Only the unseen case flushes the source. */
+	record_copy_in(&copy);
+	if (!unseen)
+		return;
+	copy_back_and_wait(&copy);
+	/* Free the destination without invalidating its memory. */
+	vkDestroyBuffer(device, copy.destination, NULL);
+	vkFreeMemory(device, copy.destination_memory, NULL);
 }
 
 /* ---- an image's content, its layouts and its parts ---- */
 
-/* an image copied out of that nothing was written to, or whose content a change of layout gave up */
+/* Tests a copy from an image with no valid contents. With given_up set, the test
+   writes the image and then discards its contents by changing the layout.
+   Otherwise it never writes the image. */
 static void rule_content(int given_up)
 {
-	VkDeviceMemory source_memory = 0, destination_memory = 0, image_memory = 0;
-	VkBuffer source = 0, destination = 0;
-	VkImage image = 0;
-	source = whole_buffer(VK_BUFFER_USAGE_TRANSFER_SRC_BIT, SEEN | COHERENT, 0, &source_memory);
-	destination = whole_buffer(VK_BUFFER_USAGE_TRANSFER_DST_BIT, SEEN | COHERENT, 0, &destination_memory);
-	image = whole_image(VK_FORMAT_R8G8B8A8_UNORM, USE_FROM | USE_INTO, &image_memory);
+	struct copy_resources const copy = make_copy_resources(VK_FORMAT_R8G8B8A8_UNORM, SEEN | COHERENT, 0);
 	begin();
-	layout_first(image, VK_IMAGE_ASPECT_COLOR_BIT);
+	layout_first(copy.image, VK_IMAGE_ASPECT_COLOR_BIT);
 	if (given_up)
-		copy_in(source, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+		copy_in(copy.source, copy.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 	/* (from no layout: what the image held is given up) */
-	layout_out(image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
-	copy_out(image, destination);
+	layout_out(copy.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
+	copy_out(copy.image, copy.destination);
 }
 
 /* a barrier of the depth alone of a depth and stencil image, or a copy into both of its parts at once */
@@ -1119,10 +1184,11 @@ static void rule_access_of_no_stage(int variant)
 	image = whole_image(VK_FORMAT_R8G8B8A8_UNORM, USE_INTO, &image_memory);
 	begin();
 	layout_parts(image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-		STAGE_TRANSFER, ACCESS_COLOUR_WRITE, STAGE_TRANSFER, ACCESS_TRANSFER_WRITE, 1);
+		STAGE_TRANSFER, ACCESS_COLOR_WRITE, STAGE_TRANSFER, ACCESS_TRANSFER_WRITE, 1);
 }
 
-/* the stage of the compute shaders, where the queue runs none */
+/* Tests a barrier that names the compute shader stage. The stand-in must report it
+   when the queue supports only drawing and accept it when the queue also supports compute. */
 static void rule_stage_of_no_queue(int variant)
 {
 	VkMemoryBarrier barrier;
@@ -1135,35 +1201,30 @@ static void rule_stage_of_no_queue(int variant)
 		NULL);
 }
 
-/* to the layout shaders read in, an image not made to be read */
+/* Changes an image to the layout that shaders read in, although it was made only as a copy destination. */
 static void rule_layout_not_made_for(int variant)
 {
 	VkDeviceMemory image_memory = 0;
 	VkImage image = 0;
 	image = whole_image(VK_FORMAT_R8G8B8A8_UNORM, USE_INTO, &image_memory);
 	begin();
-	layout_parts(image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-		STAGE_TOP, 0, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT, 1);
+	layout_for_shader_read(image);
 }
 
-/* a new image that is in a layout already */
+/* Asks for a new image that starts in the layout for copies into it.
+   The stand-in reports any initial layout other than UNDEFINED or PREINITIALIZED.
+   It still passes the request to the driver. */
 static void rule_layout_of_its_own(int variant)
 {
 	VkImage image = 0;
 	printf("result %d\n", (int)image_made(VK_FORMAT_R8G8B8A8_UNORM, USE_INTO, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &image));
 }
 
-/* out of a buffer made only to be copied into */
+/* Copies out of a buffer that was made only as a copy destination. */
 static void rule_copy_not_made_for(int variant)
 {
-	VkDeviceMemory source_memory = 0, image_memory = 0;
-	VkBuffer buffer = 0;
-	VkImage image = 0;
-	buffer = whole_buffer(VK_BUFFER_USAGE_TRANSFER_DST_BIT, SEEN | COHERENT, 0, &source_memory);
-	image = whole_image(VK_FORMAT_R8G8B8A8_UNORM, USE_INTO, &image_memory);
-	begin();
-	layout_first(image, VK_IMAGE_ASPECT_COLOR_BIT);
-	copy_in(buffer, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	struct image_upload const upload = begin_upload(VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+	copy_in(upload.source, upload.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 }
 
 static void rule_copy_wrong_layout(int variant)
@@ -1174,12 +1235,12 @@ static void rule_copy_wrong_layout(int variant)
 	buffer = whole_buffer(VK_BUFFER_USAGE_TRANSFER_SRC_BIT, SEEN | COHERENT, 0, &source_memory);
 	image = whole_image(VK_FORMAT_R8G8B8A8_UNORM, USE_INTO | USE_SAMPLED, &image_memory);
 	begin();
-	layout_parts(image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-		STAGE_TOP, 0, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT, 1);
+	layout_for_shader_read(image);
 	copy_in(buffer, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 
-/* one image copied into another so that it ends a row past the other's edge, as the software driver takes it */
+/* Copies one image into another one row too low, so that the copy ends a row past the other's edge.
+   The stand-in reports the copy and still passes it on. The software driver accepts it. */
 static void rule_image_copy_past(int variant)
 {
 	VkDeviceMemory buffer_memory = 0, source_memory = 0, destination_memory = 0;
@@ -1207,33 +1268,22 @@ static void rule_image_copy_past(int variant)
    four */
 static void rule_byte_image(int past)
 {
-	VkDeviceMemory memory = 0, other = 0, third = 0;
-	VkBuffer buffer = 0, into = 0;
-	VkImage image = 0;
+	struct copy_resources const copy = make_copy_resources(VK_FORMAT_R8_UNORM, SEEN | COHERENT, 0);
 	VkBufferImageCopy region;
-	buffer = whole_buffer(USE_FROM, SEEN | COHERENT, 0, &memory);
-	into = whole_buffer(USE_INTO, SEEN | COHERENT, 0, &other);
-	image = whole_image(VK_FORMAT_R8_UNORM, USE_FROM | USE_INTO, &third);
-	begin();
-	layout_first(image, VK_IMAGE_ASPECT_COLOR_BIT);
-	copy_in(buffer, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-	layout_out(image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	record_copy_in(&copy);
+	layout_out(copy.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 	region_of(&region, VK_IMAGE_ASPECT_COLOR_BIT);
 	region.bufferOffset = BYTES - SIDE * SIDE + (past ? 4 : 0);
-	vkCmdCopyImageToBuffer(commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, into, 1, &region);
+	vkCmdCopyImageToBuffer(commands, copy.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, copy.destination, 1, &region);
 	if (past)
 		return;
-	to_processor(into);
+	to_processor(copy.destination);
 	run();
-	vkDestroyImage(device, image, NULL);
-	vkDestroyBuffer(device, into, NULL);
-	vkDestroyBuffer(device, buffer, NULL);
-	vkFreeMemory(device, third, NULL);
-	vkFreeMemory(device, other, NULL);
-	vkFreeMemory(device, memory, NULL);
+	destroy_copy_resources(&copy);
 }
 
-/* The unsigned copy size is 2^64 - 16. Adding either offset to it
+/* Tests whether the stand-in catches a buffer copy whose end wraps around.
+   The unsigned copy size is 2^64 - 16. Adding either offset to it
    wraps to 48, which looks like an end inside the buffer. */
 static void rule_buffer_copy_below(int variant)
 {
@@ -1257,7 +1307,7 @@ static void rule_format_missing(int variant)
 		VK_IMAGE_LAYOUT_UNDEFINED, &image));
 }
 
-/* a depth format as a colour image to draw into */
+/* a depth format as a color image to draw into */
 static void rule_format_use(int variant)
 {
 	VkImage image = 0;
@@ -1267,7 +1317,7 @@ static void rule_format_use(int variant)
 
 /* ---- features and counts ---- */
 
-static void rule_slant(int variant)
+static void rule_sampler_anisotropy(int variant)
 {
 	sampler_of(1);
 }
@@ -1281,6 +1331,8 @@ static void rule_samplers(int variant)
 		sampler_of(0);
 }
 
+/* Begins a query that breaks a rule. With past set, it begins query 5 of a pool of two.
+   Otherwise it asks for an exact count of pixels, a feature the device was not opened with. */
 static void rule_query(int past)
 {
 	VkQueryPool const queries = queries_of(2);
@@ -1297,6 +1349,8 @@ static void rule_capability(int variant)
 	module_of(1, 1, 1, NO_STEP);
 }
 
+/* Tests a compute workgroup of 16 by 16 invocations.
+   Its 256 invocations exceed the WATCH_LEAST limit of 128. */
 static void rule_group(int variant)
 {
 	module_of(16, 16, 0, NO_STEP);
@@ -1311,9 +1365,9 @@ static void rule_step(int step)
 /* one set, or four bytes of push constants, more than the card takes */
 static void rule_layout(int pushed)
 {
-	VkPipelineLayout layout = 0;
-	printf("result %d\n", (int)layout_made(!pushed ? card.rest.limits.maxBoundDescriptorSets + 1 : 1,
-		pushed ? card.rest.limits.maxPushConstantsSize + 4 : 0, &layout));
+	uint32_t const sets = pushed ? 1 : card.rest.limits.maxBoundDescriptorSets + 1;
+	uint32_t const bytes = pushed ? card.rest.limits.maxPushConstantsSize + 4 : 0;
+	printf("result %d\n", (int)layout_made(sets, bytes));
 }
 
 static void rule_pool_sets(int variant)
@@ -1331,8 +1385,9 @@ static void rule_pool_kept(int variant)
 	printf("result %d\n", (int)sets_asked(2, 2));
 }
 
-/* a pipeline of 17 buffers of corners, for a pass that is gone, so
-   that no driver is given it */
+/* Tests a pipeline with 17 vertex input bindings. WATCH_LEAST allows only 16.
+   The test destroys the render pass first so the stand-in keeps the request
+   from reaching the driver. */
 static void rule_corners(int variant)
 {
 	VkVertexInputBindingDescription from[17];
@@ -1341,7 +1396,7 @@ static void rule_corners(int variant)
 	VkRenderPass pass = 0;
 	VkPipeline pipeline = 0;
 	uint32_t i;
-	if (pass_made(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, ACCESS_COLOUR_WRITE, &pass) != VK_SUCCESS)
+	if (pass_made(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, ACCESS_COLOR_WRITE, &pass) != VK_SUCCESS)
 		stop("no pass");
 	vkDestroyRenderPass(device, pass, NULL);
 	for (i = 0; i < 17; i++)
@@ -1361,8 +1416,8 @@ static void rule_corners(int variant)
 	printf("result %d\n", (int)vkCreateGraphicsPipelines(device, 0, 1, &info, NULL, &pipeline));
 }
 
-/* memory that is not coherent, flushed for 100 bytes, where a card may ask for a multiple of 256; TO_END: flushed to
-   its end, and mapped for 100 bytes alone */
+/* memory that is not coherent, flushed for 100 bytes, where a card may ask for a multiple of 256.
+   TO_END maps only 100 bytes and requests a flush to the end of that mapping. */
 static void rule_stale_askew(int to_end)
 {
 	VkDeviceMemory memory = 0;
@@ -1371,10 +1426,7 @@ static void rule_stale_askew(int to_end)
 	(void)whole_buffer(VK_BUFFER_USAGE_TRANSFER_SRC_BIT, SEEN, COHERENT, &memory);
 	if (vkMapMemory(device, memory, 0, to_end ? 100 : BYTES, 0, &at) != VK_SUCCESS)
 		stop("the memory was not mapped");
-	memset(&range, 0, sizeof(range));
-	range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-	range.memory = memory;
-	range.size = to_end ? VK_WHOLE_SIZE : 100;
+	range = make_mapped_range(memory, to_end ? VK_WHOLE_SIZE : 100);
 	printf("result %d\n", flush_ranges ? (int)flush_ranges(device, 1, &range) : 1);
 }
 
@@ -1382,7 +1434,7 @@ static void rule_stale_askew(int to_end)
 static void rule_set_past(int below)
 {
 	VkDeviceMemory memory = 0;
-	VkPipelineLayout whole = 0;
+	VkPipelineLayout pipeline_layout = 0;
 	VkDescriptorBufferInfo part;
 	VkWriteDescriptorSet write;
 	part.buffer = whole_buffer(VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, SEEN | COHERENT, 0, &memory);
@@ -1390,7 +1442,7 @@ static void rule_set_past(int below)
 	part.range = below ? (VkDeviceSize)0 - 16 : BYTES - 256 + 16;
 	memset(&write, 0, sizeof(write));
 	write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-	write.dstSet = set_of_one(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &whole);
+	write.dstSet = set_of_one(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &pipeline_layout);
 	write.descriptorCount = 1;
 	write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
 	write.pBufferInfo = &part;
@@ -1405,13 +1457,15 @@ static void rule_unbound(int variant)
 
 /* ---- passes ---- */
 
-/* a pass that keeps what an image in no layout holds; ACCESS: one ordered after a copy's write by the stage that writes
-   colours, which never makes such a write */
+/* Tests two invalid render passes. With access clear, the pass asks to load
+   the image's contents even though its initial layout is UNDEFINED.
+   With access set, the dependency assigns a transfer write to the color
+   attachment output stage, which cannot perform that write. */
 static void rule_pass(int access)
 {
 	VkRenderPass pass = 0;
 	printf("result %d\n", (int)pass_made(!access ? VK_IMAGE_LAYOUT_UNDEFINED :
-		VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, access ? ACCESS_TRANSFER_WRITE : ACCESS_COLOUR_WRITE, &pass));
+		VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, access ? ACCESS_TRANSFER_WRITE : ACCESS_COLOR_WRITE, &pass));
 }
 
 /* a pass and the image it draws into */
@@ -1431,15 +1485,8 @@ static void pass_begun(uint32_t across)
 	VkFramebufferCreateInfo info;
 	VkRenderPassBeginInfo begins;
 	drawn.image = whole_image(VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &drawn.memory);
-	memset(&view_info, 0, sizeof(view_info));
-	view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-	view_info.image = drawn.image;
-	view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
-	view_info.format = VK_FORMAT_B8G8R8A8_UNORM;
-	view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-	view_info.subresourceRange.levelCount = 1;
-	view_info.subresourceRange.layerCount = 1;
-	if (pass_made(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, ACCESS_COLOUR_WRITE, &drawn.pass) != VK_SUCCESS ||
+	view_info = make_color_view_info(drawn.image, VK_FORMAT_B8G8R8A8_UNORM);
+	if (pass_made(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, ACCESS_COLOR_WRITE, &drawn.pass) != VK_SUCCESS ||
 		vkCreateImageView(device, &view_info, NULL, &drawn.view) != VK_SUCCESS)
 		stop("no pass");
 	memset(&info, 0, sizeof(info));
@@ -1453,7 +1500,7 @@ static void pass_begun(uint32_t across)
 		stop("no framebuffer");
 	begin();
 	layout_parts(drawn.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-		STAGE_TOP, 0, STAGE_COLOUR, ACCESS_COLOUR_WRITE | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT, 1);
+		STAGE_TOP, 0, STAGE_COLOR, ACCESS_COLOR_WRITE | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT, 1);
 	memset(&begins, 0, sizeof(begins));
 	begins.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
 	begins.renderPass = drawn.pass;
@@ -1495,7 +1542,8 @@ static void rule_area_below(int clear)
 
 /* ---- command buffers ---- */
 
-/* commands dropped in the middle of a pass with their pool, as when a card is lost, and others from a new one */
+/* Destroys a command pool while its commands are in the middle of a pass, as when a card is lost.
+   Then it records and runs commands from a new pool. This keeps every rule, so nothing may be reported. */
 static void rule_pass_dropped(int variant)
 {
 	VkDeviceMemory memory = 0;
@@ -1669,7 +1717,8 @@ static void *open_an_instance(void *unused)
 	return NULL;
 }
 
-/* the backend's end said to be over again and again while a thread is in the driver's own vkCreateInstance */
+/* Tests whether the stand-in reports shutdown while another thread is in vkCreateInstance.
+   Call watch_ended repeatedly until the thread finishes. */
 static void rule_ended_inside(int variant)
 {
 	struct timespec const rest = { 0, 200 * NS_PER_MICROSECOND };
@@ -1685,30 +1734,27 @@ static void rule_ended_inside(int variant)
 	pthread_join(thread, NULL);
 }
 
-/* A device that hangs is left where it is and another one opened, as the backend does. The new one has all of its room:
-   its samplers, and its window of the card's memory that the processor writes (WATCH_SEEN=1: a megabyte), of which each
-   of the two takes more than half */
+/* Tests whether a new device gets its full sampler and memory limits after the first device hangs.
+   The test leaves the first device open and opens another, as the backend does.
+   Each device requests 3000 samplers and 768 KiB of card memory the host can write.
+   WATCH_SEEN=1 gives each device 1 MiB of that memory. Each request uses more than
+   half its limit, so counting both devices together would exceed both limits. */
 static void rule_room_after_hang(int variant)
 {
 	static VkSampler samplers[3000];
 	uint32_t const count = sizeof(samplers) / sizeof(samplers[0]);
-	VkMemoryAllocateInfo info;
-	VkDeviceMemory memory = 0;
+	VkDeviceSize const bytes = 768 << 10;
+	uint32_t const kind = kind_of(~0u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | SEEN, 0);
+	VkDeviceMemory memory = memory_of(bytes, kind);
 	VkResult result;
 	uint32_t i;
-	memset(&info, 0, sizeof(info));
-	info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-	info.allocationSize = 768 << 10;
-	info.memoryTypeIndex = kind_of(~0u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | SEEN, 0);
-	if (vkAllocateMemory(device, &info, NULL, &memory) != VK_SUCCESS)
-		stop("no memory");
 	for (i = 0; i < count; i++)
 		samplers[i] = sampler_of(0);
 	/* (WATCH_HANG=1: the first submission) */
 	begin();
 	end_and_submit();
 	open_device();
-	result = vkAllocateMemory(device, &info, NULL, &memory);
+	result = try_allocate_memory(bytes, kind, &memory);
 	printf("result %d\n", (int)result);
 	for (i = 0; i < count; i++)
 		samplers[i] = sampler_of(0);
@@ -1718,8 +1764,9 @@ static void rule_room_after_hang(int variant)
 		vkFreeMemory(device, memory, NULL);
 }
 
-/* a second device opened with the first still there: that is said, and nothing of the first counts as the second's (its
-   memory live: "result 0") */
+/* Tests whether the stand-in reports opening a second device while the first is still open.
+   The second device must inherit none of the first device's allocations.
+   Its live allocation count must print as "result 0". */
 static void rule_second_device(int variant)
 {
 	long (*const ask)(char const *) = (long (*)(char const *))own_call("watch_ask");
@@ -1762,8 +1809,7 @@ static void rule_made_on_hung(int variant)
 	printf("result %d\n", (int)vkCreateFence(device, &info, NULL, &another));
 }
 
-/* the device goes while a thread asks it for memory, for which it takes
-   seconds (WATCH_SLOW). The program is over before that thread comes back */
+/* the thread of rule_memory_asked: asks the device for memory once */
 static void *memory_asked(void *unused)
 {
 	(void)unused;
@@ -1771,6 +1817,9 @@ static void *memory_asked(void *unused)
 	return NULL;
 }
 
+/* Returns to main, which gives the device back, while a thread still asks it for memory. That call takes
+   seconds (WATCH_SLOW). The wait of 300 ms lets the thread reach the call first.
+   The program is over before that thread comes back. */
 static void rule_memory_asked(int variant)
 {
 	struct timespec const rest = { 0, 300 * NS_PER_MILLISECOND };
@@ -1833,7 +1882,7 @@ static struct
 	{ "buffer_copy_below", rule_buffer_copy_below, 0, GIVEN_BACK },
 	{ "format_missing", rule_format_missing, 0, GIVEN_BACK },
 	{ "format_use", rule_format_use, 0, GIVEN_BACK },
-	{ "slant", rule_slant, 0, GIVEN_BACK },
+	{ "slant", rule_sampler_anisotropy, 0, GIVEN_BACK },
 	{ "samplers", rule_samplers, 0, GIVEN_BACK },
 	{ "exact_count", rule_query, 0, GIVEN_BACK },
 	{ "query_past", rule_query, 1, GIVEN_BACK },

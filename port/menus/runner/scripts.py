@@ -11,10 +11,10 @@ from runner.screens import MAIN_MENU
 from saves import HARMS
 
 # the options that a script's '# menus:' line may give, and how many values each takes
-SCRIPT_OPTIONS = {"--seconds": 1, "--tag": 1, "--env": 1, "--link-arg": 1, "--graphics": 1,
-                  "--port-opt": 1, "--every": 1, "--online-loopback": 1, "--cache": 1,
-                  "--game-start": 0, "--preferences": 1, "--ends": 1, "--saves": 1, "--saves-new": 1,
-                  "--saves-harm": 1, "--saves-given": 1, "--campaign": 0}
+SCRIPT_OPTIONS = {"--seconds": 1, "--tag": 1, "--env": 1, "--online-loopback": 1, "--cache": 1, "--game-start": 0,
+                  "--preferences": 1, "--ends": 1, "--saves": 1, "--saves-new": 1, "--saves-harm": 1, "--campaign": 0}
+# used when neither the script nor the command line gives one: the time limit in seconds, link.py's tag, and the seconds
+# between two frames that are kept
 DEFAULTS = {"seconds": 300.0, "tag": "menus", "every": 3.0}
 # --ends gives the expected final screen, by default the main menu (0x6).
 # 'any' skips the screen check. 'dashboard:REASON' expects the game to request the dashboard and exit.
@@ -92,17 +92,17 @@ def expected_row(note):
 
 def read_steps(play, path):
     """A script's steps, each with its gamepad (1 to 4), and its problems, as port/play's reader (PLAY) gives them."""
-    steps, problems = play.read_script(path)
-    return [dict(s) for s in steps], list(problems)
+    return play.read_script(path)
 
 
 LEVEL_LINE_RE = re.compile(r"^\s*(?P<time>level\d*|\+?[0-9.]+[rt]?)\s+(?:pad\s+\d+\s+)?\S+")
 
 
 def level_offsets(path):
-    """Return ({line: seconds since level start}, last level mark's line number or None).
-    Each level mark resets the elapsed time to zero. Accumulate successive +SECONDS steps
-    until an absolute time or a time in reads or ticks ends the sequence."""
+    """Return ({line: seconds since level start}, last line timed with level or levelN or None).
+    Any action timed with level or levelN resets the elapsed time to zero.
+    Add successive +SECONDS steps until an absolute time or a time in reads or ticks ends the sequence.
+    Skip lines with other timing words, including now and screen waits."""
     offsets, mark, total = {}, None, None
     with open(path) as f:
         for number, raw in enumerate(f, 1):
@@ -128,7 +128,8 @@ def level_offsets(path):
 
 def check_script(play, path):
     """Return (steps, problems) from port/play's script reader and the menu checks.
-    Check comments, screen IDs, time order, button use and run settings."""
+    Check comments, screen IDs, time order, button use and run settings.
+    A problem is (line number, message). Line 0 stands for the script as a whole."""
     steps, problems = read_steps(play, path)
     with open(path) as f:
         first = f.readline()

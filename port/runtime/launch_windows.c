@@ -5,11 +5,11 @@
    as a process of its own with its lines in log.txt beside the program, and
    waits for it in the text window:
 
-   1. the look (HALO2_PORT_DATA_CHECK): the program finds the player's copy of
-      the game or asks for it (port/link/first_start.c), looks at it
-      before the game starts, prints its folder and ends. What is wrong is
-      said before the game starts;
-   2. the game, with that folder.
+   1. look calls run to start the program with HALO2_PORT_DATA_CHECK set.
+      The program finds the player's copy or asks for it
+      (port/link/first_start.c). It checks the files, prints the folder
+      name and exits. The launcher reports problems before the game starts.
+   2. The launcher starts the game with that folder.
 
    It is a process beside the game because the game does not always have the
    last word: a graphics driver or Windows can end it in the middle of
@@ -47,6 +47,7 @@ PORT_IMPORT int __stdcall FreeLibrary(void *library);
 PORT_IMPORT int __stdcall SetConsoleCtrlHandler(int (__stdcall *handler)(unsigned long event), int add);
 PORT_IMPORT unsigned long __stdcall GetConsoleProcessList(unsigned long *list, unsigned long size);
 PORT_IMPORT int __stdcall GetConsoleMode(void *console, unsigned long *mode);
+PORT_IMPORT int __stdcall FlushConsoleInputBuffer(void *console);
 PORT_IMPORT int __stdcall WriteConsoleW(void *console, const unsigned short *text, unsigned long length,
 	unsigned long *written, void *reserved);
 PORT_IMPORT int __stdcall MultiByteToWideChar(unsigned int letters, unsigned long flags, const char *from, int from_size,
@@ -64,6 +65,8 @@ int __cdecl _open_osfhandle(intptr_t file, int flags);
 
 /* how the game ends (port/docs/trouble.md) */
 #define ENDED_BY_CLOSE 0xc000013aul /* Ctrl+C, and the close of a window */
+#define ENDED_BY_TASK_MANAGER 1
+#define ENDED_WITHOUT_ANSWER 0xcffffffful /* by Windows, once the player let it close a window that answered no more */
 #define ENDED_AT_LIMIT 5            /* HALO2_PORT_WINDOWS_SECONDS were over */
 #define ENDED_WITHOUT_PLACE 2       /* another copy has one of the game's folders, or a memory reservation failed */
 #define ENDED_AT_FAULT 3
@@ -112,8 +115,8 @@ typedef char look_lines_have_one_length[sizeof(look_line) == sizeof(look_kept) ?
 
 /* ---- words ---- */
 
-/* The text window takes 16-bit letters, whatever page it reads bytes in; an
-   output that goes elsewhere gets the program's own, UTF-8 */
+/* The text window takes 16-bit letters, whatever page it reads bytes in.
+   Output that goes elsewhere gets the original bytes in the process's code page. */
 static void say(const char *text)
 {
 	static unsigned short wide[LINE];
@@ -126,16 +129,38 @@ static void say(const char *text)
 		WriteConsoleW(output, wide, (unsigned long)length - 1, &written, NULL);
 }
 
-/* The player reads what is above and presses Enter, or closes the window. A
-   launcher has nobody at the keyboard */
+/* Prints the prompt and waits for the player to press Enter or close
+   the window. An Enter from before the prompt does not count: the window
+   keeps what is typed while the game runs. If RECOMPLAUNCHER is set,
+   another launcher starts the program with nobody at the keyboard, so skip
+   the prompt and the wait. */
 static void let_read(const char *words)
 {
 	char letter;
 	if (getenv("RECOMPLAUNCHER"))
 		return;
+	FlushConsoleInputBuffer(GetStdHandle(THE_INPUT)); /* (fails, and does nothing, where the input is no window's) */
 	say(words);
 	while (_read(0, &letter, 1) == 1 && letter != '\n')
 		;
+}
+
+/* 1 once the player has pressed Ctrl+C or Ctrl+Break in this text window
+   (leave_it_to_the_game sets it). These and the window's close are the
+   game's to answer, but for the questions here. The system ends this process
+   at the close by itself. After Ctrl+C it stays, and so does the window: a
+   player whose game shows none presses it to read why */
+static int ended_from_here;
+
+/* Asks whether the game is to start although something is wrong.
+   Returns 0 if the handler has recorded Ctrl+C or Ctrl+Break since
+   the launcher installed it. Otherwise returns 1. */
+static int is_to_start(const char *words)
+{
+	enum { HANDLER_MS = 200 }; /* Ctrl+C can end the read before the handler, on a thread of its own, has set ended_from_here */
+	let_read(words);
+	SleepEx(HANDLER_MS, 0);
+	return !__atomic_load_n(&ended_from_here, __ATOMIC_SEQ_CST);
 }
 
 /* ---- the folder and its files ---- */
@@ -200,17 +225,21 @@ static int log_open(void)
 static int log_refused(void)
 {
 	if (RtlGetLastWin32Error() == ERROR_HELD_BY_ANOTHER)
-		say("A game started from this folder still runs. Close that one first.\n"
-			"(Two games at once need a folder each: READ ME FIRST.txt says how.)\n");
+		say("A game started from this folder still runs, on this PC or on another one that\n"
+			"uses the same folder. Close that one first. (Two games at once need a folder\n"
+			"each: READ ME FIRST.txt says how.)\n");
 	else
 		say("The game cannot write into its own folder, where it keeps its log. Copy the\n"
 			"folder to a place of your own, such as Documents, and start the game there.\n");
 	return 0;
 }
 
-/* Takes the log for this start. The last game's goes to log-before.txt: a
-   player whose game crashed starts it again first, and looks for the reason
-   afterwards */
+/* Opens the log for this start. Returns 1 with the log open for writing
+   or 0 after telling the player why it cannot be opened.
+   Try to save the last game's log as log-before.txt because a player
+   may restart after a crash before looking for the cause. Skip an empty
+   log or one that still starts with look_line. If the rename fails
+   even after retries, continue with the old log in place. */
 static int log_take(void)
 {
 	char before[NAME], first[sizeof(look_line)];
@@ -228,8 +257,9 @@ static int log_take(void)
 	{
 		close(log_file);
 		snprintf(before, sizeof(before), "%s", beside("log-before.txt"));
-		/* (a virus scanner or a reader may have one of the two open: that is
-		   waited for, two seconds at most) */
+		/* A virus scanner or a reader may have either file open.
+		   This loop requests up to two seconds of sleep in all.
+		   Each rename can also wait while it retries. */
 		for (tries = 0; tries < 20 && rename(beside("log.txt"), before) != 0; tries++)
 			SleepEx(100, 0);
 		if (!log_open())
@@ -246,13 +276,6 @@ static void log_empty(void)
 
 /* ---- what the player gets ---- */
 
-static void set(const char *name, const char *value)
-{
-	char setting[NAME + 64];
-	snprintf(setting, sizeof(setting), "%s=%s", name, value);
-	_putenv(setting);
-}
-
 /* Sets a default if the environment has no value for this setting.
    Adds its name to HALO2_PORT_FILE_FIRST so the player's settings file
    can override the default. */
@@ -263,13 +286,13 @@ static void choose(const char *name, const char *value)
 	if (port_setting(name))
 		return;
 	snprintf(names, sizeof(names), "%s %s", before ? before : "", name);
-	set("HALO2_PORT_FILE_FIRST", names);
-	set(name, value);
+	setenv("HALO2_PORT_FILE_FIRST", names, 1);
+	setenv(name, value, 1);
 }
 
-/* The settings the folder was made with: port/link/player_folder.py --set
-   writes them into the finished program behind these words, NAME=VALUE with a
-   | between two. (Not static, so the compiler takes no value of it for known) */
+/* port/link/player_folder.py --set records the folder's settings as
+   NAME=VALUE pairs separated by | after the FOLDER_SETTINGS marker.
+   (Not static, so the compiler takes no value of it for known) */
 #define FOLDER_SETTINGS "port folder settings:"
 extern char port_folder_settings[1024];
 char port_folder_settings[1024] = FOLDER_SETTINGS;
@@ -297,14 +320,14 @@ static void choose_settings(void)
 	choose("HALO2_PORT_WINDOW_COUNTS", "100");
 	choose("HALO2_PORT_WINDOW_SCALE", "auto");
 	choose("HALO2_PORT_WINDOW_TITLE_RATE", "1");
-	set("HALO2_PORT_WINDOW", "1");
-	set("HALO2_PORT_WINDOW_STATE_FILE", beside("window.txt"));
+	setenv("HALO2_PORT_WINDOW", "1", 1);
+	setenv("HALO2_PORT_WINDOW_STATE_FILE", beside("window.txt"), 1);
 }
 
 /* The first name dropped on play.cmd, cut out in place. The command interpreter
-   reads the signs & ^ % , ; = in it itself, so play.cmd hands on what stands
-   behind its own name in the line it was started with: the names, quoted
-   where they have a space, and one quotation mark more */
+   treats & ^ % , ; = as special, so play.cmd passes on the original command line
+   after its own name. Names containing spaces are quoted, and the line ends
+   with one extra quotation mark. */
 static const char *dropped_name(char *line)
 {
 	size_t length = strlen(line);
@@ -328,10 +351,14 @@ static void bare_name(char *name)
 	*to = 0;
 }
 
-/* Which copy of the game: the one that was dropped or typed; the one the
-   environment names, a launcher's; the settings file's; the maps folder beside
-   the program; else the program knows the one of last time, or asks. 1 when
-   this start asks the program to find the copy */
+/* Chooses how the program finds the player's copy of the game.
+   Returns 1 when play should use the folder the check reports, or ask
+   again if it reports none. Returns 0 to keep the copy named in the
+   environment, which another launcher may have set.
+
+   A dropped or typed name takes priority over the environment.
+   Next comes the settings file, then a maps folder beside the program.
+   Otherwise the program uses the last copy it remembers or asks. */
 static int choose_copy(int argc, char **argv)
 {
 	static char line[2 * LINE], name[NAME], asked[NAME + 8];
@@ -344,7 +371,7 @@ static int choose_copy(int argc, char **argv)
 	if (*name)
 	{
 		snprintf(asked, sizeof(asked), "ask:%s", name);
-		set(DATA_SETTING, asked);
+		setenv(DATA_SETTING, asked, 1);
 		return 1;
 	}
 	if (port_setting(DATA_SETTING))
@@ -355,11 +382,6 @@ static int choose_copy(int argc, char **argv)
 }
 
 /* ---- the program, started again ---- */
-
-/* Ctrl+C and the text window's close are the game's to answer. The system ends
-   this process at the close by itself. After Ctrl+C it stays, and so does the
-   window: a player whose game shows none presses it to read why */
-static int ended_from_here;
 
 static int __stdcall leave_it_to_the_game(unsigned long event)
 {
@@ -376,6 +398,7 @@ static void *handed_on(void *handle)
 
 /* Starts another copy of this program and waits for it to exit.
    Uses the named input and output files and sends errors to the log.
+   If the output file cannot be opened, it tries NUL instead.
    A null input name selects this program's own input.
    Returns 1 after the child exits and puts its exit code in *status.
    If Windows cannot start the child, prints the reason and returns 0. */
@@ -433,7 +456,10 @@ static enum told ask_for_help(void)
 	return TOLD_WRONG;
 }
 
-/* why the game, or the look before it, ended */
+/* Explains why the game or the file check ended.
+   Returns TOLD_NOTHING for a normal exit or a close that needs no advice,
+   TOLD_ADVICE for a close the log attributes to exhausted address space,
+   or TOLD_WRONG for a failure or an expired time limit. */
 static enum told say_end(unsigned long status)
 {
 	static const struct
@@ -446,6 +472,8 @@ static enum told say_end(unsigned long status)
 		{0xc0000142ul, "a library it needs could not start"},
 		{0xc0000374ul, "its memory was damaged, by itself or by a program that adds itself to others"},
 		{0xc0000409ul, "a library it uses, often the graphics card's driver, stopped it at a fault"},
+		{ENDED_WITHOUT_ANSWER, "its window had not answered for some seconds. A slow PC can take so long to\n"
+			"begin a level. Wait 15 seconds the next time: then the log says where it was"},
 	};
 	const char *limit = port_setting("HALO2_PORT_WINDOWS_SECONDS");
 	char words[NAME + 200];
@@ -454,6 +482,12 @@ static enum told say_end(unsigned long status)
 	{
 		say("The game closed itself: its own words above say why.\n");
 		return TOLD_ADVICE;
+	}
+	if ((status == ENDED_BY_CLOSE || status == ENDED_BY_TASK_MANAGER || status == ENDED_WITHOUT_ANSWER) &&
+		log_lines(LOG_STANDSTILL, 0) > log_lines(LOG_WENT_ON, 0))
+	{
+		say("The game had shown no new picture for a while when it was ended. Its log says\nwhere it was.\n");
+		return ask_for_help();
 	}
 	if (status == 0 || status == ENDED_BY_CLOSE)
 	{
@@ -513,9 +547,9 @@ static int was_silent(void)
 		log_lines(LOG_LOST_SOUND, 0) > log_lines(LOG_SOUND_BACK, 0);
 }
 
-/* what the game's own lines say of the window, the player's files, the graphics
-   card, the disk, the sound and the settings; a player who could have it better
-   is told so */
+/* Reports what the window and log say about the game's display, files,
+   graphics, disk, sound and settings. Returns TOLD_ADVICE if the player
+   gets advice or a warning, or TOLD_NOTHING for routine information alone. */
 static enum told say_game(void)
 {
 	static char line[LINE];
@@ -587,20 +621,22 @@ static void read_found(void)
 		fclose(file);
 }
 
-/* the program's look at the player's copy: 1 when the game may start */
+/* Checks the player's copy in a separate process and reports any problems.
+   Returns 1 if the game may start, even if some files are missing.
+   Returns 0 if the launcher must stop. */
 static int look(void)
 {
 	unsigned long status = 0;
 	int copying;
 	say("Looking at your copy of the game's files; this takes a few seconds. The first\n"
-		"time a small window asks for it. The files of a disc's image are then copied,\n"
-		"once, which takes some minutes: this window says how far it is.\n");
+		"time a small window asks for it. When you have the files of a disc's image\n"
+		"copied, which takes some minutes, this window says how far it is.\n");
 	log_empty();
 	write(log_file, look_line, sizeof(look_line) - 1);
-	set("HALO2_PORT_DATA_CHECK", "1");
+	setenv("HALO2_PORT_DATA_CHECK", "1", 1);
 	if (!run("NUL", beside(OUTPUT), &status))
 		return 0;
-	set("HALO2_PORT_DATA_CHECK", "");
+	unsetenv("HALO2_PORT_DATA_CHECK");
 	if (status == ENDED_WITHOUT_COPY)
 	{
 		say("The game needs your copy of its files, so it did not start. Start it again to\n"
@@ -614,8 +650,8 @@ static int look(void)
 	copying = !*found && log_lines(LOG_COPY, 0) && !log_lines(LOG_COPY_WHOLE, 0);
 	if (copying)
 		say("The copy of your disc's files was broken off before its end, so the game did\n"
-			"not start. Start it again and choose the same image: what is there and whole is\n"
-			"kept, and the copy goes on behind it.\n");
+			"not start. Start it again and choose the same image. The game keeps complete\n"
+			"files and resumes copying the rest.\n");
 	/* 0 and 1 are the look's own ends: nothing is wrong, or something is */
 	if (status > 1 && !(copying && status == ENDED_BY_CLOSE))
 	{
@@ -628,11 +664,11 @@ static int look(void)
 		return 0;
 	say_lines(WRONG_PACKS, LOG_PACK_FAULT); /* (the game plays without them) */
 	if (say_lines(WRONG_FILES, LOG_DATA))
-		let_read("\nThe game starts all the same when you press Enter, but it stays black or stops\n"
+		return is_to_start("\nThe game starts all the same when you press Enter, but it stays black or stops\n"
 			"where it needs what is missing. To put it right first, close this window.\n");
-	else if (log_lines(LOG_DRIVES, 0))
+	if (log_lines(LOG_DRIVES, 0))
 		/* (the program has said the line itself, in this window) */
-		let_read("\nRead the line above first. To put that right before the game starts, close this\n"
+		return is_to_start("\nRead the line above first. To put that right before the game starts, close this\n"
 			"window. Enter starts the game as it is.\n");
 	return 1;
 }
@@ -663,8 +699,8 @@ static enum told play(int argc, char **argv)
 	asked = choose_copy(argc, argv);
 	choose_settings();
 	/* the notes are for this process alone */
-	set(PORT_START_FILE_SETTING, "");
-	set(PORT_DROPPED_SETTING, "");
+	unsetenv(PORT_START_FILE_SETTING);
+	unsetenv(PORT_DROPPED_SETTING);
 	/* the player's own come before those chosen here */
 	port_settings_load();
 	graphics = port_setting("HALO2_PORT_GRAPHICS");
@@ -677,12 +713,12 @@ static enum told play(int argc, char **argv)
 	/* the copy that was dropped or chosen now, whatever the settings file names,
 	   and also where its place could not be written down for the next start */
 	if (asked)
-		set(DATA_SETTING, *found ? found : "ask");
+		setenv(DATA_SETTING, *found ? found : "ask", 1);
 	/* what is wrong with the copy has been said, so no message window says it
 	   once more; and a game that nobody can see is of no use */
-	set("HALO2_PORT_DATA_SAID", "1");
+	setenv("HALO2_PORT_DATA_SAID", "1", 1);
 	if (!port_setting("HALO2_PORT_WINDOW_NEEDED"))
-		set("HALO2_PORT_WINDOW_NEEDED", "1");
+		setenv("HALO2_PORT_WINDOW_NEEDED", "1", 1);
 	say("The game starts; its window opens in a moment. Close the game's window to end\n"
 		"it, not this text window, which belongs to the game and would end it at once.\n"
 		"In a game, press Escape first and leave by the menu that opens: by its last\n"
@@ -711,7 +747,7 @@ static int is_the_games_name(const char *program)
 	static const char *const names[] = {"halo2-port", "image-"};
 	const char *name = program;
 	size_t i, at;
-	/* what stands behind the last mark of a folder or a drive */
+	/* The program name starts after the last directory separator or drive colon. */
 	for (; *program; program++)
 		if (strchr("\\/:", *program))
 			name = program + 1;

@@ -10,9 +10,10 @@ import android.view.Surface;
 import java.util.function.IntSupplier;
 
 final class Tilt implements SensorEventListener {
-    // Three events for each of the game's pictures. Android wants a permission only for more than 200 a second.
+    // Request 100 events per second, about three per game picture.
+    // Android requires permission only for more than 200 per second.
     private static final int PERIOD_US = 10000;
-    // A slower turn, 0.3 degrees a second, is a still hand or the sensor's own noise. All others count in full.
+    // Ignore turns below 0.3 degrees per second as hand tremor or sensor noise. Count all others in full.
     private static final double TREMBLING = Math.toRadians(.3);
     // Events further apart than this have others missing between them, and nobody knows the turn in the gap.
     private static final long LONGEST_STEP_NS = 100000000;
@@ -30,7 +31,8 @@ final class Tilt implements SensorEventListener {
         this.rotation = rotation;
     }
 
-    // Starts or stops the gyroscope as the game wants it. Nobody looks for the sensor before the first time.
+    // Starts or stops the gyroscope as the game requests. Tilt waits until the game asks for turns
+    // before it looks for the sensor.
     void poll() {
         boolean wanted = Bridge.tilt(0, 0);
         if (wanted == listening)

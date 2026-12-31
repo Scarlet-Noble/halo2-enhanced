@@ -1,6 +1,9 @@
-/* Tests player voices and voice mail for test_threads.py. "unit" checks the talkers' mix and queues directly.
-   "device FILE" records the device on the test clock and compares a talker on the left with a game buffer
-   playing the same samples on the right, frame by frame. Both modes print PASS or FAIL lines and DONE. */
+/* Tests player voices and voice mail for test_threads.py.
+   Start at unit() for the "unit" checks of the talkers' mix and queues.
+   The checks share one clock and run in the order listed there.
+   For "device FILE", start at device(). It records the device on the test clock
+   and compares a talker on the left with a game buffer playing the same samples
+   on the right, frame by frame. Both modes print PASS or FAIL lines and DONE. */
 #include "checks.h"
 #include "voice_source.h"
 #include <math.h>
@@ -14,9 +17,17 @@ ENTRY(IDirectSoundBuffer_Play, 16);
 ENTRY(IDirectSoundBuffer_Release, 4);
 ENTRY(IDirectSound_Release, 4);
 
-enum { most_frames = 60000, ratio = sound_output_rate / sound_voice_rate };
+enum {
+    most_frames = 60000, ratio = sound_output_rate / sound_voice_rate,
+    samples_per_ms = sound_voice_rate / 1000, frames_per_ms = sound_output_rate / 1000,
+    block_ms = 20, samples_per_block = block_ms * samples_per_ms, frames_per_block = block_ms * frames_per_ms,
+    lead_ms = 120, lead_samples = lead_ms * samples_per_ms, lead_frames = lead_ms * frames_per_ms,
+    restart_samples = 60 * samples_per_ms,
+    restart_check_frames = restart_samples * ratio + 600, /* include the fading tail and silence after it */
+    batches_per_second = 12, frames_per_batch = sound_output_rate / batches_per_second
+};
 
-static const DWORD front_left = 0, front_right = 1, centre = 2;
+static const DWORD front_left = 0, front_right = 1, center = 2;
 static int failures;
 static double left[most_frames], right[most_frames];
 static struct sound_mix mix;
@@ -40,7 +51,7 @@ static void fill(int16_t *out, unsigned count, int16_t (*signal)(unsigned))
 
 /* A sample of what follows a word that broke off: its last 10 ms backwards,
    down to nothing. */
-enum { tail_samples = 80 };
+enum { tail_samples = 10 * samples_per_ms };
 static int tail_sample(const int16_t *s, unsigned count, unsigned index)
 {
     return index < tail_samples ? (int16_t)(s[count - 1 - index] * (int)(tail_samples - index) / (tail_samples + 1)) : 0;
@@ -73,7 +84,8 @@ static void silent_frames(unsigned frames)
     sound_device.frame += frames;
 }
 
-/* A talk begins once the fades of the ones before it are over. */
+/* Lets 10 ms pass without output, so that the fades of earlier talks are over,
+   then feeds the talker. */
 static void talk(unsigned talker, const int16_t *samples, unsigned count)
 {
     silent_frames(tail_samples * ratio);
@@ -99,7 +111,7 @@ static void mix_frames(unsigned frames)
 
 static void route(unsigned talker, unsigned count, const DWORD *bins, const LONG *volumes)
 {
-    DSMIXBINVOLUMEPAIR pairs[8];
+    DSMIXBINVOLUMEPAIR pairs[glide_routes];
     DSMIXBINS list = {count, pairs};
     for (unsigned i = 0; i < count; ++i) {
         pairs[i].dwMixBin = bins[i];
@@ -144,8 +156,8 @@ static void verdict(const char *name, long at_left, long at_right)
 }
 
 /* What two speakers get of a list with both front bins, one rear bin (REAR)
-   and the centre: the root of the squares of a side's front and rear, and
-   1/sqrt(2) of the centre on each side. */
+   and the center: the root of the squares of a side's front and rear, and
+   1/sqrt(2) of the center on each side. */
 static void placed_levels(const LONG *volumes, unsigned rear, double out[2])
 {
     double level[4];
@@ -175,55 +187,63 @@ static void fill_tone(int16_t *out)
         out[i] = (int16_t)lrint(tone_amplitude * tone_wave(i));
 }
 
+enum { word_samples = 200 * samples_per_ms, pause_samples = 100 * samples_per_ms };
+
 /* Gives sample I of a repeating word and pause. The word is a tone
    that rises from silence and fades back to it. */
 static int16_t speech(unsigned i)
 {
-    double at = i % 2400 / 1600.0;
+    double at = i % (word_samples + pause_samples) / (double)word_samples;
     return at >= 1 ? 0 : (int16_t)lrint(tone_amplitude * sin(3.14159265358979 * at) * tone_wave(i));
 }
 
 /* Checks that a late talker catches up by trimming pauses without breaking
    words or introducing abrupt steps. The queue starts with 420 ms and gets
    20 ms every 20 ms. After eight seconds it must hold 80 to 120 ms.
+   At least 25 words must have been heard by then, each with more than 98 percent
+   of its energy. The loudest sample must come near the tone's 9,000, and no step
+   may be more than 5 percent steeper than the tone's own.
    A second run starts with a full second of continuous tone to force cuts during speech. */
 static void late_talk(void)
 {
     static int16_t more[sound_voice_rate];
-    unsigned at = 0, words = 0, above = 0;
+    enum { queued_samples = word_samples + pause_samples + lead_samples,
+           speech_limit = 600 * samples_per_ms + 2 * samples_per_block };
+    unsigned at = 0, words = 0, frames_until_word_end = 0;
     double last = 0, steepest = 0, loudest = 0, whole = 0, played = 0, least = 1;
-    for (unsigned i = 0; i < 1600; ++i)
+    for (unsigned i = 0; i < word_samples; ++i)
         whole += ratio * pow(speech(i), 2);
     route(12, 1, &front_left, NULL);
     sound_voice_enable(12, 1);
-    for (unsigned i = 0; i < 2400 + 960; ++i)
+    for (unsigned i = 0; i < queued_samples; ++i)
         more[i] = speech(at++);
-    talk(12, more, 3360);
-    unsigned was = sound_voice_held(12);
-    for (unsigned block = 0; block < 400; ++block) {
-        mix_frames(960);
-        for (unsigned i = 0; i < 960; ++i) {
+    talk(12, more, queued_samples);
+    unsigned initial_held = sound_voice_held(12);
+    for (unsigned block = 0; block < 8000 / block_ms; ++block) {
+        mix_frames(frames_per_block);
+        for (unsigned i = 0; i < frames_per_block; ++i) {
             steepest = fmax(steepest, fabs(left[i] - last));
             loudest = fmax(loudest, fabs(left[i]));
             last = left[i];
             if (fabs(left[i]) > 3000)
-                above = 1920; /* a word goes on through the tone's own zeros */
-            else if (above && !--above) {
+                frames_until_word_end = 40 * frames_per_ms; /* a word goes on through the tone's own zeros */
+            else if (frames_until_word_end && !--frames_until_word_end) {
                 ++words;
                 least = fmin(least, played / whole);
                 played = 0;
             }
             played += left[i] * left[i];
         }
-        for (unsigned i = 0; i < 160; ++i)
+        for (unsigned i = 0; i < samples_per_block; ++i)
             more[i] = speech(at++);
-        sound_voice_feed(12, more, 160);
+        sound_voice_feed(12, more, samples_per_block);
     }
-    unsigned is = sound_voice_held(12);
+    unsigned final_held = sound_voice_held(12);
     snprintf(detail_of, sizeof(detail_of),
              "(held %u, then %u; steepest step %.0f, loudest %.0f, %u words, the least whole %.3f)",
-             was, is, steepest, loudest, words, least);
-    check("late_talk_catches_up_in_its_pauses", was == 3360 && is <= 960 && is >= 640, detail_of);
+             initial_held, final_held, steepest, loudest, words, least);
+    check("late_talk_catches_up_in_its_pauses",
+          initial_held == queued_samples && final_held <= lead_samples && final_held >= 80 * samples_per_ms, detail_of);
     check("late_talk_keeps_its_words",
           loudest > 8900 && steepest < tone_step * 1.05 && words >= 25 && least > 0.98, detail_of);
     sound_voice_enable(12, 0);
@@ -231,17 +251,17 @@ static void late_talk(void)
     fill_tone(more);
     talk(12, more, sound_voice_rate);
     last = steepest = 0;
-    for (unsigned block = 0; block < 100; ++block) {
-        mix_frames(960);
-        for (unsigned i = 0; i < 960; ++i) {
+    for (unsigned block = 0; block < 2000 / block_ms; ++block) {
+        mix_frames(frames_per_block);
+        for (unsigned i = 0; i < frames_per_block; ++i) {
             steepest = fmax(steepest, fabs(left[i] - last));
             last = left[i];
         }
-        sound_voice_feed(12, more, 160);
+        sound_voice_feed(12, more, samples_per_block);
     }
     snprintf(detail_of, sizeof(detail_of), "(held %u; steepest step %.0f)", sound_voice_held(12), steepest);
     check("very_late_talk_without_pauses_comes_down",
-          sound_voice_held(12) <= 4800 + 320 && steepest < tone_step * 1.5, detail_of);
+          sound_voice_held(12) <= speech_limit && steepest < tone_step * 1.5, detail_of);
     sound_voice_enable(12, 0);
 }
 
@@ -250,6 +270,7 @@ static void late_talk(void)
 static void late_batches(void)
 {
     static int16_t more[sound_voice_rate];
+    enum { delay_limit_frames = 100 * frames_per_ms };
     unsigned number = 1, sent = 0, breaks = 0, late_breaks = 0;
     route(13, 1, &front_left, NULL);
     sound_voice_enable(13, 1);
@@ -257,7 +278,7 @@ static void late_batches(void)
     for (unsigned ms = 0; ms < 60000; ms += 5) {
         while (arrival_frame <= sound_device.frame - start) {
             /* Convert output frames to 8 kHz samples and send only whole 20 ms blocks. */
-            unsigned upto = (unsigned)(send_frame / ratio / 160 * 160);
+            unsigned upto = (unsigned)(send_frame / frames_per_block * samples_per_block);
             unsigned count = upto - sent;
             for (unsigned i = 0; i < count; ++i)
                 more[i] = speech(sent + i);
@@ -265,14 +286,14 @@ static void late_batches(void)
                 sound_voice_feed(13, more, count);
             sent = upto;
             number = number * 1103515245u + 12345u;
-            send_frame += 4000;
-            arrival_frame = send_frame + (number >> 16) % 4800;
+            send_frame += frames_per_batch;
+            arrival_frame = send_frame + (number >> 16) % delay_limit_frames;
         }
         unsigned held = sound_voice_held(13);
-        mix_frames(240);
+        mix_frames(5 * frames_per_ms);
         if (held && !sound_voice_held(13)) {
             int loud = 0;
-            for (unsigned i = 1; i <= 160; ++i)
+            for (unsigned i = 1; i <= samples_per_block; ++i)
                 loud |= abs(speech(sent - i)) > 1000;
             breaks += loud;
             late_breaks += loud && ms >= 10000;
@@ -287,7 +308,8 @@ static void late_batches(void)
    each keeps its own samples, side and level, and the mix is their sum. */
 static void everybody_talks(void)
 {
-    static int16_t level[1600];
+    enum { tone_samples = 200 * samples_per_ms, check_frames = 50 * frames_per_ms };
+    static int16_t level[tone_samples];
     double want_all[2] = {0, 0};
     unsigned wrong = 0;
     silent_frames(2 * sound_output_rate);
@@ -297,14 +319,14 @@ static void everybody_talks(void)
         route(talker, 1, &side, &volume);
         sound_voice_enable(talker, 0);
         sound_voice_enable(talker, 1);
-        for (unsigned i = 0; i < 1600; ++i)
+        for (unsigned i = 0; i < tone_samples; ++i)
             level[i] = (int16_t)(500 + 100 * talker);
-        sound_voice_feed(talker, level, 1600);
+        sound_voice_feed(talker, level, tone_samples);
         want_all[side] += level[0] * pow(10, volume / 2000.0);
     }
-    silent_frames(sound_output_rate / 20);
-    mix_frames(2400);
-    for (unsigned i = 0; i < 2400; ++i)
+    silent_frames(check_frames);
+    mix_frames(check_frames);
+    for (unsigned i = 0; i < check_frames; ++i)
         wrong += fabs(left[i] - want_all[0]) > 1e-6 || fabs(right[i] - want_all[1]) > 1e-6;
     snprintf(detail_of, sizeof(detail_of), "(%u frames wrong; %.1f for %.1f, %.1f for %.1f)", wrong, left[0], want_all[0],
              right[0], want_all[1]);
@@ -318,23 +340,23 @@ static void everybody_talks(void)
    The engine uses this result to decide when to give up on a missing piece. */
 static void what_is_left(void)
 {
-    static int16_t tone[1600];
+    static int16_t tone[200 * samples_per_ms];
     int got[8];
-    for (unsigned i = 0; i < 1600; ++i)
-        tone[i] = i < 1120 ? 5000 : 0;
+    for (unsigned i = 0; i < 200 * samples_per_ms; ++i)
+        tone[i] = i < 140 * samples_per_ms ? 5000 : 0;
     route(14, 1, &front_left, NULL);
     got[0] = sound_voice_left(14);
     sound_voice_enable(14, 1);
     got[1] = sound_voice_left(14);
-    sound_voice_feed(14, tone, 480);
+    sound_voice_feed(14, tone, 60 * samples_per_ms);
     got[2] = sound_voice_left(14); /* 60 ms, and the 120 the talk waits */
-    silent_frames(3840);
+    silent_frames(80 * frames_per_ms);
     got[3] = sound_voice_left(14); /* 80 ms later */
-    sound_voice_feed(14, tone, 480);
+    sound_voice_feed(14, tone, 60 * samples_per_ms);
     got[4] = sound_voice_left(14); /* enough to start: only what it holds */
-    silent_frames(2400);
+    silent_frames(50 * frames_per_ms);
     got[5] = sound_voice_left(14); /* 50 ms of it are played */
-    silent_frames(4800);
+    silent_frames(100 * frames_per_ms);
     got[6] = sound_voice_left(14); /* dry in the middle of a word */
     silent_frames(sound_output_rate / 2);
     got[7] = sound_voice_left(14); /* half a second later the talk is over */
@@ -342,8 +364,8 @@ static void what_is_left(void)
              got[6], got[7]);
     check("tells_what_is_left", got[0] == -1 && got[1] == -1 && got[2] == 180 && got[3] == 100 && got[4] == 120 &&
           got[5] == 70 && got[6] == 0 && got[7] == -1, detail_of);
-    sound_voice_feed(14, tone + 640, 960);
-    silent_frames(3 * 960 * ratio);
+    sound_voice_feed(14, tone + 80 * samples_per_ms, lead_samples);
+    silent_frames(3 * lead_frames);
     int quiet = sound_voice_left(14);
     snprintf(detail_of, sizeof(detail_of), "(%d, held %u)", quiet, sound_voice_held(14));
     check("nothing_is_left_after_a_quiet_end", quiet == -1 && sound_voice_left(sound_voice_talkers) == -1, detail_of);
@@ -355,24 +377,38 @@ static void what_is_left(void)
 static void talk_begins(void)
 {
     static int16_t more[sound_voice_rate];
+    enum { checks_per_batch = 25, frames_per_check = frames_per_batch / checks_per_batch };
     unsigned sent = 0, breaks = 0;
     fill_tone(more);
     route(14, 1, &front_left, NULL);
     sound_voice_enable(14, 1);
     silent_frames(tail_samples * ratio);
     for (unsigned send = 0; send < 10; ++send) {
-        unsigned upto = (480 + send * 2000 / 3) / 160 * 160, held;
+        unsigned sent_by_now = 60 * samples_per_ms + send * sound_voice_rate / batches_per_second;
+        unsigned upto = sent_by_now / samples_per_block * samples_per_block, held;
         sound_voice_feed(14, more + sent, upto - sent);
         sent = upto;
-        for (unsigned i = 0; i < 25; ++i) {
+        for (unsigned i = 0; i < checks_per_batch; ++i) {
             held = sound_voice_held(14);
-            mix_frames(160);
+            mix_frames(frames_per_check);
             breaks += held && !sound_voice_held(14);
         }
     }
     snprintf(detail_of, sizeof(detail_of), "(%u breaks in 0.8 s)", breaks);
     check("talk_begins_without_a_break", !breaks, detail_of);
     sound_voice_enable(14, 0);
+}
+
+/* Feed one sample short of the lead, then the last sample. Return whether playback
+   started early and leave the second mixer block in left and right for the caller. */
+static int feed_to_lead(unsigned talker, const int16_t *samples, unsigned lead)
+{
+    sound_voice_feed(talker, samples, lead - 1);
+    mix_frames(sound_block_frames);
+    int early = left[sound_block_frames - 1] != 0;
+    sound_voice_feed(talker, samples + lead - 1, 1);
+    mix_frames(sound_block_frames);
+    return early;
 }
 
 /* Checks that the next talk starts with WAITS milliseconds queued after two
@@ -383,26 +419,22 @@ static void long_talk(unsigned talker, unsigned blocks, unsigned waits, const ch
 {
     static int16_t more[sound_voice_rate];
     for (unsigned i = 0; i < sound_voice_rate; ++i)
-        more[i] = i < 3200 ? 5000 : 0;
+        more[i] = i < 400 * samples_per_ms ? 5000 : 0;
     route(talker, 1, &front_left, NULL);
     sound_voice_enable(talker, 1);
-    talk(talker, more, 960);
-    silent_frames(8000);
-    sound_voice_feed(talker, more, 1600);
+    talk(talker, more, lead_samples);
+    silent_frames(2 * frames_per_batch);
+    sound_voice_feed(talker, more, 200 * samples_per_ms);
     for (unsigned block = 0; block < blocks; ++block) {
-        silent_frames(960);
-        sound_voice_feed(talker, more, 160);
+        silent_frames(frames_per_block);
+        sound_voice_feed(talker, more, samples_per_block);
     }
-    silent_frames(1760 * ratio + 480);
-    sound_voice_feed(talker, more + 2400, 1600);
-    silent_frames(1760 * ratio + 480);
-    sound_voice_feed(talker, more, waits * 8 - 1);
-    mix_frames(256);
-    int early = left[255] != 0;
-    sound_voice_feed(talker, more, 1);
-    mix_frames(256);
-    snprintf(detail_of, sizeof(detail_of), "(early %d, then %.0f)", early, left[255]);
-    check(name, !early && left[255] != 0, detail_of);
+    silent_frames((200 + block_ms + 10) * frames_per_ms);
+    sound_voice_feed(talker, more + 300 * samples_per_ms, 200 * samples_per_ms);
+    silent_frames((200 + block_ms + 10) * frames_per_ms);
+    int early = feed_to_lead(talker, more, waits * samples_per_ms);
+    snprintf(detail_of, sizeof(detail_of), "(early %d, then %.0f)", early, left[sound_block_frames - 1]);
+    check(name, !early && left[sound_block_frames - 1] != 0, detail_of);
     sound_voice_enable(talker, 0);
 }
 
@@ -419,7 +451,7 @@ static void speakers_and_levels(void)
     const DWORD all[3] = {0, 1, 2};
     const LONG quieter = -600;
     fill(sound_a, 1000, first_signal);
-    fill(sound_b, 960, second_signal);
+    fill(sound_b, lead_samples, second_signal);
 
     /* two talkers, bins 0 and 1: each side is its talker alone */
     route(0, 1, &front_left, NULL);
@@ -427,51 +459,51 @@ static void speakers_and_levels(void)
     sound_voice_enable(0, 1);
     sound_voice_enable(1, 1);
     sound_voice_feed(0, sound_a, 1000);
-    sound_voice_feed(1, sound_b, 960);
+    sound_voice_feed(1, sound_b, lead_samples);
     mix_frames(6000);
     expect_a(sound_a, 1000, 0, 1);
-    signal_b = sound_b, count_b = 960;
+    signal_b = sound_b, count_b = lead_samples;
     verdict("two_talkers_bins_0_and_1", differs(left, 6000, want_a, close), differs(right, 6000, want_b, close));
     check("talkers_dry_after_playing", sound_voice_held(0) == 0 && sound_voice_held(1) == 0, NULL);
 
-    /* bins 0, 1 and 2: each side gets the front and 1/sqrt(2) of the centre */
+    /* bins 0, 1 and 2: each side gets the front and 1/sqrt(2) of the center */
     route(2, 3, all, NULL);
     sound_voice_enable(2, 1);
-    talk(2, sound_a, 960);
+    talk(2, sound_a, lead_samples);
     mix_frames(6000);
-    expect_a(sound_a, 960, 0, 1 + 0.7071067811865475);
+    expect_a(sound_a, lead_samples, 0, 1 + 0.7071067811865475);
     verdict("bins_0_1_2", differs(left, 6000, want_a, close), differs(right, 6000, want_a, close));
 
-    /* a pair's volume (hundredths of a decibel), and the centre alone */
+    /* a pair's volume (hundredths of a decibel), and the center alone */
     route(3, 1, &front_left, &quieter);
-    route(4, 1, &centre, NULL);
+    route(4, 1, &center, NULL);
     sound_voice_enable(3, 1);
     sound_voice_enable(4, 1);
-    talk(3, sound_a, 960);
-    mix_frames(5760);
-    expect_a(sound_a, 960, 0, pow(10, -600 / 2000.0));
-    verdict("pair_volume_minus_6_db", differs(left, 5760, want_a, close), differs(right, 5760, want_zero, 0));
-    talk(4, sound_a, 960);
-    mix_frames(5760);
-    expect_a(sound_a, 960, 0, 0.7071067811865475);
-    verdict("centre_bin_both_sides", differs(left, 5760, want_a, close), differs(right, 5760, want_a, close));
+    talk(3, sound_a, lead_samples);
+    mix_frames(lead_frames);
+    expect_a(sound_a, lead_samples, 0, pow(10, -600 / 2000.0));
+    verdict("pair_volume_minus_6_db", differs(left, lead_frames, want_a, close), differs(right, lead_frames, want_zero, 0));
+    talk(4, sound_a, lead_samples);
+    mix_frames(lead_frames);
+    expect_a(sound_a, lead_samples, 0, 0.7071067811865475);
+    verdict("center_bin_both_sides", differs(left, lead_frames, want_a, close), differs(right, lead_frames, want_a, close));
 
     /* no bins given: front left and right at full volume */
     sound_voice_route(5, NULL);
     sound_voice_enable(5, 1);
-    talk(5, sound_a, 960);
-    mix_frames(5760);
-    expect_a(sound_a, 960, 0, 1);
-    verdict("no_bins_both_fronts", differs(left, 5760, want_a, close), differs(right, 5760, want_a, close));
+    talk(5, sound_a, lead_samples);
+    mix_frames(lead_frames);
+    expect_a(sound_a, lead_samples, 0, 1);
+    verdict("no_bins_both_fronts", differs(left, lead_frames, want_a, close), differs(right, lead_frames, want_a, close));
 }
 
 /* A talker never turned on ignores what it is fed and plays nothing. */
 static void off_from_the_start(void)
 {
-    talk(6, sound_a, 960);
-    mix_frames(5760);
+    talk(6, sound_a, lead_samples);
+    mix_frames(lead_frames);
     check("off_talker_ignores_feeding", sound_voice_held(6) == 0, NULL);
-    verdict("off_talker_silent", differs(left, 5760, want_zero, 0), differs(right, 5760, want_zero, 0));
+    verdict("off_talker_silent", differs(left, lead_frames, want_zero, 0), differs(right, lead_frames, want_zero, 0));
 }
 
 /* The start: less than 120 ms waits until its first sample has waited that
@@ -482,26 +514,29 @@ static void start_of_a_talk(void)
     route(7, 1, &front_left, NULL);
     sound_voice_enable(7, 1);
     sound_device.frame = 100000;
-    sound_voice_feed(7, sound_a, 959);
-    mix_frames(5759);
-    check("short_talk_waits", sound_voice_held(7) == 959, NULL);
-    sound_device.frame -= 5759;
-    mix_frames(5760 + 959 * ratio + 100);
-    expect_a(sound_a, 959, 5760, 1);
-    verdict("short_talk_plays_after_120_ms", differs(left, 5760 + 959 * ratio + 100, want_a, close),
-            differs(right, 5760 + 959 * ratio + 100, want_zero, 0));
+    sound_voice_feed(7, sound_a, lead_samples - 1);
+    mix_frames(lead_frames - 1);
+    check("short_talk_waits", sound_voice_held(7) == lead_samples - 1, NULL);
+    /* Nothing has played yet. Go back to the moment of the feed and render the talk from there. */
+    sound_device.frame -= lead_frames - 1;
+    unsigned short_frames = lead_frames + (lead_samples - 1) * ratio + 100;
+    mix_frames(short_frames);
+    expect_a(sound_a, lead_samples - 1, lead_frames, 1);
+    verdict("short_talk_plays_after_120_ms", differs(left, short_frames, want_a, close),
+            differs(right, short_frames, want_zero, 0));
 
-    talk(7, sound_a, 479);
-    mix_frames(256);
-    int before_60_ms = left[255] != 0;
-    talk(7, sound_a + 479, 1);
-    mix_frames(480 * ratio + 600);
-    memcpy(sound_b, sound_a, 480 * sizeof(*sound_a));
-    for (int i = 0; i < 40; ++i)
-        sound_b[i] = (int16_t)(sound_a[i] * i / 40);
-    expect_a(sound_b, 480, 0, 1);
+    enum { fade_samples = 5 * samples_per_ms };
+    talk(7, sound_a, restart_samples - 1);
+    mix_frames(sound_block_frames);
+    int before_60_ms = left[sound_block_frames - 1] != 0;
+    talk(7, sound_a + restart_samples - 1, 1);
+    mix_frames(restart_check_frames);
+    memcpy(sound_b, sound_a, restart_samples * sizeof(*sound_a));
+    for (int i = 0; i < fade_samples; ++i)
+        sound_b[i] = (int16_t)(sound_a[i] * i / fade_samples);
+    expect_a(sound_b, restart_samples, 0, 1);
     check("a_break_is_not_over_too_soon", !before_60_ms, NULL);
-    verdict("a_break_is_over_with_60_ms", differs(left, 480 * ratio + 600, want_a, close), -1);
+    verdict("a_break_is_over_with_60_ms", differs(left, restart_check_frames, want_a, close), -1);
 }
 
 /* Checks that mid-word breaks lengthen the startup wait and quiet endings
@@ -510,22 +545,18 @@ static void start_of_a_talk(void)
 static void wait_follows_the_breaks(void)
 {
     static const unsigned waits[7] = {60, 200, 180, 160, 140, 120, 120};
-    static int16_t talked[8000];
+    static int16_t talked[sound_voice_rate];
     for (unsigned more = 0; more < 3; ++more) {
-        talk(7, sound_a, 480);
-        silent_frames(480 * ratio + 600);
+        talk(7, sound_a, restart_samples);
+        silent_frames(restart_check_frames);
     }
     for (unsigned talk = 0; talk < 7; ++talk) {
-        unsigned enough = waits[talk] * 8, count = enough + 800, first = 0;
+        unsigned enough = waits[talk] * samples_per_ms, count = enough + 100 * samples_per_ms, first = 0;
         memset(talked, 0, sizeof(talked));
         for (unsigned i = 0; i < enough; ++i)
             talked[i] = 5000;
-        sound_voice_feed(7, talked, enough - 1);
-        mix_frames(256);
-        int early = left[255] != 0;
-        sound_voice_feed(7, talked + enough - 1, 1);
-        mix_frames(256);
-        while (first < 256 && left[first] == 0)
+        int early = feed_to_lead(7, talked, enough);
+        while (first < sound_block_frames && left[first] == 0)
             ++first;
         sound_voice_feed(7, talked + enough, count - enough);
         mix_frames(count * ratio);
@@ -542,11 +573,12 @@ static void talk_after_a_broken_one(void)
 {
     route(8, 1, &front_left, NULL);
     sound_voice_enable(8, 1);
-    talk(8, sound_a, 960);
-    silent_frames(960 * ratio + 480 + 24000);
-    sound_voice_feed(8, sound_a, 480);
-    mix_frames(256);
-    check("a_talk_after_a_broken_one_waits", left[255] == 0 && sound_voice_held(8) == 480, NULL);
+    talk(8, sound_a, lead_samples);
+    silent_frames(lead_frames + tail_samples * ratio + sound_output_rate / 2);
+    sound_voice_feed(8, sound_a, restart_samples);
+    mix_frames(sound_block_frames);
+    check("a_talk_after_a_broken_one_waits", left[sound_block_frames - 1] == 0 &&
+          sound_voice_held(8) == restart_samples, NULL);
     sound_voice_enable(8, 0);
 }
 
@@ -565,7 +597,10 @@ static void one_second_limit(void)
     verdict("one_second_limit_oldest_give_way", differs(left, sound_voice_rate * ratio, want_a, close), -1);
 }
 
-/* With no output one call of the game can cover many mixer blocks. */
+/* Checks that talkers move on at the same pace with no output, where one call of
+   the game can cover many mixer blocks. After 125 ms talker 9, which began at
+   once, has played 1,000 of its 4,800 samples. The voice mail got only 60 ms of
+   sound, so it waited 120 ms and has played the 40 samples of the last 5 ms. */
 static void silent_pace(void)
 {
     LPDIRECTSOUND sound = NULL;
@@ -604,7 +639,7 @@ static void turned_off(void)
 static void voice_mail(void)
 {
     /* Check the start on both speakers. Render the rest so the next test starts after the message. */
-    enum { start_frames = 2980, message_samples = 960 };
+    enum { start_frames = 2980, message_samples = lead_samples };
     talk(sound_voice_mail + 1, sound_a, message_samples);
     mix_frames(message_samples * ratio + 100);
     expect_a(sound_a, message_samples, 0, 1);
@@ -616,6 +651,7 @@ static void voice_mail(void)
    it gives way to another. */
 static void moving_talker(void)
 {
+    enum { glide_check_frames = 100 * frames_per_ms };
     const DWORD before_bins[4] = {0, 1, 4, 2}, after_bins[4] = {0, 1, 5, 2};
     const LONG before[4] = {-40, -400, -530, -138}, after[4] = {-120, -260, -520, -150};
     sound_device.places_and_glides = 1; /* as the game selects it: levels glide */
@@ -624,25 +660,30 @@ static void moving_talker(void)
     route(11, 4, before_bins, before);
     sound_voice_enable(11, 1);
     talk(11, sound_a, 8000);
-    double was[2], is[2], steepest = 0, most = 0;
-    placed_levels(before, 4, was);
-    placed_levels(after, 5, is);
-    mix_frames(4800);
-    check("talk_starts_at_its_own_level", fabs(left[0] - 8000 * was[0]) < 1e-6 && fabs(right[0] - 8000 * was[1]) < 1e-6 &&
-          fabs(left[4799] - left[0]) < 1e-6 && fabs(right[4799] - right[0]) < 1e-6, NULL);
+    double initial_gains[2], final_gains[2], steepest = 0, most = 0;
+    placed_levels(before, 4, initial_gains);
+    placed_levels(after, 5, final_gains);
+    mix_frames(glide_check_frames);
+    check("talk_starts_at_its_own_level", fabs(left[0] - 8000 * initial_gains[0]) < 1e-6 &&
+          fabs(right[0] - 8000 * initial_gains[1]) < 1e-6 &&
+          fabs(left[glide_check_frames - 1] - left[0]) < 1e-6 &&
+          fabs(right[glide_check_frames - 1] - right[0]) < 1e-6, NULL);
     route(11, 4, after_bins, after);
-    double last[2] = {left[4799], right[4799]};
-    mix_frames(4800);
-    for (unsigned i = 0; i < 4800; ++i) {
+    double last[2] = {left[glide_check_frames - 1], right[glide_check_frames - 1]};
+    mix_frames(glide_check_frames);
+    for (unsigned i = 0; i < glide_check_frames; ++i) {
         steepest = fmax(steepest, fmax(fabs(left[i] - last[0]), fabs(right[i] - last[1])));
         last[0] = left[i], last[1] = right[i];
     }
+    /* The shortest glide takes one mixer block, so every step must be smaller than the loudest bin's
+       whole level spread over a block. The third bin gives way to another and counts at its new level. */
     for (unsigned i = 0; i < 4; ++i)
         most = fmax(most, 8000 * pow(10, (i == 2 ? after[2] : fmax(before[i], after[i])) / 2000.0)
                           / sound_block_frames);
     snprintf(detail_of, sizeof(detail_of), "(the steepest step %.2f)", steepest);
     check("moving_talker_glides", steepest > 0 && steepest < most, detail_of);
-    check("moving_talker_arrives", fabs(last[0] - 8000 * is[0]) < 1e-6 && fabs(last[1] - 8000 * is[1]) < 1e-6, NULL);
+    check("moving_talker_arrives", fabs(last[0] - 8000 * final_gains[0]) < 1e-6 &&
+          fabs(last[1] - 8000 * final_gains[1]) < 1e-6, NULL);
     sound_voice_enable(11, 0);
     sound_device.places_and_glides = 0;
 }
@@ -691,7 +732,9 @@ static int16_t quantized(double value)
    at the same moment between two of the mixer's updates. */
 static void device(const char *capture)
 {
-    static int16_t samples[960]; /* its end is quiet, as a talk's is */
+    enum { before_play_ms = 100, after_play_ms = 150, first_play_frame = before_play_ms * frames_per_ms,
+           recorded_frames = (before_play_ms + after_play_ms) * frames_per_ms };
+    static int16_t samples[lead_samples]; /* its end is quiet, as a talk's is */
     fill(samples, 800, first_signal);
     test_clock(0);
     LPDIRECTSOUND sound = NULL;
@@ -705,15 +748,16 @@ static void device(const char *capture)
     check("buffer_created", buffer != NULL, NULL);
     if (!sound || !buffer)
         return;
+    IDirectSoundBuffer_SetHeadroom(buffer, 0);
     IDirectSoundBuffer_SetBufferData(buffer, samples, sizeof(samples));
     route(0, 1, &front_left, NULL);
     sound_voice_enable(0, 1);
-    test_advance(100);
+    test_advance(before_play_ms);
     sound_pump();
     /* the same moment: the clock does not move between the two calls */
-    sound_voice_feed(0, samples, 960);
+    sound_voice_feed(0, samples, lead_samples);
     IDirectSoundBuffer_Play(buffer, 0, 0, 0);
-    test_advance(150);
+    test_advance(after_play_ms);
     sound_pump();
     IDirectSoundBuffer_Release(buffer);
     IDirectSound_Release(sound);
@@ -732,15 +776,15 @@ static void device(const char *capture)
     for (size_t i = 0; i < frames; ++i) {
         if (stereo[2 * i] != stereo[2 * i + 1] && mismatch < 0)
             mismatch = (long)i;
-        double want = i < 4800 ? 0 : expected(samples, 960, (unsigned)(i - 4800));
+        double want = i < first_play_frame ? 0 : expected(samples, lead_samples, (unsigned)(i - first_play_frame));
         if (stereo[2 * i] != quantized(want) && wrong < 0)
             wrong = (long)i;
         heard += stereo[2 * i] != 0;
     }
     snprintf(detail, sizeof(detail), "(%zu frames, %u heard, first left/right difference %ld, first wrong %ld)",
              frames, heard, mismatch, wrong);
-    check("talker_and_game_buffer_frame_for_frame", frames == 12000 && heard > 4000 && mismatch < 0 && wrong < 0,
-          detail);
+    check("talker_and_game_buffer_frame_for_frame", frames == recorded_frames && heard > 4000 && mismatch < 0 &&
+          wrong < 0, detail);
 }
 
 int main(int argc, char **argv)

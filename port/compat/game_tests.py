@@ -1,4 +1,5 @@
 """Build and run small Linux tests of game functions with the game's compiler flags.
+Prepare linker commands for Windows tests of the compiler runtime.
 
 A test can include a game source file or link it separately. The linker tolerates
 unresolved references in code the test never reaches. Stubs handle missing console library calls.
@@ -13,6 +14,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "tools"))
+import source_tree  # noqa: E402
 LINK = ["clang", "--target=i686-linux-gnu", "-w", "-no-pie", "-Wl,--unresolved-symbols=ignore-all"]
 
 
@@ -37,13 +40,35 @@ class Compiler:
 
     def command(self, source, folder, **settings):
         """Return probe.py's compiler command with the source last.
-        The caller supplies the optimisation level and output options."""
+        The caller supplies the optimization level and output options."""
         return [c for c in self.probe.command(self.probe.settings(**settings), source, Path(folder))
                 if c != "-fsyntax-only"]
 
 
+class BuildError(Exception):
+    """A step of a test build failed."""
+
+
+class WindowsLink:
+    """Prepare the startup objects and imports once for a set of small Windows programs."""
+
+    def __init__(self, probe, tools, dlls, folder, run):
+        start, bad = probe.windows_start_objects(folder, run)
+        if not start:
+            raise BuildError("%s does not compile" % bad)
+        imports = probe.windows_import_libraries(tools, dlls, folder, run)
+        system = probe.windows_decorated_libraries(tools, dlls, folder, run, start.values())[0]
+        self.linker = [tools["lld"], *probe.WINDOWS_LINK_FLAGS, "/ENTRY:" + probe.WINDOWS_ENTRY]
+        self.libraries = {name: [start["start"], start[name], imports[name][0], *system]
+                          for name in probe.WINDOWS_C_LIBRARIES if name in imports}
+
+    def command(self, library, program, objects):
+        """The caller supplies the test objects, including the runtime if the test needs it."""
+        return [*self.linker, "/OUT:%s" % program, *objects, *self.libraries[library]]
+
+
 def run(command, text=True):
-    return subprocess.run(command, capture_output=True, **({"text": True, "errors": "replace"} if text else {}))
+    return subprocess.run(command, capture_output=True, text=text, errors="replace" if text else None)
 
 
 # Byte offsets in the ELF32 file header and in each section header.
@@ -103,7 +128,7 @@ def tests_in(folder):
     """List the .cpp tests. Each must include a game source file so float_unit.py can find its rounding rules."""
     tests = sorted(Path(folder).glob("*.cpp"))
     for test in tests:
-        if not re.search(r'^#include "[^"]*/src/\w+\.cpp"', test.read_text(), re.M):
+        if not re.search(r'^#include "(?:\.\./)+src/[\w/]+\.cpp"', test.read_text(), re.M):
             sys.exit("%s includes no source file of the game, so it would not be built as the game is" % test)
     return tests
 
@@ -112,3 +137,13 @@ def words_of(source, mark):
     """What the lines "// @MARK ..." at the head of a test say."""
     head = re.match(r"(?://[^\n]*\n)*", Path(source).read_text()).group(0)
     return re.findall(r"^// @%s (.*)$" % mark, head, re.M)
+
+
+def directive_words(source, mark):
+    """Split all occurrences of a directive at the head of the test into words in source order."""
+    return [word for line in words_of(source, mark) for word in line.split()]
+
+
+def sources_for(test):
+    """Return the test followed by the files named in its @with lines."""
+    return [str(test)] + directive_words(test, "with")

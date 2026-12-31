@@ -1,7 +1,8 @@
 /* Stands in for the host's Vulkan loader and a graphics card that takes no
    time and draws nothing. Start at vkGetPhysicalDeviceProperties for the
    card the game sees. MAKES and DROPS handle objects that need only a
-   number. See answer for the visibility results the game reads back.
+   number. The function answer writes the visibility results that the game
+   reads back.
 
    Without a graphics card the Vulkan path is drawn by a driver that works on
    the processor. It takes the processors, the caches and the memory from the
@@ -17,14 +18,16 @@
    real card's bus adds to a write is not in the measure.
 
    The settings:
-     QUIET_PIXELS   the pixels every visibility test has seen (1000), so that
+     QUIET_PIXELS   the pixel count for each occlusion query (1000), so that
                     what the game draws only when a test saw something is drawn
      QUIET_ORDER    set to anything: a card with those ordered reads, of depths too
      QUIET_LOG      a file with counts for the calls in PORT_VULKAN_CALLS
-                    and the bytes that copies to images and between buffers
-                    would move. The file is rewritten every 256 submissions.
-                    A normal exit writes it once more. The game exits at once
-                    without running its libraries' final functions.
+                    and the bytes that copies from buffers to images and between
+                    buffers would move. Every 256 calls to vkQueueSubmit rewrite the file.
+                    A normal exit writes it once more. The game ends by _exit
+                    (port/link/start.cpp), which does not run its
+                    libraries' final functions, so its log ends with
+                    the last rewrite.
 
    run.py --graphics quiet builds this file into the run's folder, which it puts
    first in the program's library path; small_pc.py does the same for Windows.
@@ -156,7 +159,7 @@ static uint64_t handle(void)
 
 struct memory { size_t size; void *at; };
 struct buffer { uint64_t size; struct memory *memory; uint64_t offset; };
-struct image { uint64_t size; uint32_t texel; };         /* its bytes, and those of one texel */
+struct image { uint64_t size; uint32_t texel; };         /* its bytes, and those of one texel: 4 for every format that vkCreateImage does not name */
 
 static int instance_place, physical_place, device_place, queue_place;
 
@@ -355,8 +358,8 @@ DROPS(vkDestroyDescriptorPool, VkDescriptorPool)
 MAKES(vkCreateQueryPool, VkQueryPoolCreateInfo, VkQueryPool)
 DROPS(vkDestroyQueryPool, VkQueryPool)
 
-/* Give each pipeline its own handle, in the order requested. */
-static void make_pipeline_handles(uint32_t count, VkPipeline *out)
+/* Give each pipeline or descriptor set its own handle, in the order requested. */
+static inline __attribute__((always_inline)) void make_handles(uint32_t count, uint64_t *out)
 {
 	while (count--)
 		*out++ = handle();
@@ -367,7 +370,7 @@ VkResult vkCreateGraphicsPipelines(VkDevice d, VkPipelineCache c, uint32_t count
 {
 	(void)d; (void)c; (void)info; (void)a;
 	COUNT(vkCreateGraphicsPipelines);
-	make_pipeline_handles(count, out);
+	make_handles(count, out);
 	return VK_SUCCESS;
 }
 VkResult vkCreateComputePipelines(VkDevice d, VkPipelineCache c, uint32_t count, const VkComputePipelineCreateInfo *info,
@@ -375,7 +378,7 @@ VkResult vkCreateComputePipelines(VkDevice d, VkPipelineCache c, uint32_t count,
 {
 	(void)d; (void)c; (void)info; (void)a;
 	COUNT(vkCreateComputePipelines);
-	make_pipeline_handles(count, out);
+	make_handles(count, out);
 	return VK_SUCCESS;
 }
 VkResult vkGetPipelineCacheData(VkDevice d, VkPipelineCache c, size_t *size, void *out)
@@ -393,11 +396,9 @@ VkResult vkResetDescriptorPool(VkDevice d, VkDescriptorPool p, VkFlags f)
 }
 VkResult vkAllocateDescriptorSets(VkDevice d, const VkDescriptorSetAllocateInfo *info, VkDescriptorSet *out)
 {
-	uint32_t i;
 	(void)d;
 	COUNT(vkAllocateDescriptorSets);
-	for (i = 0; i < info->descriptorSetCount; i++)
-		out[i] = handle();
+	make_handles(info->descriptorSetCount, out);
 	return VK_SUCCESS;
 }
 void vkUpdateDescriptorSets(VkDevice d, uint32_t writes, const VkWriteDescriptorSet *w, uint32_t copies, const void *c)
@@ -472,13 +473,20 @@ void vkDestroyBuffer(VkDevice d, VkBuffer b, const void *a)
 	COUNT(vkDestroyBuffer);
 	free((void *)(uintptr_t)b);
 }
+
+/* Round the requested size up to the power-of-two alignment and list the allowed memory types. */
+static void set_memory_requirements(VkMemoryRequirements *out, VkDeviceSize size, VkDeviceSize alignment, uint32_t types)
+{
+	out->alignment = alignment;
+	out->size = (size + alignment - 1) & ~(alignment - 1);
+	out->memoryTypeBits = types;
+}
+
 void vkGetBufferMemoryRequirements(VkDevice d, VkBuffer b, VkMemoryRequirements *out)
 {
 	(void)d;
 	COUNT(vkGetBufferMemoryRequirements);
-	out->alignment = 256;
-	out->size = (((struct buffer *)(uintptr_t)b)->size + out->alignment - 1) & ~(out->alignment - 1);
-	out->memoryTypeBits = ALL_MEMORY_TYPES;
+	set_memory_requirements(out, ((struct buffer *)(uintptr_t)b)->size, 256, ALL_MEMORY_TYPES);
 }
 VkResult vkBindBufferMemory(VkDevice d, VkBuffer b, VkDeviceMemory m, VkDeviceSize offset)
 {
@@ -518,9 +526,7 @@ void vkGetImageMemoryRequirements(VkDevice d, VkImage i, VkMemoryRequirements *o
 {
 	(void)d;
 	COUNT(vkGetImageMemoryRequirements);
-	out->alignment = 65536;
-	out->size = (((struct image *)(uintptr_t)i)->size + out->alignment - 1) & ~(out->alignment - 1);
-	out->memoryTypeBits = DEVICE_ONLY_MASK;
+	set_memory_requirements(out, ((struct image *)(uintptr_t)i)->size, 65536, DEVICE_ONLY_MASK);
 }
 VkResult vkBindImageMemory(VkDevice d, VkImage i, VkDeviceMemory m, VkDeviceSize offset)
 {
@@ -530,7 +536,8 @@ VkResult vkBindImageMemory(VkDevice d, VkImage i, VkDeviceMemory m, VkDeviceSize
 }
 
 /* ---- Commands take effect as they arrive. Drawing does nothing.
-   Copies count bytes, and visibility queries can write results. ---- */
+   Copies between buffers and from buffers to images count bytes.
+   Other copies count calls only. Visibility queries can write results. ---- */
 
 VkResult vkAllocateCommandBuffers(VkDevice d, const VkCommandBufferAllocateInfo *info, VkCommandBuffer *out)
 {
@@ -576,9 +583,9 @@ void vkCmdPipelineBarrier(VkCommandBuffer c, VkFlags from, VkFlags to, VkFlags f
 	(void)c; (void)from; (void)to; (void)f; (void)n; (void)m; (void)bn; (void)b; (void)in; (void)i;
 	COUNT(vkCmdPipelineBarrier);
 }
-void vkCmdBeginRenderPass(VkCommandBuffer c, const VkRenderPassBeginInfo *info, uint32_t what)
+void vkCmdBeginRenderPass(VkCommandBuffer c, const VkRenderPassBeginInfo *info, uint32_t subpass_contents)
 {
-	(void)c; (void)info; (void)what;
+	(void)c; (void)info; (void)subpass_contents;
 	COUNT(vkCmdBeginRenderPass);
 }
 void vkCmdEndRenderPass(VkCommandBuffer c) { (void)c; COUNT(vkCmdEndRenderPass); }
@@ -645,6 +652,16 @@ void vkCmdDraw(VkCommandBuffer c, uint32_t n, uint32_t instances, uint32_t first
 	(void)c; (void)n; (void)instances; (void)first; (void)instance;
 	COUNT(vkCmdDraw);
 }
+void vkCmdDrawIndexed(VkCommandBuffer c, uint32_t n, uint32_t instances, uint32_t first, int32_t add, uint32_t instance)
+{
+	(void)c; (void)n; (void)instances; (void)first; (void)add; (void)instance;
+	COUNT(vkCmdDrawIndexed);
+}
+void vkCmdBindIndexBuffer(VkCommandBuffer c, VkBuffer b, VkDeviceSize at, uint32_t type)
+{
+	(void)c; (void)b; (void)at; (void)type;
+	COUNT(vkCmdBindIndexBuffer);
+}
 void vkCmdBindDescriptorSets(VkCommandBuffer c, uint32_t point, VkPipelineLayout l, uint32_t first, uint32_t n,
 	const VkDescriptorSet *s, uint32_t dn, const uint32_t *d)
 {
@@ -656,7 +673,7 @@ void vkCmdSetStencilCompareMask(VkCommandBuffer c, VkFlags f, uint32_t m) { (voi
 void vkCmdSetStencilWriteMask(VkCommandBuffer c, VkFlags f, uint32_t m) { (void)c; (void)f; (void)m; COUNT(vkCmdSetStencilWriteMask); }
 void vkCmdSetStencilReference(VkCommandBuffer c, VkFlags f, uint32_t r) { (void)c; (void)f; (void)r; COUNT(vkCmdSetStencilReference); }
 
-/* ---- the visibility tests: the same answer to each ---- */
+/* ---- the visibility tests: the same answer to each occlusion query ---- */
 
 void vkCmdResetQueryPool(VkCommandBuffer c, VkQueryPool p, uint32_t first, uint32_t n)
 {
@@ -666,26 +683,21 @@ void vkCmdResetQueryPool(VkCommandBuffer c, VkQueryPool p, uint32_t first, uint3
 void vkCmdBeginQuery(VkCommandBuffer c, VkQueryPool p, uint32_t q, VkFlags f) { (void)c; (void)p; (void)q; (void)f; COUNT(vkCmdBeginQuery); }
 void vkCmdEndQuery(VkCommandBuffer c, VkQueryPool p, uint32_t q) { (void)c; (void)p; (void)q; COUNT(vkCmdEndQuery); }
 
-/* the answers as the specification lays them out: a number of 64 or 32 bits,
-   with this flag another behind it that says whether the answer is there */
+/* Each query result is a 32-bit or 64-bit number. With this flag, a second
+   number of the same width follows it and indicates whether the result is available. */
 #define VK_QUERY_RESULT_WITH_AVAILABILITY_BIT 0x4
-/* Writes the same pixel count for each visibility test, marking each result available if asked. */
+/* Writes the same pixel count for each occlusion query, marking each result available if asked. */
 static void answer(unsigned char *to, uint32_t n, VkDeviceSize step, VkFlags f)
 {
+	uint64_t const wide[] = { pixels_seen, 1 };
+	uint32_t const narrow[] = { (uint32_t)pixels_seen, 1 };
+	int const use_wide = (f & VK_QUERY_RESULT_64_BIT) != 0;
+	void const *record = use_wide ? (void const *)wide : (void const *)narrow;
+	size_t const width = use_wide ? sizeof(wide[0]) : sizeof(narrow[0]);
+	size_t const bytes = f & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT ? 2 * width : width;
 	uint32_t i;
 	for (i = 0; i < n; i++, to += step)
-	{
-		uint64_t wide[2];
-		uint32_t narrow[2];
-		wide[0] = pixels_seen;
-		wide[1] = 1;
-		narrow[0] = (uint32_t)pixels_seen;
-		narrow[1] = 1;
-		if (f & VK_QUERY_RESULT_64_BIT)
-			memcpy(to, wide, f & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT ? sizeof(wide) : sizeof(wide[0]));
-		else
-			memcpy(to, narrow, f & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT ? sizeof(narrow) : sizeof(narrow[0]));
-	}
+		memcpy(to, record, bytes);
 }
 VkResult vkGetQueryPoolResults(VkDevice d, VkQueryPool p, uint32_t first, uint32_t n, size_t size, void *out, VkDeviceSize step,
 	VkFlags f)

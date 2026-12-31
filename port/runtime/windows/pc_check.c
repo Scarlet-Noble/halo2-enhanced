@@ -1,9 +1,10 @@
 /* port/runtime/windows/pc_check.c: check-pc.exe, the first thing a player
    starts on a Windows PC. It looks at what the port needs from the PC and
    could not be seen under Wine (port/docs/windows_by_hand.md, "What only a Windows PC
-   can show"), says in plain words on the screen what passed and what did
-   not, and leaves the same words in one short text file, pc-check.txt,
-   beside itself or in the temporary folder, which the player can send.
+   can show"). It shows what passes and what fails and writes the results
+   to pc-check.txt beside the program or in the temporary folder. The player
+   can send this short file. Messages that name the player's folders appear
+   only on the screen.
    port/runtime/pc_check.py builds it and pc_check_test.py tests it.
 
        check-pc.exe             with a double click, or
@@ -66,12 +67,13 @@ static const struct part parts[] = {
 	{"keyboards", NULL, "", 30, part_keyboards},
 	{"network", "Network", "14, 15, 16", 60, part_network},
 	{"displays", "Displays", "17, 21", 30, part_displays},
-	/* parts of a part */
+	/* run_parts skips the helpers. Other parts start them with --part. Keep these last. */
 	{"lock-holder", "", "", 10, part_lock_holder},
 	{"break-self", "", "", 10, part_break_self},
 };
 #define PARTS (sizeof(parts) / sizeof(parts[0]))
-#define SHOWN_PARTS (PARTS - 2)
+#define HELPER_PARTS 2
+#define SHOWN_PARTS (PARTS - HELPER_PARTS)
 
 static int part_seconds(const struct part *part)
 {
@@ -104,70 +106,117 @@ static int do_part(const char *name)
 	return 2;
 }
 
-/* runs a part in a process of its own, with what it prints in text (its
-   errors go nowhere: they may name folders): 0 with its status, 1 when it
-   had not ended after seconds and 10 more, -1 when it could not be
-   started. text grows while the part runs */
-int run_part(const char *name, char *text, size_t size, unsigned long *status, int seconds)
+enum { PROGRAM_ROOM = 1024 };
+
+/* Build the command for a named part, quoting the program path in case it contains spaces. */
+static void build_part_command(port_wide *line, const port_wide *program, size_t length, const char *name)
 {
-	enum { PORT_O_BINARY = 0x8000 };
 	static const char option[] = "\" --part ";
-	port_wide program[1024], line[1200];
-	struct port_start_up start;
-	struct port_process process;
-	struct timespec began;
-	unsigned long there;
-	size_t length, used = 0, i, plain = 0;
-	int ends[2], errors, answer = -1, last = 0;
-	text[0] = 0;
-	*status = 0;
-	length = GetModuleFileNameW(NULL, program, 1024);
-	if (!length || length >= 1024 || _pipe(ends, 0x10000, PORT_O_BINARY | O_CLOEXEC) != 0)
-		return -1;
-	errors = open("NUL", O_WRONLY);
+	size_t i;
 	line[0] = '"';
 	memcpy(line + 1, program, length * sizeof(port_wide));
+	length++;
 	for (i = 0; option[i]; i++)
-		line[1 + length + i] = (unsigned char)option[i];
-	length += 1 + i;
-	for (i = 0; name[i]; i++)
-		line[length + i] = (unsigned char)name[i];
-	line[length + i] = 0;
-	memset(&start, 0, sizeof(start));
-	start.size = sizeof(start);
-	start.flags = START_USES_HANDLES;
-	start.output = (void *)_get_osfhandle(ends[1]);
-	start.errors = errors >= 0 ? (void *)_get_osfhandle(errors) : NULL;
-	SetHandleInformation(start.output, HANDLE_INHERITABLE, HANDLE_INHERITABLE);
-	if (start.errors)
-		SetHandleInformation(start.errors, HANDLE_INHERITABLE, HANDLE_INHERITABLE);
+		line[length++] = (unsigned char)option[i];
+	while (*name)
+		line[length++] = (unsigned char)*name++;
+	line[length] = 0;
+}
+
+/* Returns the system's handle of an open file, which a new process may now inherit, or NULL for -1. */
+static void *inheritable_handle(int file)
+{
+	void *handle = file >= 0 ? (void *)_get_osfhandle(file) : NULL;
+	if (handle)
+		SetHandleInformation(handle, HANDLE_INHERITABLE, HANDLE_INHERITABLE);
+	return handle;
+}
+
+void prepare_handles(struct port_start_up *start, int input, int output, int errors)
+{
+	memset(start, 0, sizeof(*start));
+	start->size = sizeof(*start);
+	start->flags = START_USES_HANDLES;
+	start->input = inheritable_handle(input);
+	start->output = inheritable_handle(output);
+	start->errors = inheritable_handle(errors);
+}
+
+struct part_output
+{
+	char *text;
+	size_t size, used;
+};
+
+/* Drain all available bytes even when the text buffer is full, so the child can finish writing. */
+static void drain_pipe(int pipe, struct part_output *out)
+{
+	unsigned long there = 0;
+	while (PeekNamedPipe((void *)_get_osfhandle(pipe), NULL, 0, NULL, &there, NULL) && there)
+	{
+		char more[512];
+		int got = _read(pipe, more, there < sizeof(more) ? there : sizeof(more));
+		if (got <= 0)
+			break;
+		if ((size_t)got > out->size - 1 - out->used)
+			got = (int)(out->size - 1 - out->used);
+		memcpy(out->text + out->used, more, (size_t)got);
+		out->used += (size_t)got;
+		out->text[out->used] = 0;
+	}
+}
+
+/* Collect the part's output and return 0 when the parent gets its exit status.
+   Return 1 if the parent still has no exit status after the supplied number
+   of seconds plus ten seconds. */
+static int collect_output(void *process, int pipe, struct part_output *out, unsigned long *status, int seconds)
+{
+	struct timespec began;
+	clock_gettime(CLOCK_MONOTONIC, &began);
+	while (milliseconds_since(&began) < (seconds + 10) * 1000L)
+	{
+		/* Check for exit first so the last read includes everything the child wrote. */
+		int exited = GetExitCodeProcess(process, status) && *status != STILL_RUNNING;
+		drain_pipe(pipe, out);
+		if (exited)
+			return 0;
+		pause_ms(5);
+	}
+	return 1;
+}
+
+/* Remove carriage returns in place before the report adds its own line endings. */
+static void remove_carriage_returns(char *text, size_t used)
+{
+	size_t i, plain = 0;
+	for (i = 0; i < used; i++)
+		if (text[i] != '\r')
+			text[plain++] = text[i];
+	text[plain] = 0;
+}
+
+/* Run one part and return 0 with its status, including STATUS_TOO_LONG if its own timer ends it.
+   Return 1 if the parent times out or -1 if the part could not start.
+   The lock check reads text while its helper is still running. */
+int run_part(const char *name, char *text, size_t size, unsigned long *status, int seconds)
+{
+	port_wide program[PROGRAM_ROOM], line[1200];
+	struct port_start_up start;
+	struct port_process process;
+	struct part_output out = {text, size, 0};
+	int ends[2], errors, answer = -1;
+	size_t length;
+	text[0] = 0;
+	*status = 0;
+	length = GetModuleFileNameW(NULL, program, PROGRAM_ROOM);
+	if (!length || length >= PROGRAM_ROOM || _pipe(ends, 0x10000, PORT_O_BINARY | O_CLOEXEC) != 0)
+		return -1;
+	errors = open("NUL", O_WRONLY);
+	build_part_command(line, program, length, name);
+	prepare_handles(&start, -1, ends[1], errors); /* (the errors go nowhere: they may name folders) */
 	if (CreateProcessW(program, line, NULL, NULL, 1, strcmp(name, "break-self") ? 0 : NO_WINDOW, NULL, NULL, &start, &process))
 	{
-		answer = 1;
-		clock_gettime(CLOCK_MONOTONIC, &began);
-		while (milliseconds_since(&began) < (seconds + 10) * 1000L)
-		{
-			/* the status first, so what it printed last is still read */
-			last = GetExitCodeProcess(process.process, status) && *status != STILL_RUNNING;
-			for (there = 0; PeekNamedPipe((void *)_get_osfhandle(ends[0]), NULL, 0, NULL, &there, NULL) && there;)
-			{
-				char more[512];
-				int got = _read(ends[0], more, there < sizeof(more) ? there : sizeof(more));
-				if (got <= 0)
-					break;
-				if ((size_t)got > size - 1 - used)
-					got = (int)(size - 1 - used);
-				memcpy(text + used, more, (size_t)got);
-				used += (size_t)got;
-				text[used] = 0;
-			}
-			if (last)
-			{
-				answer = 0;
-				break;
-			}
-			pause_ms(5);
-		}
+		answer = collect_output(process.process, ends[0], &out, status, seconds);
 		NtClose(process.process);
 		NtClose(process.thread);
 	}
@@ -175,11 +224,7 @@ int run_part(const char *name, char *text, size_t size, unsigned long *status, i
 	close(ends[1]);
 	if (errors >= 0)
 		close(errors);
-	/* the part's lines end in Windows's way; the report has its own */
-	for (i = 0; i < used; i++)
-		if (text[i] != '\r')
-			text[plain++] = text[i];
-	text[plain] = 0;
+	remove_carriage_returns(text, out.used);
 	return answer;
 }
 
@@ -187,7 +232,8 @@ int run_part(const char *name, char *text, size_t size, unsigned long *status, i
 
 static char report[65536], wrong[32768], aloud[16384];
 static size_t report_used, wrong_used, aloud_used;
-static unsigned long counts[4]; /* passed, not passed, to know, not checked */
+enum { COUNT_PASSED, COUNT_FAILED, COUNT_TO_KNOW, COUNT_NOT_CHECKED, RESULT_KINDS };
+static unsigned long counts[RESULT_KINDS];
 /* the items of the list for a person this PC does not need, a bit each */
 static unsigned long spared;
 
@@ -201,22 +247,22 @@ static void add(char *to, size_t size, size_t *used, const char *text)
 	to[*used] = 0;
 }
 
-/* words in lines of at most 96 letters, the ones after the first under the
-   first's text */
+enum { REPORT_WIDTH = 96 };
+
+/* Adds a line of the report, wrapped at REPORT_WIDTH, with its further lines under the first one's text. A word that is
+   longer than a line is split. (The window's own words are never split: add_aloud.) */
 static void add_wrapped(char *to, size_t size, size_t *used, const char *label, const char *text)
 {
-	const size_t indent = 17, width = 96;
+	const size_t indent = 17;
 	char line[128];
 	size_t at;
 	at = (size_t)snprintf(line, sizeof(line), "  %-15s", label);
 	while (*text)
 	{
-		size_t word = 0;
-		while (text[word] && text[word] != ' ')
-			word++;
-		if (word > width - indent)
-			word = width - indent;
-		if (at > indent && at + 1 + word > width)
+		size_t word = strcspn(text, " ");
+		if (word > REPORT_WIDTH - indent)
+			word = REPORT_WIDTH - indent;
+		if (at > indent && at + 1 + word > REPORT_WIDTH)
 		{
 			line[at] = 0;
 			add(to, size, used, line);
@@ -237,8 +283,8 @@ static void add_wrapped(char *to, size_t size, size_t *used, const char *label, 
 	add(to, size, used, "\n");
 }
 
-/* the words for the window alone (ALOUD), in lines of 96 letters where the
-   folders' names leave it: a line breaks only at a space */
+/* the words for the window alone (ALOUD), in lines of REPORT_WIDTH bytes
+   where the folders' names leave it: a line breaks only at a space */
 static void add_aloud(const char *text)
 {
 	size_t at = 0, word;
@@ -246,13 +292,15 @@ static void add_aloud(const char *text)
 	for (; *text; text += word)
 	{
 		char part[2400];
+		int new_line;
 		while (*text == ' ')
 			text++;
-		word = up_to(text, " ");
+		word = strcspn(text, " ");
 		if (word >= sizeof(part))
 			word = sizeof(part) - 1;
-		snprintf(part, sizeof(part), "%s%.*s", !at ? "  " : at + 1 + word > 96 ? "\n  " : " ", (int)word, text);
-		at = !at || at + 1 + word > 96 ? 2 + word : at + 1 + word;
+		new_line = at + 1 + word > REPORT_WIDTH;
+		snprintf(part, sizeof(part), "%s%.*s", !at ? "  " : new_line ? "\n  " : " ", (int)word, text);
+		at = !at || new_line ? 2 + word : at + 1 + word;
 		add(aloud, sizeof(aloud), &aloud_used, part);
 	}
 	add(aloud, sizeof(aloud), &aloud_used, "\n");
@@ -260,11 +308,14 @@ static void add_aloud(const char *text)
 
 static void tell(char kind, const char *text)
 {
-	static const char *const labels[] = {"passed", "DID NOT PASS", "to know", "not checked"};
-	static const char codes[] = {PASSED, FAILED, TO_KNOW, NOT_CHECKED};
+	static const char *const labels[RESULT_KINDS] = {
+		[COUNT_PASSED] = "passed", [COUNT_FAILED] = "DID NOT PASS",
+		[COUNT_TO_KNOW] = "to know", [COUNT_NOT_CHECKED] = "not checked"};
+	static const char codes[RESULT_KINDS] = {
+		[COUNT_PASSED] = PASSED, [COUNT_FAILED] = FAILED, [COUNT_TO_KNOW] = TO_KNOW, [COUNT_NOT_CHECKED] = NOT_CHECKED};
 	const char *place = memchr(codes, kind, sizeof(codes));
 	size_t before = report_used;
-	int which = place ? (int)(place - codes) : 2;
+	int which = place ? (int)(place - codes) : COUNT_TO_KNOW;
 	counts[which]++;
 	add_wrapped(report, sizeof(report), &report_used, labels[which], text);
 	if (kind == FAILED)
@@ -278,7 +329,7 @@ static void tell(char kind, const char *text)
 static void tell_part(const struct part *part, char *text, int answer, unsigned long status)
 {
 	char line[256], *at = text, *end;
-	int own_status = strcmp(part->name, "memory") == 0 && status == 1;
+	const int memory_failure_already_reported = strcmp(part->name, "memory") == 0 && status == 1;
 	while (at && *at)
 	{
 		end = strchr(at, '\n');
@@ -306,15 +357,15 @@ static void tell_part(const struct part *part, char *text, int answer, unsigned 
 			part_seconds(part));
 		tell(FAILED, line);
 	}
-	else if (status && !own_status)
+	else if (status && !memory_failure_already_reported)
 	{
 		snprintf(line, sizeof(line), "This part ended at a fault (status %lx) in what it asked of Windows or of a driver.", status);
 		tell(FAILED, line);
 	}
 }
 
-/* the starts in which a place was taken at first (AGAIN): how many, the
-   most new starts one of them made, and by what in the first of them */
+/* the successful memory checks in which a place was taken at first (AGAIN):
+   how many, the most new starts one of them made, and by what in the first of them */
 static struct
 {
 	int starts, most;
@@ -355,22 +406,23 @@ static void *start_once(void *argument)
 }
 
 /* Runs nine more memory checks in parallel and reports how many of the ten
-   starts succeed. Each process has its own memory layout. The caller already
-   reports the first start and passes a nonzero first if it succeeds.
+   starts succeed. Each process has its own memory layout. The caller reports
+   the first start and passes 1 for first on success or 0 on failure.
    Only the first failure of the ten gets a full report. */
 static void ten_starts(const struct part *part, int first)
 {
-	static struct one_start starts[9];
+	enum { TOTAL_STARTS = 10, EXTRA_STARTS = TOTAL_STARTS - 1 };
+	static struct one_start starts[EXTRA_STARTS];
 	char line[500];
-	pthread_t threads[9];
+	pthread_t threads[EXTRA_STARTS];
 	int good = first, told = !first, i;
-	for (i = 0; i < 9; i++)
+	for (i = 0; i < EXTRA_STARTS; i++)
 	{
 		starts[i].answer = -1;
 		if (pthread_create(&threads[i], NULL, start_once, &starts[i]) != 0)
 			threads[i] = 0;
 	}
-	for (i = 0; i < 9; i++)
+	for (i = 0; i < EXTRA_STARTS; i++)
 	{
 		if (threads[i])
 			pthread_join(threads[i], NULL);
@@ -383,15 +435,15 @@ static void ten_starts(const struct part *part, int first)
 			tell_part(part, starts[i].text, starts[i].answer, starts[i].status);
 		}
 	}
-	snprintf(line, sizeof(line), good == 10 ? "%d of 10 starts got the game's memory and the graphics memory where they must be." :
-		"Only %d of 10 starts got the game's memory and the graphics memory where they must be: the game may need several "
-		"starts.", good);
-	tell(good == 10 ? PASSED : FAILED, line);
+	snprintf(line, sizeof(line), good == TOTAL_STARTS ? "%d of %d starts got the game's memory and the graphics memory where they must be." :
+		"Only %d of %d starts got the game's memory and the graphics memory where they must be: the game may need several "
+		"starts.", good, TOTAL_STARTS);
+	tell(good == TOTAL_STARTS ? PASSED : FAILED, line);
 	if (!taken_at_first.starts)
 		return;
-	snprintf(line, sizeof(line), "In %d of the 10 something was in one of these places first (%s), and the program started again "
+	snprintf(line, sizeof(line), "In %d of the %d something was in one of these places first (%s), and the program started again "
 		"by itself until it had them, %d time%s at most. The game does the same, so there is nothing to do.", taken_at_first.starts,
-		taken_at_first.who, taken_at_first.most, taken_at_first.most == 1 ? "" : "s");
+		TOTAL_STARTS, taken_at_first.who, taken_at_first.most, taken_at_first.most == 1 ? "" : "s");
 	tell(TO_KNOW, line);
 }
 
@@ -418,15 +470,17 @@ static int write_text_file(const char *path, int whole)
 	char own[PATH_ROOM], image[PATH_ROOM + 300];
 	if (!whole)
 		return write_report(path);
-	if (own_folder(own, sizeof(own)) != 0)
+	if (port_host_program_folder(own, sizeof(own)) != 0)
 		*own = 0;
 	find_image(image, sizeof(image));
 	return port_report_write(path, own, image, report);
 }
 
-/* the console's window is this program's alone, as after a double click: it
-   would close with the last line unread. (A program that has its places by
-   a new start is two processes: the first one waits for this one.) */
+/* Waits for Enter if this program has the console window to itself.
+   After a double click the window would otherwise close before the player
+   could read the last line. An Enter from before the prompt does not
+   count: the window keeps what is typed during the parts. If the program restarts to get its fixed memory
+   addresses, count both processes. The first waits for this one. */
 static void wait_for_enter(void)
 {
 	unsigned long list[4], own = 1;
@@ -439,6 +493,7 @@ static void wait_for_enter(void)
 		own = 2;
 	if (GetConsoleProcessList(list, 4) != own)
 		return;
+	FlushConsoleInputBuffer((void *)_get_osfhandle(0));
 	printf("\nPress Enter to close this window.");
 	fflush(stdout);
 	_read(0, &key, 1);
@@ -514,10 +569,10 @@ static void run_parts(void)
 static void say_in_short(void)
 {
 	char line[300];
-	snprintf(line, sizeof(line), "\nIn short: %lu passed, %lu did not pass, %lu to know, %lu not checked.\n", counts[0], counts[1],
-		counts[2], counts[3]);
+	snprintf(line, sizeof(line), "\nIn short: %lu passed, %lu did not pass, %lu to know, %lu not checked.\n",
+		counts[COUNT_PASSED], counts[COUNT_FAILED], counts[COUNT_TO_KNOW], counts[COUNT_NOT_CHECKED]);
 	say(line);
-	if (counts[1])
+	if (counts[COUNT_FAILED])
 	{
 		say("What did not pass:\n");
 		say(wrong);
@@ -545,7 +600,7 @@ static int write_and_say_where(const char *name, int whole)
 	const char *temporary = getenv("TEMP");
 	char folder[PATH_ROOM], path[PATH_ROOM + 32];
 	int beside = 0, in_temporary = 0;
-	if (own_folder(folder, sizeof(folder)) == 0)
+	if (port_host_program_folder(folder, sizeof(folder)) == 0)
 	{
 		snprintf(path, sizeof(path), "%s\\%s", folder, name);
 		beside = write_text_file(path, whole) == 0;
@@ -571,20 +626,20 @@ static int write_and_say_where(const char *name, int whole)
    wrong with the player's copy of the game */
 static void say_what_comes_next(void)
 {
-	char folder[PATH_ROOM], path[PATH_ROOM + 300];
+	char path[PATH_ROOM + 300];
 	printf("What only a person can see is listed in by-hand.txt, a line for each.\n");
-	if (own_folder(folder, sizeof(folder)) == 0 && find_image(path, sizeof(path)) > 0)
+	if (find_image(path, sizeof(path)) > 0)
 		printf("\n%s\ndouble-click halo2-port.exe, beside this program. The first time it asks for your copy of the game.\n%s",
-			counts[1] ? "To play, first put right what did not pass, where you can. Then" : "To play,",
+			counts[COUNT_FAILED] ? "To play, first put right what did not pass, where you can. Then" : "To play,",
 			"At the game's title press Escape (the gamepad's start button). Then the arrow keys move,\n"
 			"Enter chooses (A) and Backspace goes back (B). A new profile's name is picked on the\n"
 			"screen's own keyboard; Escape there takes the name offered.\n");
 	fflush(stdout);
 	if (aloud_used)
 	{
-		/* (the names in it are in the program's own letters, UTF-8 when GetACP gives 65001) */
-		if (GetACP() == 65001)
-			SetConsoleOutputCP(65001);
+		/* The folder names use the program's code page. */
+		if (GetACP() == UTF_8)
+			SetConsoleOutputCP(UTF_8);
 		printf("\nWhat is wrong with your game's files (this part is not in pc-check.txt):\n%s", aloud);
 		fflush(stdout);
 	}
@@ -600,7 +655,7 @@ int __cdecl main(int count, char **words)
 	if (whole)
 	{
 		char own[PATH_ROOM], saves[PATH_ROOM];
-		if (own_folder(own, sizeof(own)) != 0)
+		if (port_host_program_folder(own, sizeof(own)) != 0)
 			*own = 0;
 		if (saves_folder(saves, sizeof(saves)) < 0)
 			*saves = 0;
@@ -614,5 +669,5 @@ int __cdecl main(int count, char **words)
 	if (!whole)
 		say_what_comes_next();
 	wait_for_enter();
-	return !written ? 2 : counts[1] && !whole ? 1 : 0;
+	return !written ? 2 : counts[COUNT_FAILED] && !whole ? 1 : 0;
 }

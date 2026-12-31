@@ -1,4 +1,5 @@
-"""How the drawing reads its textures."""
+"""Tests of how the drawing reads its textures.
+Each builds a C program of host/ and runs it in several forms (tests/programs.py)."""
 from tests.common import check
 from tests.programs import PC, host_test, right
 
@@ -12,22 +13,27 @@ def level_as_bytes():
         (300, 3, ("each level both ways", {"HALO2_PORT_PIXEL_DECODE": "check"}))], host=PC)
     if not runs:
         return
-    # levels, texels, kinds, refused, wrong
+    # The fields are levels, texels, kinds, refusals and errors.
+    # The test covers 14 supported texel formats. Each level must reject a divisor
+    # that is one too small, a volume texture and either depth or a byte pair.
     check(what + ": each over its divisor is the texel's value to the bit, nothing past the level is written, "
-          "and four together are the texel and its neighbours", *right(runs, "", 5))
+          "and four together are the texel and its neighbors", *right(runs, "", 5))
     check(what + ": every kind of texel, millions of texels, and what has no such bytes refused",
           all(r.numbers[2] == 14 and r.numbers[1] > 300000 and r.numbers[3] == 3 * r.numbers[0] for r in runs),
           [r.numbers for r in runs])
 
 
 def level_bound():
-    """The bound that gives a triangle's stage level 0 on a whole band against the level at each pixel."""
+    """Check that every sampled pixel uses texture level 0 when the bound predicts it for the whole band.
+    Test ordinary textures and cube maps at the largest scale the bound accepts."""
     what = "the levels' bound"
     runs = host_test(what, "level_bound_test.c", [
         (40000, "as set"), (40000, "cubes", "as set"), (40000, "eight by halves"), (40000, "cubes", "eight by halves")])
     if not runs:
         return
-    # cases, cases at the bound, cases where scaling further changes the level, pixels, wrong
+    # The fields are cases, cases at the bound, close cases, pixels and errors.
+    # A case is close if increasing the scale gives a nonzero level or the
+    # eight-pixel calculation fails.
     for run, description, minimum_changed in ((runs[0], "level 0 at every pixel", 25000),
                                               (runs[1], "a cube map's stage", 2500)):
         ok, bad = right([run], "40000 cases, ")
@@ -48,9 +54,10 @@ def wide_reads(halves=False):
         return
     lines = [r.line for r in runs]
     here = lines[0] != "wide_reads: no eight lanes here"
-    # Totals across four runs, in output order:
-    # draws, spans, blocks, swizzled, rows, pairs, cube maps, cached levels, rebuilt levels, stale levels,
-    # volume spans, pixels past a border, wrong
+    # Totals across four runs in output order
+    # draws, spans, blocks, swizzled, rows, pairs, cube maps,
+    # spans with cached texels at the first lane's integer level index,
+    # changes detected in cached levels, stale levels, volume spans, pixels past a border, wrong
     sums = [sum(x) for x in zip(*(r.numbers for r in runs))]
     check(what + ": the same bits and counts as the reads that take any lanes",
           all(r.code == 0 for r in runs) and (not here or (sums[0] == 20000 and sums[-1] == 0)), lines)
@@ -76,12 +83,13 @@ def row_reads():
     if not runs:
         return
     ok, bad = right(runs, "10000 draws, ", 9)
-    check(what + ": by rows, of one colour and far away, every pixel as its own reads give it, in ten forms", ok, bad)
+    check(what + ": by rows, of one color and far away, every pixel as its own reads give it, in ten forms", ok, bad)
     if not ok:
         return
     with open("/proc/cpuinfo") as f:
         eight = "sse4_1" in f.read().split()
-    # draws, by rows, of these larger or smaller, off the grid, with a moved read, of one colour, far away, pixels, wrong
+    # draws, by rows, scaled on the grid, with coordinates from the rasterizer, with a moved read, of one color,
+    # distant or nonfinite coordinates, pixels, wrong
     numbers = [r.numbers for r in runs]
     wide = (numbers[0], numbers[1], numbers[3]) if eight else ()
     check(what + ": each way taken often, and none where it is turned off",
@@ -111,8 +119,9 @@ def several_reads():
 
 
 def water():
-    """Check water texture mode 6 and byte-pair textures, also as a color, against a double-precision calculation, on every
-    way that a processor draws. Each queued draw must retain its original stage settings."""
+    """Check the water's draws against a double-precision calculation, on every way that a processor draws.
+    A stage of texture mode 6 moves the place it reads by the two parts of another stage's texel. Textures of byte pairs
+    are checked as that texel and as a color. Each queued draw must retain its original stage settings."""
     what = "the water"
     runs = host_test(what, "water_test.c", [(300, form) for form in (
         "eight or four columns at a time", "four", "eight by halves", "one", "each band both ways", "one thread", "no queue",

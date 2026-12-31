@@ -27,7 +27,7 @@
 /* a time of 32 bits, as a program built without -D_TIME_BITS=64 asks for it */
 struct old_time
 {
-	int seconds, parts;
+	int seconds, nanoseconds;
 };
 
 int clock_gettime_64(clockid_t clock, struct timespec *time) __asm__(NAME_READ);
@@ -63,7 +63,7 @@ __attribute__((constructor)) static void start(void)
 
 /* ---- how far the clock is put forward ---- */
 
-#define LOOKS 20 /* divisions of a second used to decide when to read the file anew */
+#define LOOKS 20 /* parts of a second: the file is read again when the clock has come to another part */
 static int ahead;     /* seconds */
 static int looked_at; /* when the file was read last, counted in looks */
 
@@ -108,15 +108,17 @@ int clock_gettime_32(clockid_t clock, struct old_time *time)
 	struct timespec whole;
 	int result = clock_gettime_64(clock, &whole);
 	time->seconds = (int)whole.tv_sec;
-	time->parts = (int)whole.tv_nsec;
+	time->nanoseconds = (int)whole.tv_nsec;
 	return result;
 }
 #endif
 
 /* ---- the waits until a time ---- */
 
-/* Converts a wait's deadline from the advanced steady clock back to the host's clock.
-   Some calls do not say which clock they use, so it leaves dates alone by recognizing how far ahead they are. */
+/* Convert a deadline on the advanced steady clock back to the host's clock.
+   All three pthread wrappers use this estimate, even the two with a clock
+   argument. Only pthread_cond_timedwait lacks one. Treat a deadline at least
+   a year beyond the advanced steady clock as a calendar date and leave it unchanged. */
 static struct timespec taken_back(const struct timespec *time)
 {
 	const int seconds = __atomic_load_n(&ahead, __ATOMIC_ACQUIRE);

@@ -12,15 +12,16 @@ from driver.other_player import OtherPlayer
 # as long to look twice
 BOTH_FOR = 45
 BOTH_MOST = 1800             # and the ticks the others are waited for at most: the script may be over
+FLIGHT_SIGNAL_TICKS = 3000   # how long followers still check for a landing after the last flight sample
 VEHICLE_WAIT = 1500          # and the ticks the wingman has to get into a flying vehicle of its own
 
 
 class SharedCampaign:
     """The first player's part in it; the others' own is other_player.py's."""
 
-    followers = ()             # the players after the first, once beside_me has made them
+    followers = ()             # the players after the first, once make_followers has made them
 
-    def beside_me(self):
+    def make_followers(self):
         """Create the followers on first use and keep them across level changes."""
         if not self.followers:
             self.followers = [OtherPlayer(self.send, self.log, pad) for pad in range(2, self.o["players"] + 1)]
@@ -40,7 +41,7 @@ class SharedCampaign:
         waits = self.goal in levels.FOR_BOTH
         needs_room = s.get("search") or s.get("board") or 0 <= (tick or 0) - s.get("needs_room", -1000) < 60
         seat = s["seat"] and dict(s["seat"], seats=self.seats_for_players(reads))
-        others = self.beside_me()
+        others = self.make_followers()
         if self.level == 6:
             s["other_car"] = self.vehicle_for_wingman(tick, reads)
         for other in others:
@@ -53,7 +54,7 @@ class SharedCampaign:
 
     def goes_to_fly(self):
         """Whether the first player is at the boarding goal and the sixth level's flight may begin."""
-        return self.level == 6 and self.goal == "board6" and self.by_road(None)
+        return self.level == 6 and self.goal == "board6" and self.ride_allowed(None)
 
     def vehicle_for_wingman(self, tick, reads):
         """Return the wingman's vehicle for level six, or None. The followers must already exist.
@@ -77,8 +78,9 @@ class SharedCampaign:
                 "own": True, "since": since}
 
     def wingman_still_boards(self, waited):
-        """Whether the wingman is yet to get into the vehicle that is its own, after so many ticks: the first one leaves
-        it the time to."""
+        """Return True if the leader should keep waiting for the wingman to board its own vehicle.
+        The wingman must have a unit, be on foot and still accept the assigned vehicle.
+        The leader waits at most VEHICLE_WAIT ticks."""
         wingman, car = self.wingman, self.s.get("other_car")
         return bool(car) and wingman is not None and wingman.own is not None and wingman.sits is None and \
             car["handle"] not in wingman.refused and waited < VEHICLE_WAIT
@@ -99,45 +101,52 @@ class SharedCampaign:
         return ((0.0, 0.0), 1) if self.look is None else self.stick_for(side, up)
 
     def flight(self, tick):
-        """For the others: "on" while the first one flies, "over" for some time after it has got out, None
-        otherwise. (The seventh level's scene puts two players into their vehicles in one tick.)"""
+        """Tell the followers whether the leader is still flying or has landed.
+        For FLIGHT_SIGNAL_TICKS after the last flight sample, return "on" while seated and "over" on foot.
+        Return None outside that interval or when the leader is about to board on level six.
+        On level seven, return "on" as soon as the leader is seated at a flight goal.
+        The scene puts two players into their vehicles in one tick."""
         since = self.s.get("in_flight")
         if self.level == 7 and self.s.get("seat") and self.goal in level7.IN_FLIGHT:
             return "on"
-        if since is None or tick is None or not 0 <= tick - since < 3000 or self.goes_to_fly():
+        if since is None or tick is None or not 0 <= tick - since < FLIGHT_SIGNAL_TICKS or self.goes_to_fly():
             return None
         return "on" if self.s.get("seat") else "over"
 
-    def both(self, seconds, tick, reads, pos):
-        """Return True while the leader waits in a shared trigger volume. Wait for all followers to stay
-        inside for BOTH_FOR ticks, or until BOTH_MOST ticks have elapsed. Record completed waits by goal."""
+    def waits_in_shared_volume(self, seconds, tick, reads, pos):
+        """Return True while the leader waits in a shared trigger volume. Skip the wait if any follower is seated.
+        Wait for all followers to stay inside for BOTH_FOR ticks, or until BOTH_MOST ticks have elapsed.
+        Leaving the volume does not reset the leader's timers. Record completed waits by goal."""
         s, others = self.s, self.followers
         s["both_now"] = None
         if not others or not self.o["menus"].startswith("shared") or any(other.sits is not None for other in others):
             return False
-        thousand = levels.thousand(self.level)
         for goal in levels.FOR_BOTH:
-            if goal // 1000 * 1000 != thousand:
+            volume = levels.volume_number(goal)
+            if goal - volume != levels.thousand(self.level):
                 continue
-            b, seen = box(reads, goal - thousand), s.setdefault("both_waits", {})
-            w = seen.get(goal)
-            if b is None or not inside(pos, b) or w and w["over"] and w["since"] <= tick:
+            b, seen = box(reads, volume), s.setdefault("both_waits", {})
+            wait = seen.get(goal)
+            if b is None or not inside(pos, b) or wait and wait["over"] and wait["since"] <= tick:
                 continue
-            if not w or w["since"] > tick:
-                w = seen[goal] = {"since": tick, "in": None, "over": False}
+            if not wait or wait["since"] > tick:
+                wait = seen[goal] = {"since": tick, "in": None, "over": False}
                 self.log("%.1f s t%d: in volume %d, where a script waits for both: %s" % (
-                    seconds, tick, goal - thousand, ", ".join("the %s player is %s" % (
+                    seconds, tick, volume, ", ".join("the %s player is %s" % (
                         other.name, "without a unit" if other.own is None else "%.1f away" % math.dist(other.own, pos))
-                                                              for other in others)))
+                                                     for other in others)))
+            all_in_since = wait["in"]
             if any(other.own is None or not inside(other.own, b) for other in others):
-                w["in"] = None
-            elif w["in"] is None or w["in"] > tick:
-                w["in"] = tick
-            w["over"] = w["in"] is not None and tick - w["in"] >= BOTH_FOR or tick - w["since"] >= BOTH_MOST
-            if not w["over"]:
+                all_in_since = None
+            elif all_in_since is None or all_in_since > tick:
+                all_in_since = tick
+            wait["in"] = all_in_since
+            wait["over"] = (all_in_since is not None and tick - all_in_since >= BOTH_FOR
+                            or tick - wait["since"] >= BOTH_MOST)
+            if not wait["over"]:
                 s["both_now"] = b
                 return True
             self.log("%.1f s t%d: volume %d, %s after %d ticks" % (
-                seconds, tick, goal - thousand, "all in it" if w["in"] is not None else "not waited in any longer",
-                tick - w["since"]))
+                seconds, tick, volume, "all in it" if all_in_since is not None else "not waited in any longer",
+                tick - wait["since"]))
         return False

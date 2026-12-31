@@ -36,7 +36,7 @@
 #include "render_light_setup.h"
 #include "visibility_query_record.h"
 #include "projection_storage.h"
-#include "render_modes_storage.h"
+#include "render_modes.h"
 #include "structure_geometry.h"
 #include "structure_location.h"
 #include "structure_cluster_portals.h"
@@ -96,7 +96,7 @@ static __forceinline void light_update_visibility_flags(s_visibility_object_list
 		for (long i = 0; i < lists->objects->count; ++i)
 			if (parent_index == NONE || parent_index == lists->objects->item_indices[(short)i])
 			{
-				word *flag_word = (word *)&lists->objects->entry_flags[(short)i];
+				word *flag_word = (word *)&lists->objects->item_flags[(short)i];
 				short flags = *flag_word;
 				SET_FLAG(flags, k_visible_item_casts_shadow_flag, casts_shadow);
 				SET_FLAG(flags, k_visible_item_is_lit_flag, is_lit);
@@ -107,7 +107,7 @@ static __forceinline void light_update_visibility_flags(s_visibility_object_list
 			for (long i = 0; i < lists->objects->count; ++i)
 				if (root_index == NONE || root_index == lists->objects->item_indices[(short)i])
 				{
-					word *flag_word = (word *)&lists->objects->entry_flags[(short)i];
+					word *flag_word = (word *)&lists->objects->item_flags[(short)i];
 					short flags = *flag_word;
 					SET_FLAG(flags, k_visible_item_casts_shadow_flag, casts_shadow);
 					SET_FLAG(flags, k_visible_item_is_lit_flag, is_lit);
@@ -119,7 +119,7 @@ static __forceinline void light_update_visibility_flags(s_visibility_object_list
 	{
 		for (long i = 0; i < lists->clusters->count; ++i)
 		{
-			word *flag_word = (word *)&lists->clusters->entry_flags[(short)i];
+			word *flag_word = (word *)&lists->clusters->item_flags[(short)i];
 			short flags = *flag_word;
 			SET_FLAG(flags, k_visible_item_casts_shadow_flag, casts_shadow);
 			SET_FLAG(flags, k_visible_item_is_lit_flag, is_lit);
@@ -127,7 +127,7 @@ static __forceinline void light_update_visibility_flags(s_visibility_object_list
 		}
 		for (long i = 0; i < lists->instances->count; ++i)
 		{
-			word *flag_word = (word *)&lists->instances->entry_flags[(short)i];
+			word *flag_word = (word *)&lists->instances->item_flags[(short)i];
 			short flags = *flag_word;
 			SET_FLAG(flags, k_visible_item_casts_shadow_flag, casts_shadow);
 			SET_FLAG(flags, k_visible_item_is_lit_flag, is_lit);
@@ -297,7 +297,7 @@ static void level_mesh_give(s_bsp3d const *bsp, transform4x3f const *placed)
 		long lamp_shader;
 		real lamp_colour[3];
 		bool const lamp = level_lamp_colour(surface->material_index, &lamp_shader, lamp_colour);
-		bool const casts = !(surface->flags & (k_surface_bit_1_flag | k_surface_breakable_flag)) &&
+		bool const casts = !(surface->flags & (k_surface_shot_pass_through_flag | k_surface_breakable_flag)) &&
 			!level_material_is_clear(surface->material_index);
 		if (!casts && !lamp)
 			continue;
@@ -520,7 +520,7 @@ void light_mark_shadow_casters(long light_index, long light_tag_index, s_visibil
 		{
 			for (long i = 0; i < lists->clusters->count; ++i)
 			{
-				word *flag_word = (word *)&lists->clusters->entry_flags[(short)i];
+				word *flag_word = (word *)&lists->clusters->item_flags[(short)i];
 				*flag_word |= k_visible_item_is_lit_flag | k_visible_item_casts_shadow_flag;
 			}
 			*casts_shadow = true;
@@ -560,7 +560,7 @@ void light_mark_shadow_casters(long light_index, long light_tag_index, s_visibil
 			for (long i = 0; i < lists->objects->count; ++i)
 				if (!level_lamp_lights(light_index, lists->objects->item_indices[(short)i]) ||
 					(level_lamps_join_objects() && !level_lamp_casts(light_index)))
-					((word *)lists->objects->entry_flags)[(short)i] &= ~(k_visible_item_casts_shadow_flag | k_visible_item_is_lit_flag);
+					((word *)lists->objects->item_flags)[(short)i] &= ~(k_visible_item_casts_shadow_flag | k_visible_item_is_lit_flag);
 			for (long i = 0; i < g_stencil_caster_count; ++i)
 				if (!level_lamp_lights(light_index, g_stencil_casters[i]))
 					port_stencil_shadow_round_without(g_stencil_casters[i]);
@@ -582,7 +582,7 @@ void light_mark_shadow_casters(long light_index, long light_tag_index, s_visibil
 			/* nor from anything else that hangs on the same body, as the gun in its hands: this is the flashlight */
 			for (long i = 0; i < lists->objects->count; ++i)
 				if (object_get_root(lists->objects->item_indices[(short)i]) == root_index)
-					((word *)lists->objects->entry_flags)[(short)i] &= ~k_visible_item_casts_shadow_flag;
+					((word *)lists->objects->item_flags)[(short)i] &= ~k_visible_item_casts_shadow_flag;
 		}
 		*casts_shadow = true;
 	}

@@ -6,6 +6,7 @@ The small programs cover cases that the ordinary tests rarely meet.
 """
 
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -88,6 +89,13 @@ COUNTER = r"""
 int main(void)
 {
 	static unsigned short ids[3];
+	/* The test starts with an empty environment. Missing fields read as zero. */
+	if (number("RANGE", 0) || number("RANGE", 1))
+		return 1;
+	if (setenv("RANGE", "0x10", 1) || number("RANGE", 0) != 16 || number("RANGE", 1))
+		return 1;
+	if (setenv("RANGE", "0 0x20", 1) || number("RANGE", 0) || number("RANGE", 1) != 32)
+		return 1;
 	numbers = ids;
 	text_size = 3;
 	pass = 1;
@@ -146,8 +154,10 @@ def build(folder, name, source, *flags):
     return program
 
 
-def runtime_without_memory(folder):
-    """Sorting and printing need no allocation, and nothing lies below the smallest key."""
+def runtime_without_allocation(folder):
+    """Check that partitioning and formatting work with malloc disabled.
+    When the middle key is the minimum, both pointers of the empty lower
+    partition must stay at or above the start of the array."""
     subprocess.run([build(folder, "runtime.c", RUNTIME)], check=True)
 
 
@@ -171,17 +181,30 @@ def counts_on_a_full_disk(folder):
     assert counts.is_file() and counts.read_text() == "previous sample"
 
 
-def vectors_without_a_rounding_mode(folder):
-    """The test of the vector calls fails without inputs, without the rounding mode it asks for and on a full disk."""
+def vector_test_failures(folder):
+    """Check that the vector test numbers its checksum slots from 0 in the order it prints them.
+    With two inputs it must print the same slot numbers and operation names in the same order as with one.
+    It must fail without inputs, when it cannot set the rounding mode and on a full disk."""
     vectors = build(folder, "vectors.c", VECTORS, "-mssse3", "-mfpmath=sse", "-ffp-contract=off", "-frounding-math",
                     "-Wl,--wrap=fesetround")
+
+    def read_slots(count):
+        """Read the slot number and operation name from each checksum line."""
+        lines = subprocess.check_output([vectors, count, "sums"], text=True).splitlines()
+        return [line.split()[1] for line in lines if line.startswith("  sum ")]
+
+    # A second input must reuse all the slots from the first, including the last comparison.
+    first = read_slots("1")
+    assert first and first == read_slots("2")
+    assert [int(slot.split("-")[0]) for slot in first] == list(range(len(first)))
+    assert first[-1].endswith("-comilt_sd")
     assert subprocess.run([vectors, "0"]).returncode == 1
     assert subprocess.run([vectors, "1"], env={"FAIL_ROUND": "1"}).returncode == 1
     with open("/dev/full", "wb") as full:
         assert subprocess.run([vectors, "1"], stdout=full).returncode == 1
 
 
-def workers_that_do_not_start(folder):
+def worker_creation_and_join_failures(folder):
     """The test of the assembly blocks fails, and says so, when its threads do not start or cannot be waited for."""
     # The thread stubs never start a worker. Trap if a comparison runs anyway.
     for name in x86_in_c_test.BLOCKS:
@@ -197,12 +220,15 @@ def workers_that_do_not_start(folder):
 
 def main():
     (ROOT / "build").mkdir(exist_ok=True)
-    for test in (runtime_without_memory, numbers_written_in_pieces, counts_on_a_full_disk, vectors_without_a_rounding_mode,
-                 workers_that_do_not_start):
+    for test in (runtime_without_allocation, numbers_written_in_pieces, counts_on_a_full_disk, vector_test_failures,
+                 worker_creation_and_join_failures):
         with tempfile.TemporaryDirectory(dir=ROOT / "build") as folder:
             test(folder)
     print("Compiler layer failure tests passed")
 
 
 if __name__ == "__main__":
+    if "-h" in sys.argv[1:] or "--help" in sys.argv[1:]:
+        print(__doc__)
+        sys.exit(0)
     main()

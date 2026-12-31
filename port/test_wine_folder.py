@@ -1,9 +1,9 @@
 """port/test_wine_folder.py: a Wine folder (prefix) of a test's own.
 
-Wine's programs in one folder share a server and what it knows of the
-display. As a program starts there, the display reads no size to the
-others for a moment. So a test that looks at windows takes a folder of
-its own, and no other program on the PC changes its answers.
+Programs in the same Wine prefix share a server and its display information.
+When one program starts, the others may briefly get no display size from
+the server. A window test uses its own prefix so programs outside the test
+cannot change its display readings.
 
 It needs nothing else of the port, as test_settings.py beside it.
 Python 3's standard library only.
@@ -16,7 +16,8 @@ import subprocess
 
 
 def callers_prefix():
-    """The Wine folder that programs start in without a word on it"""
+    """Return the caller's Wine prefix as a Path.
+    Use WINEPREFIX if set and nonempty. Otherwise use ~/.wine."""
     return pathlib.Path(os.environ.get("WINEPREFIX") or os.path.expanduser("~/.wine"))
 
 
@@ -37,8 +38,9 @@ def own_prefix(source, destination):
 
 @contextlib.contextmanager
 def kept_up(wine, env):
-    """Keeps the server of ENV's folder there from the first program to the last. A server that starts anew starts Windows's
-    services with it, and they are programs too"""
+    """Keep the Wine server for the prefix in env running throughout the test.
+    Restarting the server also starts Windows services. These extra programs
+    can change the display readings."""
     with subprocess.Popen([wine, "cmd", "/c", "pause"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as waits:
         waits.stdout.read(1)        # (it asks for a key: the services are there)

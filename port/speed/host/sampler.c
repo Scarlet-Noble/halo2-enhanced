@@ -25,11 +25,11 @@
    which program or library each code address belongs to, so that run.py can
    name the code, and FILE.threads, every thread's name and processor time.
 
-   Why a timer for each thread: one for the whole process would give a tick
-   that a thread blocks to another, which may be asleep. Its signal could also
-   come after the port has started its program again (port/runtime/
-   places_linux.c) and end the new one; the system takes the threads' timers
-   away at that start.
+   Why a timer for each thread: with one timer for the whole process, a tick
+   that falls to a thread which blocks the signal would go to another thread,
+   which may be asleep. Its signal could also come after the port has started
+   its program again (port/runtime/places_linux.c) and end the new program.
+   The system takes the threads' timers away at that start.
 
    Why the ring is small: the game's memory has fixed places high in the
    address space, and a large block of the sampler's could lie in one. */
@@ -65,6 +65,7 @@ enum speed_header_word {
 	SPEED_HEADER_THOUSANDTHS,
 	SPEED_HEADER_WORDS = 16
 };
+#define SPEED_MIN_INTERVAL_US 100
 #define SPEED_DRAIN_NS 20000000 /* between two looks at the ring */
 #define SPEED_LOOK_ROUNDS 100   /* the maps and the threads are written at every 100th: 2 s */
 
@@ -93,7 +94,9 @@ static uint32_t speed_now_ms(void)
 	return (uint32_t)((now.tv_sec - speed_start.tv_sec) * 1000 + (now.tv_nsec - speed_start.tv_nsec) / 1000000);
 }
 
-/* the timer's signal, in the interrupted thread */
+/* Record a sample in the interrupted thread. Each tick claims a number
+   even if the ring is full and the sample is lost. Write the sequence
+   number last so the writer knows the sample is complete. */
 static void speed_tick(int signal_number, siginfo_t *info, void *context)
 {
 	ucontext_t *u = (ucontext_t *)context;
@@ -103,7 +106,7 @@ static void speed_tick(int signal_number, siginfo_t *info, void *context)
 	(void)info;
 	slot = __atomic_fetch_add(&speed_taken, 1u, __ATOMIC_RELAXED);
 	if (slot - __atomic_load_n(&speed_slots_done, __ATOMIC_ACQUIRE) >= SPEED_RING) {
-		__atomic_fetch_add(&speed_dropped, 1u, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&speed_dropped, 1u, __ATOMIC_RELEASE);
 		return;
 	}
 	s = &speed_ring[slot & (SPEED_RING - 1)];
@@ -118,12 +121,16 @@ static void speed_tick(int signal_number, siginfo_t *info, void *context)
 	__atomic_store_n(&s->sequence, slot + 1, __ATOMIC_RELEASE);
 }
 
-/* the samples that are whole to the file, in order. A slot that is not whole
-   holds the rest up: its tick is still in progress, or was dropped and never
-   fills it. It is passed over once half a ring of ticks has come after it.
-   For one caller at a time (speed_drain) */
+/* Write complete samples to the file in order. An unfinished slot holds
+   up the rest. Its tick is still in progress or the sample was dropped
+   and the slot stays empty. Skip it once the number of ticks, starting
+   with that slot, reaches half the ring's capacity.
+   Only one caller may run this function at a time. speed_drain ensures this. */
 static void speed_drain_alone(void)
 {
+	/* Each tick claims a number before reporting a drop. Read in reverse order
+	   so every drop in this header belongs to a tick it counts. */
+	uint32_t dropped = __atomic_load_n(&speed_dropped, __ATOMIC_ACQUIRE);
 	uint32_t taken = __atomic_load_n(&speed_taken, __ATOMIC_ACQUIRE);
 	struct speed_sample out[1024];
 	unsigned n = 0;
@@ -146,14 +153,15 @@ static void speed_drain_alone(void)
 	if (n && write(speed_file, out, n * sizeof out[0]) < 0)
 		return;
 	speed_header[SPEED_HEADER_TAKEN] = taken;
-	speed_header[SPEED_HEADER_DROPPED] = __atomic_load_n(&speed_dropped, __ATOMIC_RELAXED);
+	speed_header[SPEED_HEADER_DROPPED] = dropped;
 	if (pwrite(speed_file, speed_header, sizeof speed_header, 0) < 0)
 		return;
 }
 
 static int speed_draining;
 
-/* the ring emptied by the writer's thread, or by the thread that ends the run */
+/* Try to write the available samples from the ring. The writer thread
+   and the thread that ends the run must take turns. */
 static void speed_drain(void)
 {
 	unsigned tries = 0;
@@ -189,7 +197,7 @@ static void speed_copy_maps(void)
 			if (perms && strlen(perms) > 4 && perms[3] == 'x')
 				fputs(line, f);
 		}
-		whole = !ferror(f);
+		whole = !ferror(in) && !ferror(f);
 		if (fclose(f) == 0 && whole)
 			rename(tmp, out);
 		else
@@ -255,7 +263,9 @@ static void speed_threads(FILE *rows)
 	fflush(rows);
 }
 
-/* the sampler's own thread: the ring, and now and then the maps and the threads */
+/* Write samples from the ring to the file and sleep for 20 ms between
+   passes. On the first pass and every 100 passes after that, update
+   FILE.maps and append the thread counts to FILE.threads. */
 static void *speed_watch(void *argument)
 {
 	char path[4200];
@@ -356,8 +366,9 @@ __attribute__((destructor)) static void speed_end(void)
 }
 
 /* Tries to write the last samples if sampling is on and ends the process with the game's exit status.
-   The game calls _exit from an exit-time function (port/link/start.cpp) before
-   any destructor or exit-time function the constructor below could register. */
+   On a normal exit the game calls _exit from an exit-time function (port/link/start.cpp) before
+   any destructor or exit-time function the constructor below could register.
+   If a signal asks the game to exit, the game can end by that signal before it calls _exit. */
 void _exit(int status)
 {
 	if (speed_on)
@@ -392,8 +403,8 @@ __attribute__((constructor)) static void speed_begin(void)
 		if (strcmp(base, exe && *exe ? exe : "image-run.elf") != 0)
 			return;
 	}
-	if (interval < 100)
-		interval = 100;
+	if (interval < SPEED_MIN_INTERVAL_US)
+		interval = SPEED_MIN_INTERVAL_US;
 	strcpy(speed_path, path);
 	speed_file = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	if (speed_file < 0)

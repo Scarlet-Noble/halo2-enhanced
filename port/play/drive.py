@@ -32,7 +32,7 @@ from driver.pace import Pace  # noqa: E402
 from driver.planned_walk import PlannedWalk  # noqa: E402
 from driver.retreat import Retreat  # noqa: E402
 from driver.runs import Runs  # noqa: E402
-from driver.saves import QUIT_LINES, SAVE_GOALS, Saves  # noqa: E402
+from driver.saves import QUIT_LINES, SAVE_GOALS, Saves, level_loaded  # noqa: E402
 from driver.search import Search  # noqa: E402
 from driver.set_backs import SetBacks  # noqa: E402
 from driver.shared_campaign import SharedCampaign  # noqa: E402
@@ -52,7 +52,8 @@ from driver.levels.level6 import Level6  # noqa: E402
 from driver.levels.level7 import Level7  # noqa: E402
 from driver.levels.level7_top import Top  # noqa: E402
 
-MIN_PLAY_VOLUMES = 41  # Trigger volume count at which the driver starts following level goals.
+CLOCK_SAMPLES = 200          # recent samples used to estimate the offset between the two clocks
+STEP_HISTORY = 60            # script lines whose execution times the driver keeps
 
 
 class Driver(Menus, LevelChanges, LevelState, Goals, SetBacks, Saves, Pace,
@@ -75,8 +76,10 @@ class Driver(Menus, LevelChanges, LevelState, Goals, SetBacks, Saves, Pace,
         self.o = dict(DEFAULTS)
         self.o.update(opts or {})
         self.s = state.new_state()
+        # set by Goals.read_view during play once position, facing and the starting frame are available:
+        # the game's rule for the look stick (look.py), the seconds each axis has stayed at or above
+        # the ramp threshold, and the sample's second
         self.look, self.look_held, self.now = None, (0.0, 0.0), 0.0
-        self.sent = 0
         self.ways = dict(levels.WAYS)
         if self.o.get("ways"):
             ways, avoid = read_ways(self.o["ways"])
@@ -102,7 +105,10 @@ class Driver(Menus, LevelChanges, LevelState, Goals, SetBacks, Saves, Pace,
         self.write("drive: " + text + "\n")
 
     def send(self, lines):
-        """Appends the lines to the followed script; the last line number, or None if send_lines gives none."""
+        """Append lines to the followed script unless the pause menu is restoring a checkpoint.
+        Return the last line number if available, otherwise None."""
+        if "going_back" in self.s:
+            return None
         if any("right-trigger" in line for line in lines):
             self.s["trigger_line_at"] = self.s.get("newest_tick") or 0
         elif self.s.get("trigger") and "+0 drop" in lines:
@@ -110,32 +116,32 @@ class Driver(Menus, LevelChanges, LevelState, Goals, SetBacks, Saves, Pace,
             i = lines.index("+0 drop") + 1
             lines = list(lines[:i]) + ["+0 " + line for _, line in self.let_go()] + list(lines[i:])
         last = self.send_lines(self.from_now(lines) if self.pid is not None else lines)
-        self.sent += len(lines)
         return last if isinstance(last, int) else None
 
     @staticmethod
     def from_now(lines):
         """The lines with a mark before them, so that their times count from now. Of the lines the runtime reads
         together only the first one's +TIME counts from that moment, the others' from the line before
-        (port/runtime/gamepad_script_lines.h, port_script_place): without the mark a second batch would wait for the
-        last hold of the first."""
+        (port/runtime/gamepad_script_lines.h, port_script_place). Without the mark a second batch would count from
+        the first step of the last line of the first batch."""
         return ["now mark"] + list(lines) if lines and lines[0].startswith("+") else lines
 
     def steps_made(self, seconds, steps):
         """Record when the runtime executes each script line, in seconds from the start of the run.
         Each step gives a line number and seconds since the game's input starts.
-        Each sample gives one estimate of the clock offset from its latest step.
+        Each sample with reported steps gives one estimate of the clock offset from its latest step.
         Sort the last 200 estimates and take the first after the lowest twentieth.
         A step can run during sampling and give an unusually low estimate."""
         if not steps:
             return
         s = self.s
-        late = s["clock_offsets"] = s.get("clock_offsets", [])[-199:] + [seconds - max(at for _, at in steps)]
-        apart = s["clock_offset"] = sorted(late)[len(late) // 20]
+        offset = seconds - max(at for _, at in steps)
+        offset_samples = s["clock_offsets"] = (s.get("clock_offsets", []) + [offset])[-CLOCK_SAMPLES:]
+        clock_offset = s["clock_offset"] = sorted(offset_samples)[len(offset_samples) // 20]
         last_line, _ = steps[-1]
-        made = s["made"] = {n: at for n, at in s.get("made", {}).items() if n > last_line - 60}
+        made = s["made"] = {n: at for n, at in s.get("made", {}).items() if n > last_line - STEP_HISTORY}
         for line, at in steps:
-            made.setdefault(line, at + apart)
+            made.setdefault(line, at + clock_offset)
 
     def memory(self, address, size):
         """Bytes of the running game, or None."""
@@ -148,13 +154,15 @@ class Driver(Menus, LevelChanges, LevelState, Goals, SetBacks, Saves, Pace,
             return None
 
     def rounds_now(self, reads, blade):
-        """watches.rounds, as a method: port/winplay's rule for the weapons has a count of its own in its place."""
+        """Return the total ammunition in hand and the largest count in another weapon, as watches.rounds does.
+        port/winplay overrides this method to correct the readings before it calls this implementation."""
         return rounds(reads, blade)
 
     def sample(self, seconds, tick, reads, scripts=None):
         """Update the driver and decide what to press for this sample.
         The inputs are seconds since the run starts, the game tick or None, a dictionary of watched
-        locations and their values, and link.py's script information as (game time, threads) or None."""
+        locations and their values, and link.py's script information as (game time, threads) or None.
+        The loaded level is known by its number of trigger volumes, count below."""
         s, reads = self.s, self.with_volumes(reads)
         self.sample_rate(tick)
         pos, fw = triple(reads.get(watches.PLACE)), triple(reads.get(watches.FACING))
@@ -172,11 +180,11 @@ class Driver(Menus, LevelChanges, LevelState, Goals, SetBacks, Saves, Pace,
         prev_tick, s["newest_tick"] = s.get("newest_tick"), tick
         if s.get("saving") and self.saving(seconds, tick, prev_tick, count, pos):
             return
-        if not isinstance(count, int) or count < MIN_PLAY_VOLUMES:
+        if not level_loaded(count):
             self.no_level(seconds, count)
             return
         s["no_level_looks"] = 0
-        if "play" in s and self.goals[s["goal"]] == "boss7" and count != level7.VOLUMES:
+        if "play" in s and self.goal == "boss7" and count != level7.VOLUMES:
             self.passed(seconds, tick or 0, pos or (0.0, 0.0, 0.0), "the seventh level is over: another one is loaded")
         if count in later.LEVELS:
             self.later_sample(seconds, tick, reads, scripts, pos, fw)
@@ -195,6 +203,8 @@ class Driver(Menus, LevelChanges, LevelState, Goals, SetBacks, Saves, Pace,
         else:
             s["facing"] = fw
             self.play(seconds, tick, reads, scripts, pos, fw)
+            if "going_back" in s:
+                return
             if pos is not None and fw is not None and "origin" in s and not s.get("seat") and not s.get("board") and \
                     tick >= START_TICK and s.get("max_tick") == tick and not s.get("was_passive"):
                 self.moving(tick, pos)
@@ -206,9 +216,8 @@ class Driver(Menus, LevelChanges, LevelState, Goals, SetBacks, Saves, Pace,
             return
         s["last_log"] = seconds
         self.log("%.1f s tick %s volumes %s pos %s goal %s; the runtime's last line made %s of %d%s" % (
-            seconds, tick, count, "(%.2f %.2f %.2f)" % pos if pos else "-", self.goals[s["goal"]]
-            if "goal" in s else "-", self.made_line,
-            self.script().count("\n"), self.held_still()))
+            seconds, tick, count, "(%.2f %.2f %.2f)" % pos if pos else "-", self.goal if "goal" in s else "-",
+            self.made_line, self.script().count("\n"), self.held_still()))
 
 
 BESIDE = []
@@ -223,11 +232,11 @@ def begin(view):
 
 
 def sample(view):
-    """link.py's call after each sample."""
+    """Pass each sample from link.py to Beside, which updates the driver and gives it the game readings."""
     BESIDE[0].sample(view)
 
 
 def end(view):
-    """link.py's call once the run has ended."""
+    """Close the driver's log when link.py ends the run."""
     if BESIDE:
         BESIDE[0].log.close()

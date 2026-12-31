@@ -1,4 +1,6 @@
-"""Copies of the objects as the linkers take them: names without '@', and a few definitions and calls changed."""
+"""Copies of the objects as the linkers take them: names without '@', and a few definitions and calls changed.
+port/link.py calls read_objects, then name_for_the_linkers, then copy_objects. The steps between them fill in Renames.
+assembled makes an object from assembly text that the link writes itself."""
 
 import collections
 import json
@@ -33,7 +35,7 @@ class Renames:
         self.calls, self.counted = collections.defaultdict(dict), collections.defaultdict(dict)
         self.weak, self.local, self.own = collections.defaultdict(set), {}, collections.defaultdict(dict)
 
-    def of_one_object(self):
+    def renames_by_object(self):
         """{object: {name: new name}} of calls, counted and own together."""
         kinds = self.calls, self.counted, self.own
         return dict((obj, dict(pair for kind in kinds for pair in kind.get(obj, {}).items()))
@@ -134,7 +136,8 @@ def rename_objects(objs, keys, tables, mapping, outdir, jobs, weaken=None, own_m
 
 
 def copies_note(mapping, weaken, own_maps, aside, copied, kept, failed):
-    """What rename_objects did, in a line."""
+    """Return the summary line on what rename_objects did.
+    A name of own_maps that is also in aside is a file's private copy, so it does not count as a called name."""
     count = lambda sets: sum(len(names) for names in sets.values())
     calls = len(set(name for key, names in own_maps.items() for name in names if name not in aside.get(key, ())))
     return "%d names with '@' renamed%s%s%s in %d objects (link-objects/)%s%s" % (
@@ -190,11 +193,15 @@ def assembled(link, source, text):
     return None
 
 
+# The report uses "V" for every definition made weak here, including functions.
+REPORT_WEAK_DEFINITION = "V"
+
+
 def copy_objects(link):
     """Make the object copies and update the symbol tables used for reports.
     Reports keep the original names for private copies, counted calls and names containing '@' except renamed data."""
     renames, tables, keys, before = link.renames, link.tables, link.keys(), link.paths
-    own_maps = renames.of_one_object()
+    own_maps = renames.renames_by_object()
     if not (link.link_names or renames.weak or own_maps or renames.local):
         return
     link.paths, note = rename_objects(before, keys, tables, link.link_names, link.out / "link-objects", link.args.jobs,
@@ -202,13 +209,13 @@ def copy_objects(link):
     say("link names: %s" % note)
     copied = set(key for key, old, new in zip(keys, before, link.paths) if old != new)
 
-    def change(key, how):
-        tables[key] = [how(name, kind, size) for name, kind, size in tables[key]]
+    def update_symbols(key, transform_symbol):
+        tables[key] = [transform_symbol(name, kind, size) for name, kind, size in tables[key]]
 
     for key in copied & set(renames.local):
         aside = renames.local[key]
-        change(key, lambda n, t, s: (n, OWN_TYPES.get(t, t.lower())
-                                     if n in aside and t in STRONG_TYPES | WEAK_TYPES else t, s))
+        update_symbols(key, lambda n, t, s: (n, OWN_TYPES.get(t, t.lower())
+                                             if n in aside and t in STRONG_TYPES | WEAK_TYPES else t, s))
 
     # If copying failed, the game definition stays strong. Withdraw the replacement from the report.
     for key in [key for key in renames.weak if key not in copied]:
@@ -217,8 +224,8 @@ def copy_objects(link):
             if row[3] == link.file_of(key) and row[5].startswith("replaced"):
                 row[5] = "not replaced: objcopy could not copy the game file's object"
     for key, names in renames.weak.items():
-        change(key, lambda n, t, s: (n, "V" if n in names and t in STRONG_TYPES else t, s))
+        update_symbols(key, lambda n, t, s: (n, REPORT_WEAK_DEFINITION if n in names and t in STRONG_TYPES else t, s))
     for key in tables if renames.data else ():
-        change(key, lambda n, t, s: (renames.data.get(n, n), t, s))
+        update_symbols(key, lambda n, t, s: (renames.data.get(n, n), t, s))
     for key, calls in renames.calls.items():
-        change(key, lambda n, t, s: (calls.get(n, n), t, s))
+        update_symbols(key, lambda n, t, s: (calls.get(n, n), t, s))

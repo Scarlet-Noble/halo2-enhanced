@@ -9,8 +9,12 @@ row should have the focus, and the text, list rows and buttons should line up.
     python3 port/menus/pictures.py LINUX WINDOWS              # a table, one line per pair
     python3 port/menus/pictures.py LINUX WINDOWS --sheets DIR # and the pairs side by side, to look at
 
-The backdrop moves, so compare the writing alone. Look for bright strokes
-at least three rows high against darker pixels on either side.
+Start at main. pairs_by_screen picks up to three matching pairs per screen
+by default. It takes one from each script path before taking a second
+from any path. The table and the sheets use the same pairs.
+
+compare scores the writing alone because the backdrop moves. It looks for
+bright strokes at least three rows high against darker pixels on either side.
 
 'missing' is the fraction of writing pixels in the first picture with no
 writing within REACH pixels in the second. 'extra' measures the reverse.
@@ -21,6 +25,10 @@ High scores suggest missing, clipped or displaced text. Check the sheets
 even for low scores. A missing line should stand out in every pair for that
 screen. Blinking text, rotating pictures and randomly chosen player names
 can differ in just some pairs.
+
+Screen 0x0 means the runner finds no top screen. This usually happens in a
+level with no menu open, where everything moves. Such a pair appears only
+on the sheets and is not compared.
 
 The pictures show the player's own game. Keep them under build/ and delete
 them after inspection. Python 3, standard library only.
@@ -33,6 +41,11 @@ import re
 import struct
 import sys
 import zlib
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+from runner.pictures_drawn import NO_SCREEN  # noqa: E402
 
 NAME_RE = re.compile(r"^(?P<path>.+)-(?P<line>\d+)-(?P<screen>0x[0-9a-f]+)\.bmp$")
 # A candidate pixel has brightness at least BRIGHT and exceeds both pixels
@@ -55,15 +68,15 @@ def bitmap_rows(data):
     return width, abs(height), rows
 
 
-def read_grey(path):
+def read_gray(path):
     """A 32-bit BMP's width, height and rows of brightness, top first."""
     with open(path, "rb") as f:
         data = f.read()
     if data[:2] != b"BM" or struct.unpack_from("<H", data, 28)[0] != 32:
         raise ValueError("%s is no 32-bit picture" % path)
     width, height, rows = bitmap_rows(data)
-    grey = [[max(p) for p in zip(row[0::4], row[1::4], row[2::4])] for row in rows]
-    return width, height, grey
+    gray = [[max(p) for p in zip(row[0::4], row[1::4], row[2::4])] for row in rows]
+    return width, height, gray
 
 
 def writing(rows):
@@ -132,7 +145,7 @@ def compare(pair):
     """Compares the writing in two BMP files.
     Returns their writing pixel counts, followed by the worst fractions
     of missing and extra writing in any sampled band."""
-    first, second = (writing(read_grey(path)[2]) for path in pair)
+    first, second = (writing(read_gray(path)[2]) for path in pair)
     missing = missing_fraction(first, spread(second))
     extra = missing_fraction(second, spread(first))
     return ones(first), ones(second), missing, extra
@@ -165,7 +178,9 @@ def pairs_by_screen(first, second, most=PAIRS_A_SCREEN):
                     paths.add(key[0])
                     picked.append(key)
         chosen[screen] = [("%s line %d" % key[:2], a[key], b[key]) for key in sorted(picked)]
-    alone = [sorted(set(k[2] for k in x) - set(k[2] for k in y)) for x, y in ((a, b), (b, a))]
+    first_screens = {screen for _, _, screen in a}
+    second_screens = {screen for _, _, screen in b}
+    alone = [sorted(first_screens - second_screens), sorted(second_screens - first_screens)]
     return chosen, alone
 
 
@@ -182,13 +197,17 @@ def read_rows(path):
 
 
 def write_png(path, rows):
+    """Write rows of RGB bytes as a non-interlaced PNG."""
+    bit_depth, rgb_color_type = 8, 2
+    deflate_compression, standard_filters, no_interlace = 0, 0, 0
     raw = b"".join(b"\0" + r for r in rows)
 
     def chunk(kind, body):
         return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
     with open(path, "wb") as f:
         f.write(b"\x89PNG\r\n\x1a\n" +
-                chunk(b"IHDR", struct.pack(">IIBBBBB", len(rows[0]) // 3, len(rows), 8, 2, 0, 0, 0)) +
+                chunk(b"IHDR", struct.pack(">IIBBBBB", len(rows[0]) // 3, len(rows), bit_depth, rgb_color_type,
+                                          deflate_compression, standard_filters, no_interlace)) +
                 chunk(b"IDAT", zlib.compress(raw, 6)) +
                 chunk(b"IEND", b""))
 
@@ -210,18 +229,18 @@ def main(argv=None):
     ap.add_argument("second", help="the other run's (Windows)")
     ap.add_argument("--most", type=int, default=PAIRS_A_SCREEN, help="pairs compared for each screen (%d)" %
                     PAIRS_A_SCREEN)
-    ap.add_argument("--apart", type=float, default=0.5, help="the part of a line missing or extra from which a "
-                    "screen is called different (0.5)")
+    ap.add_argument("--apart", type=float, default=0.5, help="mark a pair different if the fraction of missing or "
+                    "extra writing in the worst sampled band reaches this value (0.5)")
     ap.add_argument("--sheets", metavar="FOLDER", help="write the pairs side by side, four a sheet, as PNG")
     ap.add_argument("--jobs", type=int, default=4)
     args = ap.parse_args(argv)
     chosen, alone = pairs_by_screen(args.first, args.second, args.most)
     flat = [(screen, pair) for screen in sorted(chosen) for pair in chosen[screen]]
-    found = {}
+    judged, found = [(screen, pair) for screen, pair in flat if screen != NO_SCREEN], {}
     with multiprocessing.Pool(args.jobs) as pool:
-        got = pool.map(compare, [pair[1:] for _, pair in flat])
+        got = pool.map(compare, [pair[1:] for _, pair in judged])
         print("screen  writing (first, second)  missing  extra  taken at")
-        for (screen, (name, _, _)), (a, b, missing, extra) in zip(flat, got):
+        for (screen, (name, _, _)), (a, b, missing, extra) in zip(judged, got):
             apart = max(missing, extra) >= args.apart
             found.setdefault(screen, []).append(apart)
             print("0x%-4x  %8d %8d        %5.2f  %5.2f  %s%s" % (screen, a, b, missing, extra, name,
@@ -230,7 +249,9 @@ def main(argv=None):
             if screens:
                 print("only the %s run has a picture of: %s" % (which, ", ".join("0x%x" % s for s in screens)))
         different = sum(sum(v) for v in found.values())
-        print("%d screens compared, %d pairs of pictures, %d of them different" % (len(chosen), len(flat), different))
+        print("%d screens compared, %d pairs of pictures, %d of them different" % (len(found), len(judged), different))
+        if len(flat) > len(judged):
+            print("not compared: %d pairs of a level with no menu open (0x0)" % (len(flat) - len(judged)))
         for words, some in (("different in every pair", [s for s in sorted(found) if all(found[s])]),
                             ("in some", [s for s in sorted(found) if any(found[s]) and not all(found[s])])):
             if some:

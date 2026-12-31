@@ -5,7 +5,7 @@
 
 Each test in port/compat/two_forms includes a game source file and supplies its own inputs.
 Build it with GAME_BUILD on for the port and off for the console byte check.
-Compare the two builds at -O0 and again with the player's optimisation flags.
+Compare the two builds at -O0 and again with the player's optimization flags.
 
 - With GAME_BUILD on, every result must match the console's where the matched code or
   the processor's rules tell us the answer.
@@ -48,6 +48,14 @@ def judged(game_build_on, game_build_off, agree):
         "%d of %d are the console's" % (right, len(known)) if known else "the console's are not known")
 
 
+def read_form_results(on, off):
+    """Decode both runs by part, or return the first failure for all parts at this level."""
+    for run in (on, off):
+        if run.returncode:
+            return None, None, "exit %d\n%s" % (run.returncode, run.stderr.decode(errors="replace")[-1500:])
+    return numbers(on.stdout), numbers(off.stdout), None
+
+
 def main():
     compiler = game_tests.Compiler()
     failed = total = 0
@@ -58,16 +66,17 @@ def main():
             "%s/%s%s%d" % (folder, test.stem, level, on), text=False)
             for test in tests for level, flags in compiler.levels.items() for on in (1, 0)}
         for test in tests:
+            by_level = {}
             for part in game_tests.words_of(test, "part"):
                 letter, form, what = re.fullmatch(r"(\w) (agree|differ): (.*)", part).groups()
                 for level in compiler.levels:
-                    done = [runs[test, level, on].result() for on in (1, 0)]
-                    bad = next((d for d in done if d.returncode), None)
-                    if bad:
-                        good, words = False, "exit %d\n%s" % (
-                            bad.returncode, bad.stderr.decode(errors="replace")[-1500:])
+                    if level not in by_level:
+                        by_level[level] = read_form_results(runs[test, level, 1].result(), runs[test, level, 0].result())
+                    on, off, error = by_level[level]
+                    if error:
+                        good, words = False, error
                     else:
-                        good, words = judged(*(numbers(d.stdout).get(letter, []) for d in done), form == "agree")
+                        good, words = judged(on.get(letter, []), off.get(letter, []), form == "agree")
                     total += 1
                     failed += not good
                     print("%s %s, %s: %s" % ("ok  " if good else "FAIL", what, level, words))
@@ -76,4 +85,7 @@ def main():
 
 
 if __name__ == "__main__":
+    if "-h" in sys.argv[1:] or "--help" in sys.argv[1:]:
+        print(__doc__)
+        sys.exit(0)
     sys.exit(main())

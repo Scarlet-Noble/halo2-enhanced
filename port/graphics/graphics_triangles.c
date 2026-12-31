@@ -1,15 +1,24 @@
 /* port/graphics/graphics_triangles.c: a draw's vertices become triangles in
    the window, for both ways of drawing.
 
-   The vertex stage (graphics_program.c) leaves each vertex its place in the
-   window and what its corner carries. Here they become the triangles of the
-   draw's kind of primitive, a line or a point two of them (port_assemble),
-   and what faces away is dropped (port_cull). Between the two the device
-   (graphics_target_draw.c) has what reaches behind the eye or out of the depth
-   range cut, and after the cull what reaches far past the window
-   (graphics_triangles_cut.c); then it gives
-   the list to the software drawing (graphics_queue.c) or to the graphics card
-   (graphics_vulkan.c).
+   The vertex stage (graphics_program.c) gives each vertex its window
+   position and the values it carries. Start with port_assemble to see
+   how each kind of primitive becomes triangles. A line or point makes
+   two triangles unless the line rounds to zero width or length,
+   or the point's size is zero, negative or NaN.
+
+   The depth settings tell the device (graphics_target_draw.c) which
+   cut to make first. It clips at the near plane, at the eye's plane,
+   or at the eye's plane and both ends of the depth range. With the
+   depth test on z and depth clipping off, it skips these cuts.
+   For triangle and quad primitives, port_cull then drops triangles that turn in the direction
+   the cull mode selects. It also removes triangles with two corners at
+   the same position. Lines and points skip this step.
+
+   The device then clips triangles that reach far past the window.
+   Both clipping steps use graphics_triangles_cut.c. The device sends
+   the list to the software drawing code (graphics_queue.c) or to the
+   graphics card (graphics_vulkan.c).
 
    Nearly every draw goes a shorter way to the same list
    (graphics_triangles_named.c). This one is for lines and points and for what
@@ -33,7 +42,7 @@ unsigned port_cull(struct port_triangle *triangles, unsigned count, DWORD mode)
 			port_pixel_counts.culled++;
 			continue;
 		}
-		if (port_cull_no_area(t->x[0], t->y[0], t->x[1], t->y[1], t->x[2], t->y[2]))
+		if (port_cull_coincident_corners(t->x[0], t->y[0], t->x[1], t->y[1], t->x[2], t->y[2]))
 			continue;
 		if (kept != i)
 			triangles[kept] = triangles[i];
@@ -76,49 +85,52 @@ static inline __attribute__((always_inline)) unsigned port_write_quad(struct por
 	return 2;
 }
 
-#define PORT_LINE_WIDTH_LIMIT 4096.0f
+#define PORT_LINE_SUBPIXELS 16.0f   /* steps per pixel when placing the ends of a line */
 
-/* A line from a to b, as two triangles: a rectangle about the line, its two
-   ends square to it and on the line's ends. The rule is read out of public
-   pictures of lines of widths from an eighth of a pixel to 8, made on the
-   console's hardware: an end's place is cut down to a sixteenth of a pixel;
-   the rectangle is not the width across but the width times (long + short /
-   2) / length, for the line's extents along its longer and its shorter axis
-   and its own length (a quick stand-in for the length: right for a line
-   along an axis, up to an eighth more for a slanting one); and a pixel's
-   centre right on the right-hand side is drawn, on the left-hand side not,
-   the other way round from a triangle's (above and below as a triangle's:
-   the top is drawn, the bottom not). Hence the step of the rasteriser to
-   the right, which turns its rule for a left and a right side round. With
-   these a picture's sixteen lines have their pixels but for one or two in a
-   thousand. Each end's two corners carry that end's vertex (its place in
-   the depth, colours, coordinates and fog), so a value changes along the
-   line alone. Both paths draw the same triangles, so the drawing backend
-   and the software path give a line the same pixels. The width is the line
-   width state's float (D3DRS_LINEWIDTH: immediate_primitive_begin sets 1.0 for its
-   lines and immediate_primitive_end sets it back to 1.0; the weather's
-   streaks, weather_particles_render, set their tag's width). A width of
-   zero or less, a width of 4096 pixels or more, or NaN selects the device's
-   initial width of one pixel. The game never sets NaN. If the endpoints
-   coincide after rounding down to sixteenths of a pixel, the function
-   writes no triangles and returns 0. */
+/* The game sets D3DRS_LINEWIDTH in pixels, for rain in weather_particles_render.
+   The device rounds to eighths. Limit the width before converting it to an integer. */
+static int port_line_eighths(float width)
+{
+	if (!(width >= 0.0f))
+		return 8;   /* one pixel for a negative width or NaN */
+	if (width >= 511.0f / 8.0f)
+		return 511;
+	return (int)(width * 8.0f + 0.5f);
+}
+
+/* Writes a line from a to b as two triangles into OUT and returns how many, 2 or 0. Both paths draw these same triangles, so
+   the drawing backend and the software path give a line the same pixels.
+
+   The two make a rectangle about the line, whose ends are square to it and lie on the line's ends. The rule for it is read out
+   of public pictures of lines from an eighth of a pixel to 8 pixels wide, made on the console's hardware:
+   - An end's place is cut down to a sixteenth of a pixel.
+   - The rectangle is width times (long + short / 2) / length wide, for the line's extents along its longer and its shorter
+     axis and its own length. That is a quick stand-in for the width across: right for a line along an axis, and up to an
+     eighth more for a slanting one.
+   - A pixel whose center lies right on the right-hand side is drawn, and on the left-hand side not. That is the other way
+     round from a triangle, so the corners are a step of the rasterizer to the right. Above and below it is as for a triangle:
+     the top is drawn, the bottom not.
+   With these rules the sixteen lines of a picture have their pixels but for one or two in a thousand.
+
+   The two corners at an end carry that end's vertex, its depth, colors, coordinates and fog, so a value changes along the line
+   alone. If the ends coincide after rounding or the width rounds to zero, there is no triangle. */
 static unsigned port_line_triangles(struct port_triangle *out, struct port_vertex_out const *a,
 	struct port_vertex_out const *b, float width)
 {
 	struct port_vertex_out corner[4];
-	float half = (width > 0.0f && width < PORT_LINE_WIDTH_LIMIT ? width : 1.0f) * 0.5f;
+	float const half = port_line_eighths(width) / 16.0f;
 	float dx, dy, across, down, reach;
 	int i;
 	corner[0] = *a;
 	corner[1] = *b;
 	for (i = 0; i < 2; i++)
 	{
-		corner[i].x = floorf(corner[i].x * 16.0f) * 0.0625f;
-		corner[i].y = floorf(corner[i].y * 16.0f) * 0.0625f;
+		corner[i].x = floorf(corner[i].x * PORT_LINE_SUBPIXELS) * (1.0f / PORT_LINE_SUBPIXELS);
+		corner[i].y = floorf(corner[i].y * PORT_LINE_SUBPIXELS) * (1.0f / PORT_LINE_SUBPIXELS);
 	}
 	dx = corner[1].x - corner[0].x;
 	dy = corner[1].y - corner[0].y;
-	if (dx == 0.0f && dy == 0.0f)
+	if (half == 0.0f || (dx == 0.0f && dy == 0.0f))
 		return 0;
 	across = fabsf(dx);
 	down = fabsf(dy);
@@ -136,32 +148,29 @@ static unsigned port_line_triangles(struct port_triangle *out, struct port_verte
 	return port_write_quad(out, corner);
 }
 
-/* A point as a square of two triangles, its sides the point's size
-   (port_vertex_out's point_size: the vertex program's point size output,
-   else one pixel) and its centre the point's place, every corner the
-   point's vertex; the rasteriser's rules decide its pixels (a point one
-   pixel square gets the one pixel whose centre it holds). With point
-   sprites on (D3DRS_POINTSPRITEENABLE: the weather's points,
-   view_projection_and_weather.cpp, turn them on), stage 3's texture coordinates run
-   across the square from 0, 0 at its top left corner to 1, 1 at its
-   bottom right (and 0, 1 in the last two parts): the weather's pixel
-   program reads its texture on stage 3 alone for points
-   (weather_particles_set_shader: stage 3's mode the flat texture's, its texel times the
-   colour), so that stage is the sprite's. A size not above 0 or NaN
-   draws nothing. A size above the console's largest is drawn at the
-   largest, PORT_POINT_LARGEST: the weather's program gives a flake its size
-   over its distance, hundreds of pixels for one before the eye, and the
-   console draws no point wider than its point size word holds (511 eighths
-   of a pixel; public tests on the console's hardware read, for a point at
-   a pixel's centre, 63 by 63 pixels for every size a program writes from
-   62.5 up, and find the size the program's alone while the point scale
-   switch is on, as the game has it for every point it draws, whatever the
-   scale's factors: A, B and C, view_projection_and_weather.cpp, are not read here).
-   The same tests' pictures have, for a point at a whole pixel's corner,
-   one pixel for the size 1, the one before it, but 4 by 4 for 3 and 6 by
-   6 for 5: a pixel's centre right on the square's right or bottom edge is
-   the point's too when the point is larger than a pixel. Hence the step of
-   the rasteriser those two edges lie further out. */
+/* Writes a point as a square of two triangles into OUT and returns how many, 2 or 0.
+
+   The square's sides are the point's size, its center is the point's place, and every corner carries the
+   point's vertex. The rasterizer's rules decide its pixels: a point one pixel square gets the one pixel
+   whose center it holds.
+   - The size is port_vertex_out's point_size: the vertex program's point size output, else one pixel. A size
+     not above 0, or NaN, draws nothing.
+   - A size above the console's largest is drawn at the largest, PORT_POINT_LARGEST. The weather's program
+     gives a flake its size over its distance, hundreds of pixels for one before the eye. The console draws no
+     point wider than its point size word holds, 511 eighths of a pixel. Public tests on the console's hardware
+     read, for a point at a pixel's center, 63 by 63 pixels for every size a program writes from 62.5 up.
+   - The size is the program's alone, whatever the point scale's factors: A, B and C
+     (view_projection_and_weather.cpp) are not read here. The same tests find this while the point scale switch
+     is on, as the game has it for every point it draws.
+   - A pixel whose center lies right on the square's right or bottom edge is the point's too when the point is
+     larger than a pixel. Hence those two edges lie a step of the rasterizer further out. The tests' pictures
+     have, for a point at a whole pixel's corner, one pixel for the size 1, the one before it, but 4 by 4 for 3
+     and 6 by 6 for 5.
+   - With SPRITES set (D3DRS_POINTSPRITEENABLE, which the weather's points turn on in
+     view_projection_and_weather.cpp), stage 3's texture coordinates run across the square from 0, 0 at its top
+     left corner to 1, 1 at its bottom right, with 0, 1 in the last two parts. The weather's pixel program reads
+     its texture on stage 3 alone for points (weather_particles_set_shader: stage 3's mode is the flat
+     texture's, its texel times the color), so that stage is the sprite's. */
 #define PORT_POINT_LARGEST 63.875f
 static unsigned port_point_triangles(struct port_triangle *out, struct port_vertex_out const *point, int sprites)
 {
@@ -197,19 +206,22 @@ int port_primitive_culled(D3DPRIMITIVETYPE primitive)
 		primitive == D3DPT_QUADLIST || (int)primitive == PORT_PRIMITIVE_QUADSTRIP;
 }
 
-/* with D3DRS_TWOSIDEDLIGHTING on, a triangle seen from its back takes the
-   back's colours (outputs 7 and 8). The front is the side that turns the
-   way D3DRS_FRONTFACE names: 0x900 (the game's) clockwise, 0x901 the other
-   way. The turn is the cull's own, before any cut: a corner behind the eye
-   (w below 0) turns the window's area round once, so the cut's pieces have
-   the side the whole triangle has */
-static inline __attribute__((always_inline)) void port_triangle_side(struct port_triangle *out,
+/* Replace the color and specular color at all three corners of a
+   back-facing triangle with the back colors from outputs 7 and 8.
+   The caller enables this step when D3DRS_TWOSIDEDLIGHTING is on.
+   D3DRS_FRONTFACE selects the front face. The game uses 0x900 for
+   clockwise. The other setting, 0x901, selects counterclockwise.
+   Use the same signed area as the cull, but determine the face before
+   clipping. Each corner behind the eye (w below zero) reverses the sign
+   of the projected area. Correct for each reversal so the pieces after
+   clipping all use the colors of the original face. */
+static inline __attribute__((always_inline)) void port_triangle_back_colors(struct port_triangle *out,
 	struct port_vertex_out const *a, struct port_vertex_out const *b, struct port_vertex_out const *c)
 {
 	float const area = port_triangle_signed_double_area(a->x, a->y, b->x, b->y, c->x, c->y);
 	int const turned = (a->w < 0.0f) ^ (b->w < 0.0f) ^ (c->w < 0.0f);
 	int const clockwise = turned ? area < 0.0f : area > 0.0f;
-	if (clockwise == (D3D__RenderState[D3DRS_FRONTFACE] != 0x901))
+	if (clockwise == (D3D__RenderState[D3DRS_FRONTFACE] != D3DCULL_CCW))
 		return;
 	_mm_storeu_ps(out->color[0], _mm_loadu_ps(a->back[0]));
 	_mm_storeu_ps(out->specular[0], _mm_loadu_ps(a->back[1]));
@@ -224,7 +236,7 @@ static inline __attribute__((always_inline)) void port_assemble_one(struct port_
 {
 	port_triangle_of(out, a, b, c);
 	if (port_two_sided())
-		port_triangle_side(out, a, b, c);
+		port_triangle_back_colors(out, a, b, c);
 }
 
 unsigned port_assemble(D3DPRIMITIVETYPE primitive, struct port_vertex_out const *vertices, unsigned count,

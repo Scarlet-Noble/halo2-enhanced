@@ -6,10 +6,17 @@ port/link.py asks two questions about both Linux (ELF) and Windows (COFF) object
   references from the entry points and the root sections. lacking checks the missing names
   against missing_known.tsv.
 
-- Which definition wins when the game and the port both define a name? choose normally prefers the game's
-  definition. It keeps the port's if switching would expose another missing name or doubled_known.tsv
+- Which definition wins when the game and the port both define a name? choose always takes the game's
+  definition over a port placeholder. For other names it honors choices supplied by another link first.
+  Otherwise it takes the game's definition unless that exposes another missing name or doubled_known.tsv
   explicitly gives the name to the port. set_aside turns the unwanted definition into a reference in a
-  copy of the object.
+  copy of the object. The linker resolves port placeholders itself.
+
+The file also holds the readers of both object formats: the constants and records, elf_sections,
+read_elf_symbols, Elf and Coff. inside.py, past.py, saved_state.py, player_folder.py, port/linker/objects.py
+and several tests use them too, so some constants have no use here.
+
+Begin with Program and choose for the two questions, and with elf_pieces and coff_pieces for the formats.
 
 The search is conservative. It can count an entire table when only one entry is used, or follow a call
 that a condition always prevents. A reachable missing name therefore needs review.
@@ -32,7 +39,11 @@ REACHED, NOT_REACHED = "reached", "not reached"
 
 # the sections for startup, shutdown and thread-local data
 ROOT_SECTIONS = (".init_array", ".preinit_array", ".fini_array", ".ctors", ".dtors", ".init", ".fini", ".CRT$", ".tls")
-NEAR_RE = re.compile(rb"[\xe8\xe9]|\x0f[\x80-\x8f]")
+# x86 relative calls and jumps. The signed displacement follows the opcode.
+BRANCH_REL32 = re.compile(rb"[\xe8\xe9]|\x0f[\x80-\x8f]")
+BRANCH_REL8 = re.compile(rb"[\xeb\x70-\x7f]")
+DISPLACEMENT32 = struct.Struct("<i")
+DISPLACEMENT8 = struct.Struct("b")
 
 
 class Pieces:
@@ -60,17 +71,20 @@ class Pieces:
             self.names.setdefault((section, at), name)
 
     def near_calls(self, section, raw, covered):
-        """Possible calls and jumps to a piece's start in the same section, whose distance the compiler has filled in."""
+        """Add the possible calls and jumps to a piece's start in the same section, whose distance the compiler has filled in.
+        raw is the section's bytes. covered holds the offsets of the object's references. A four-byte distance at
+        one of them is skipped. A short jump to the section's first byte is skipped too."""
         starts = self.starts.get(section, ())
-        for m in NEAR_RE.finditer(raw):
+        for m in BRANCH_REL32.finditer(raw):
             at = m.end()
-            if at + 4 <= len(raw) and at not in covered:
-                to = at + 4 + struct.unpack_from("<i", raw, at)[0]
+            if at + DISPLACEMENT32.size <= len(raw) and at not in covered:
+                to = at + DISPLACEMENT32.size + DISPLACEMENT32.unpack_from(raw, at)[0]
                 if to in starts:
                     self.refs.append((section, at, None, section, to, True))
-        for m in re.finditer(rb"[\xeb\x70-\x7f]", raw):
-            if m.end() < len(raw):
-                to = m.end() + 1 + struct.unpack_from("b", raw, m.end())[0]
+        for m in BRANCH_REL8.finditer(raw):
+            at = m.end()
+            if at + DISPLACEMENT8.size <= len(raw):
+                to = at + DISPLACEMENT8.size + DISPLACEMENT8.unpack_from(raw, at)[0]
                 if to in starts and to:
                     self.refs.append((section, m.start(), None, section, to, True))
 
@@ -92,17 +106,27 @@ ELF_SYMBOL = struct.Struct("<IIIBBH")
 ELF_REL = struct.Struct("<II")
 ELF_RELA = struct.Struct("<IIi")
 
+# Kinds of a section. ELF_REFERENCES is a table of references whose addends lie in the referenced fields.
+# ELF_WITH_ADDED is one that holds the addends itself.
+ELF_PROGBITS, ELF_STRING_TABLE = 1, 3
 ELF_SYMBOLS, ELF_WITH_ADDED, ELF_DYNAMIC, ELF_NO_BYTES, ELF_REFERENCES = 2, 4, 6, 8, 9
 ELF_IN_PROGRAM, ELF_CODE, ELF_MERGE, ELF_STRINGS = 2, 4, 0x10, 0x20   # flags of a section
-ELF_WEAK = 2                                                         # symbol binding
+ELF_GLOBAL, ELF_WEAK = 1, 2                                             # symbol binding
+# Types of a symbol. ELF_SECTION and ELF_FILE mark the symbols that stand for a section and for the source file.
 STT_NOTYPE, STT_OBJECT, STT_FUNC, ELF_SECTION, ELF_FILE = 0, 1, 2, 3, 4
 ELF_DISTANCES = (2, 4)                                               # R_386_PC32 and R_386_PLT32
 
+# A Windows executable has a PE signature followed by the COFF file header.
+PE_HEADER_OFFSET = 0x3c
+PE_HEADER_POINTER = struct.Struct("<I")
+PE_SIGNATURE = b"PE\0\0"
+COFF_I386 = 0x14c
 COFF_HEADER = struct.Struct("<HHIIIHH")
 COFF_SECTION_HEADER = struct.Struct("<8sIIIIIIHHI")
 COFF_SYMBOL = struct.Struct("<8sIhHBB")
 COFF_REFERENCE = struct.Struct("<IIH")
 COFF_GROUP, COFF_CODE = 0x1000, 0x20                                  # flags of a section
+COFF_MANY_REFERENCES = 0x1000000        # another one: it has more references than its header can count
 COFF_EXTERNAL, COFF_STATIC, COFF_WEAK = 2, 3, 105                     # storage classes
 COFF_FUNCTION = 0x20                                                 # symbol type
 
@@ -161,7 +185,8 @@ class Elf:
                       if symbol.title else "" for symbol in self.symbols]
 
     def named_symbols(self):
-        """Pair names with symbols in table order. Object comparisons require a symbol table."""
+        """Pair names with symbols in table order. Raise StopIteration if the object has no symbol table,
+        because object comparisons require one."""
         if self.table is None:
             raise StopIteration
         return zip(self.names, self.symbols)
@@ -267,8 +292,14 @@ class Coff:
             i += 1 + more
 
     def references(self, section):
-        """Yield (offset, symbol index, relocation type) for the references in one COFF section."""
-        for i in range(section.reference_count):
+        """Yield (offset, symbol index, relocation type) for each reference in a COFF section.
+        If the count is too large for the section header, the first record holds the count.
+        The count includes that record. Skip it when yielding references."""
+        first, end = 0, section.reference_count
+        if section.flags & COFF_MANY_REFERENCES:
+            first = 1
+            end, _, _ = COFF_REFERENCE.unpack_from(self.data, section.references)
+        for i in range(first, end):
             yield COFF_REFERENCE.unpack_from(self.data, section.references + COFF_REFERENCE.size * i)
 
 
@@ -367,14 +398,21 @@ class Program:
                 # An offset into a table can lead to any entry, even when it lands on a symbol.
                 self.leads[here].update(section_pieces(target))
 
+    def find_definitions(self, name):
+        """List definitions in link order, strong ones before weak ones."""
+        return self.strong.get(name, []) + self.weak.get(name, [])
+
     def definition(self, name, taken=()):
         """Return the piece index for name. Prefer the object key in taken if it defines the name.
         Otherwise use the first strong definition, then the first weak one.
         None means undefined. () means defined with no piece to follow."""
-        found = self.strong.get(name, []) + self.weak.get(name, [])
+        found = self.find_definitions(name)
+        if not found:
+            return None
         if taken and name in taken:
             found = [f for f in found if f[0] == taken[name]] or found
-        return None if not found else () if found[0][1] is None else found[0][1]
+        _, piece = found[0]
+        return () if piece is None else piece
 
     def make_own(self, key, name):
         """An object's weak definition becomes its own: what asks for the name there comes to it, and nothing else does."""
@@ -386,11 +424,14 @@ class Program:
                 self.leads[here].add(piece)
 
     def doubles(self, game, port):
-        """{name: (the game object's key, the port object's, whether the port's is a placeholder)} for the names an object
-        of game and one of port both define (sets of keys): what choose asks for."""
+        """Return the names that both the game and the port define for choose.
+        game and port are sets of object keys. Each name maps to the game
+        object's key, the port object's key and a flag. The flag is true
+        when the selected port object has no strong definition of the name.
+        In that case choose treats its definition as a placeholder."""
         got = {}
         for name in set(self.strong) | set(self.weak):
-            found = self.strong.get(name, []) + self.weak.get(name, [])
+            found = self.find_definitions(name)
             if len(found) > 1:
                 ours, theirs = (next((k for k, _ in found if k in side), None) for side in (port, game))
                 if ours is not None and theirs is not None:
@@ -466,7 +507,7 @@ def choose(program, starts, doubles, missing, known, settled=None):
     known gives the side and reason from doubled_known.tsv. settled supplies choices from another link.
 
     A port placeholder always gives way to the game. Start with the port for the other names.
-    In name order, honour settled choices first, then explicit "port" rows. Otherwise try the game
+    In name order, honor settled choices first, then explicit "port" rows. Otherwise try the game
     and keep it if no additional name in missing becomes reachable from starts or the root sections.
 
     An empty state means the choice agrees with the list. Other states identify new or changed choices."""
@@ -501,8 +542,14 @@ def choose(program, starts, doubles, missing, known, settled=None):
     rows = []
     for name, (kept, why) in sorted(found.items()):
         side = known.get(name, (None, ""))[0]
-        state = "new" if side is None else "" if (side == GAME) == (kept == GAME) else \
-            "%s says \"%s\"" % (DOUBLED_FILE.rsplit("/", 1)[-1], side)
+        if side is None:
+            state = "new"
+        else:
+            expected = GAME if side == GAME else PORT
+            if kept == expected:
+                state = ""
+            else:
+                state = '%s says "%s"' % (DOUBLED_FILE.rsplit("/", 1)[-1], side)
         rows.append(Double(name, doubles[name][0], doubles[name][1], kept, why, state))
     return rows
 
@@ -510,7 +557,7 @@ def choose(program, starts, doubles, missing, known, settled=None):
 def set_aside(rows, copies, read, write, load, spell=lambda name: name):
     """The definition each row does not keep becomes a reference to the other one, in a copy of its object. copies:
     {key: the object the link would take}; read(path) gives its bytes and write(key, path, bytes) the new path; load
-    is inside.py's Elf or Coff. Returns {key: the new path}."""
+    is object_files.py's Elf or Coff. Returns {key: the new path}."""
     changes = collections.defaultdict(list)
     for r in rows:
         loser = r.port if r.kept == GAME else r.game

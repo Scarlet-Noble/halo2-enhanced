@@ -21,6 +21,9 @@ void port_draw_end(void);
    immediately or on a block of saved registers. */
 void port_vertex_end(void);
 
+/* A stream's PORT_STREAM_BUFFER is the address of its buffer's header. A smaller number than this cannot be one. */
+#define PORT_STREAM_HEADER_MIN 0x10000u
+
 /* the game's attribute entry (vertex_shader_build_inputs's output) */
 struct port_attribute_entry
 {
@@ -31,6 +34,8 @@ struct port_attribute_entry
 	int16_t unused;
 };
 
+/* The attribute table in use: PORT_VERTEX_REGISTERS entries, one for each vertex register in
+   order. port_inline_attributes sets it. NULL until the game gives a table. */
 extern struct port_attribute_entry const *port_attributes;
 
 /* an attribute's format word: its type and how many parts it has */
@@ -38,7 +43,7 @@ extern struct port_attribute_entry const *port_attributes;
 #define PORT_ATTRIBUTE_COUNT(format) (((format) >> 4) & 15)
 enum
 {
-	PORT_ATTRIBUTE_COLOR = 0,      /* a colour word: blue, green, red and alpha from its lowest byte */
+	PORT_ATTRIBUTE_COLOR = 0,      /* a color word: blue, green, red and alpha from its lowest byte */
 	PORT_ATTRIBUTE_SIGNED = 1,     /* shorts, each a fraction of 32767 */
 	PORT_ATTRIBUTE_FLOATS = 2,
 	PORT_ATTRIBUTE_BYTES = 4,      /* each a fraction of 255 */
@@ -53,8 +58,11 @@ static inline float port_packed_part(DWORD value, int shift, int bits)
 	return (float)part / (float)((1 << (bits - 1)) - 1);
 }
 
-/* Decodes one vertex attribute into a register. Missing parts keep their defaults
-   from (0, 0, 0, 1). Returns 0 for an unknown type.
+/* Decode one vertex attribute into a register. Return 1 for a known type
+   and 0 for an unknown type. Color and packed attributes each read a full
+   word regardless of count. Color supplies four parts and packed supplies
+   three. Other types read up to four parts as specified by count.
+   Missing parts keep their defaults from (0, 0, 0, 1).
    graphics_streams.c checks its planned vertex reader against this one. */
 static inline int port_attribute_read(DWORD type, DWORD count, BYTE const *p, float value[4])
 {
@@ -102,12 +110,13 @@ static inline int port_attribute_read(DWORD type, DWORD count, BYTE const *p, fl
 /* The next unread word in the push buffer (graphics_push.c). */
 extern DWORD *port_push_read;
 
-/* The game can mix push buffer commands with immediate calls. Run pending
-   commands before the next vertex data call or the end of the draw. */
+/* Run pending push buffer commands before a vertex data call or the end
+   of a draw. The game can mix these commands with immediate calls. */
 static inline void port_push_catch_up(void)
 {
 	struct port_device_words const *device = port_device_words();
-	/* (with the second thread at work the game has gone on to other words: these came in their turn) */
+	/* graphics_calls.c processes or queues earlier commands before it
+	   queues this call. The second thread must leave newer words alone. */
 	if (port_calls_away)
 		return;
 	if (device && PORT_LOAD(DWORD *, device->push) != port_push_read)

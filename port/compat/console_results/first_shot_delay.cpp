@@ -1,16 +1,17 @@
 // Check the delay before an actor's first shot. The console returns the difficulty factor in an SSE register
 // and rounds the adjusted delay in seconds before multiplying by the tick rate (port/compat/float_returns.txt).
 
-#include "../../../src/actor_firing_patterns.cpp"
+#include "../../../src/ai/actor_firing_patterns.cpp"
 #include <string.h>
 #include "check.h"
+#include "one_actor.h"
 
-s_record_pool *g_actors;
 s_random_globals *g_random_seeds;
 s_current_game *g_current_game;
 s_game_time_globals *g_game_time_globals;
 
-/* Each row fixes both ends of the random delay range at the same value and supplies its own difficulty factor. */
+/* Stand-ins for two functions of the game. The random draw gives the lower end of its range, which each row of
+   the test also uses as the upper end. The difficulty lookup gives port_factor, the factor of the current row. */
 static real port_factor;
 real random_real_between(dword *, char const *, long, real lower, real) { return lower; }
 real game_lookup_difficulty_modifier(short, short) { return port_factor; }
@@ -28,16 +29,13 @@ static void port_test(void)
 		{ 0x4159e320, 0x3f682a07, 370 },
 		{ 0x40c41ed7, 0x4003c015, 378 }
 	};
-	static s_actor_view actor;
 	static s_random_globals random;
 	static s_current_game game;
-	static s_record_pool actors;
 	static s_game_time_globals time;
 	int const rows = NUMBEROF(delays);
 	int wrong = 0;
 
-	actors.data = (byte *)&actor;
-	g_actors = &actors;
+	port_make_actor(NONE);
 	g_random_seeds = &random;
 	g_current_game = &game;
 	g_game_time_globals = &time;
@@ -50,7 +48,7 @@ static void port_test(void)
 		delay.initial_fire_delay_upper = delay.initial_fire_delay_lower;
 		memcpy(&port_factor, &delays[i].factor, sizeof(port_factor));
 		actor_start_initial_fire_delay(0, &delay);
-		wrong += actor.firing_state_ticks != delays[i].ticks;
+		wrong += port_actor.firing_state_ticks != delays[i].ticks;
 	}
 	printf("%d of %d delays otherwise than the console's\n", wrong, rows);
 	port_check(!wrong, "the ticks before an actor's first shot");

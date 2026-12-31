@@ -1,22 +1,50 @@
 # How a sound is mixed
 
-What is known of the console's sound hardware and what is the port's own choice, then a sound's way from its samples to
-the speakers.
+## One packet
+
+Follow [a shot or a scripted line](../README.md#how-it-works) in ADPCM, the game's packed sample format.
+
+1. [`c_adpcm_codec::get_packet`](../../../src/sound/sound_stream_codecs.cpp) points into a chunk in the
+   game's sound cache. [`submit`](../stream.c) queues that packet. The samples stay in the cache.
+2. [`render`](../mixer.c) asks each stream for its part of the next block. In [stream.c](../stream.c),
+   follow `sound_stream_mix` through `play_step` to `play_packets`. It calls `sound_mix_span` in
+   [mixer.c](../mixer.c) to read [the samples](../samples.c) at the voice's pitch.
+   Back in `play_step`, the filter and envelope shape the sound.
+3. [`sound_stream_route`](../routing.c) sends the result to the speakers, rooms or input buffers.
+   [`sound_bus_mix`](../bus.c) mixes the inputs, then the [rooms](#rooms), then their returns.
+4. Back in `render`, `quantize` rounds each speaker's sum to a signed 16-bit integer and clips
+   it at either limit. [`sound_output_write`](../output.c) takes the [finished frames](output.md).
+
+For example, send a sample of 16,000 to the front left alone at -6 dB. With no other change
+to its level, [`sound_level`](../routing.c) gives a gain of `10^(-600 / 2000)`.
+After rounding, the stereo frame is `(8019, 0)`.
+
+**To try mono in a fork**, average the speaker sums in `render` just after `sound_bus_mix`.
+Give each speaker that average before `quantize`. For two speakers use the left and right
+values in `mix->dry`. For six include `center_low` and `rear` too. This keeps the output format.
+A stereo pair of 12,000 and -2,000 becomes 5,000 on both sides.
 
 ## What the port knows and what it chose
 
 The mixer calls one playing sound a *voice*. A *bin* is a numbered destination
 for sound. A *send* gives a bin and the level at which a voice feeds it.
-A *room* adds the echoes of the player's surroundings.
+A *room* adds the echoes of the player's surroundings. A *return* carries
+the echo back to a speaker. An *input buffer* mixes the sounds sent to it
+and sends the result on through its own bins.
 
-There is no console recording here to compare with. The tests check the mix
-against the numbers the game gives the device. Where the game leaves a choice
-to the hardware, the port follows public descriptions when it can.
+Replaying the game's calls through the console library in an emulator
+gave the music's starting point, the radio equalizers' bandwidth, the
+early reflections, clipping at full scale, the units of voice headroom,
+[how a placed sound reaches each ear](#placed-sounds) and
+[how walls and the echo affect high tones](#rooms). The port uses its
+own short filters to come close to those measurements. A recording from
+the console's speakers would still help check the final mix.
 
 **From the game's numbers:** pitch, volume, every send's level, the low-pass, a
 source's highs behind a wall, a room's level, delays, decay and highs, the
-oscillator, the envelope, and the times at which the game is told that a sound is
-over. [The sound tests](../README.md#build-and-test) check each of them.
+radio's level and equalizers, the oscillator, the envelope, and the times at which
+the game is told that a sound is over. [The sound tests](../README.md#build-and-test)
+check each of them.
 
 **From public descriptions of the console's hardware:**
 
@@ -31,18 +59,17 @@ over. [The sound tests](../README.md#build-and-test) check each of them.
   tones, so the port **keeps what lies under 10 Hz**. Two sounds of nature in the
   game's data have most of their level under 20 Hz.
 
-It is not known what the console's analogue output did with the lowest tones, nor
+It is not known what the console's analog output did with the lowest tones, nor
 whether it cut a bin before the bins were added up. The port cuts once, at the end.
 
 **The port's own choices,** where neither the game nor a public description says
 what the hardware did:
 
-- how a [placed sound](#placed-sounds) is shared between the front and rear
-  speakers, how those shares are combined on two speakers, and how much of the
-  centre and a room's rear returns each speaker gets;
+- how much of the center and a room's rear returns each speaker gets;
 - that a level the game moves glides to its new value, and for how long;
-- the shape of a room's echo: how many returns there are and where they fall (the
-  game's numbers set its level, delays, decay and highs);
+- how a room spreads a click in time and builds the late echo from delay lines;
+- the curve that distorts [speech by radio](#speech-by-radio), and with it how rough
+  and how loud such a line is;
 - the oscillators' wave, the straight rise and fall of the envelope, and the
   peaking filter;
 - the straight line between two samples of a sound played at another rate;
@@ -51,133 +78,314 @@ what the hardware did:
 ## Samples and pitch
 
 - Whole samples are 8 bits unsigned or 16 bits signed, in one or two channels.
-- The game's compressed form is blocks of 64 frames in 36 bytes a channel
-  (`samples.c`): a first sample of 16 bits, a step index, and 63 steps of four
-  bits, the low half first, the channels in turn by four bytes
+- The game's compressed form (ADPCM) uses 36 bytes per channel for 64 frames
+  (`samples.c`). Each channel has a four-byte header with a 16-bit first
+  sample, a one-byte step index and one unused byte. The next 32 bytes per
+  channel hold 63 four-bit steps, low half first. The last high half is unused.
+  The channels take turns every four bytes
   ([public description of the steps](https://www.cs.columbia.edu/~hgs/audio/dvi/IMA_ADPCM.pdf#page=31),
   section 6.2).
 - A pitch counts from the mixer's 48,000 frames a second and not from the sound's
-  own rate: `48000 * 2^(pitch / 4096)`. The game's writer starts from -501 for a
-  sound of 44,100, -4597 for 22,050 and -2396 for 32,000
-  ([its limits](../../../src/sound_driver_channel_properties.cpp)). A sound the game gives no pitch
-  plays at its own rate.
+  own rate. The playback rate is `48000 * 2^(pitch / 4096)` frames a second.
+  [The game](../../../src/sound/sound_driver_channel_properties.cpp) starts from
+  -501 for a sound recorded at 44,100 frames a second, -4597 for 22,050 and
+  -2396 for 32,000. A sound the game gives no pitch plays at its own rate.
 - Between two samples the mixer draws a straight line, also over the edge of a loop
   or of two packets.
+- Some of the game's recordings begin in the middle of a wave, so such a sound
+  starts with a click. Others lie off the middle as a whole, and so does the mix
+  while several of them play. The port plays both as they are.
 
 ## Levels and the way to the speakers
 
+[`sound_driver_channel_update`](../../../src/sound/sound_driver_channel_properties.cpp) sets
+the stream's volume, pitch and routes. The [music level](music.md#music-volume) already
+contributes to the gain of a music track by then.
+
 The game writes a level in hundredths of a decibel, `2000 * log10(gain)`
-([conversion](../../../src/sound_driver_voices_and_fades.cpp)). At -6400 and below it is silence, at
-0 full level. A voice's own level, each send's and each bin's headroom multiply;
-the sums are floating point and become 16 bits once, at the end.
+([conversion](../../../src/sound/sound_driver_voices_and_fades.cpp)). At -6400 and below it is silence, at
+0 full level. A buffer or stream loses its headroom in the same units
+before the mixer converts the volume to a gain. A sound with no position
+or input starts with 600 (6 dB) of headroom. The game sets it to zero.
+A bin has its own headroom in bits. The mixer multiplies the gains of
+the voice, the send and the bin. It adds the samples in floating point
+and converts the sums to 16 bits at the end.
 
 | Bin | On two speakers |
 | --- | --- |
-| 0 or 6, 1 or 7: front left, front right | that side, 1 |
-| 2: centre | 0.7071 to each side |
+| 0 or 6, 1 or 7: front left, front right | that side, 1; for a sound that has a rear bin too, see [Placed sounds](#placed-sounds) |
+| 2: center | 0.7071 to each side |
 | 3: low frequency | 1/2 to each side |
 | 4 or 8, 5 or 9: rear left, rear right | that side, 0.7071; for a sound that has a front bin too, see [Placed sounds](#placed-sounds) |
 | 10: the rooms' send | nothing by itself |
+| 13: speech by radio | the input routes the speech to the speakers after [distortion](#speech-by-radio) |
 | 14: the curves the game plays into itself | 1/2 to each side |
-| 11 to 13, 15 to 30 | what the inputs assigned to that bin make of it |
+| 11, 12, 15 to 30 | what the inputs assigned to that bin make of it |
 | 31 | the voice a stream is given to, with that voice's level, place and room |
 
-A mono sound goes to every bin in its list. A stereo sound sends its left and
+A voice's list holds up to eight sends (`sound_set_bins` in `common.c`).
+A mono sound goes to every bin in the list. A stereo sound sends its left and
 right channels alternately, in the list's order. An empty list gives silence.
-With no list, a stream goes to its assigned input buffer if it has one.
+With a null list, a stream goes to its assigned input buffer if it has one.
 Otherwise the sound goes to the front pair.
 
 **Gliding.** The game moves its levels and places once a frame. A step there would
 be heard as a click, or as a rattle while something moves, so each path to a
-speaker changes level in a straight line. The glide normally lasts as long as
-the interval since the voice's last move. At a steady pace it ends as the next
-move begins. After more than three game frames at rest, or more than half a
-second, the glide takes one game frame. The limits are 256 output frames at
-least and half a second at most. A sound that starts, or starts again,
-has its own level from its first frame. Another player's voice does the same. Its
-list in a map names four of five speakers and leaves the quietest out, so a speaker
-goes and another comes as the listener turns; each keeps its place in the talker's
-own list, silent while the game leaves it out, and falls and rises in a line too.
+speaker changes level in a straight line. The glide normally lasts as long as the
+interval since the voice's last move. At a steady pace it ends as the next move
+begins. After more than three game frames at rest, or more than half a second, the
+glide takes one game frame. The limits are 256 output frames at least and half a
+second at most. A sound that starts, or starts again, has its own level from its
+first frame, even if the previous sound is still dying away in the same input
+buffer (bin 31).
+
+For [another player's voice](voices.md) nearby, the game names four of five
+speakers and leaves out the quietest. Which speaker it leaves out changes as
+the listener turns. `voice_source.c` keeps each speaker in the same place in
+the talker's list. Its level glides down to zero when the game leaves it out
+and back up when the game includes it again.
 
 ## Placed sounds
 
-Only a voice made for it is placed ([the game's set-up](../../../src/sound_driver_voices_and_fades.cpp)).
-The game keeps each player's listener itself and gives every place as seen by the
-player who hears the sound, so the device's listener never moves. The game also
+The mixer places a sound by its position only when the buffer has the flag
+`DSBCAPS_CTRL3D` ([the game's set-up](../../../src/sound/sound_driver_voices_and_fades.cpp)).
+The game keeps track of each player's position and direction. It gives the
+device the sound's position relative to the player who hears it, so the
+device's listener never moves. The game also
 works out how a sound falls off with distance, its cone and its Doppler shift, and
-gives them as levels and pitches. It sets the device's own distance and Doppler
-rules so that they do nothing.
+gives them as levels and pitches. At startup the game calls `DirectSoundUseLightHRTF4Channel`.
+Sounds without a place keep their own speaker levels and skip the ear filters.
 
-With `p` the sound's direction along the listener's right and `q` along its front,
-the left and right shares are `sqrt((1 - p) / 2)` and `sqrt((1 + p) / 2)`, the front
-and rear shares `sqrt((1 + q) / 2)` and `sqrt((1 - q) / 2)`. The four products
-squared add up to one, so a sound has the same power wherever it is.
+**Direction.** [The mixer](../routing.c) measures how far the sound lies to the
+listener's right and how far ahead. These two distances give the angle. A sound
+to your right is still at 90° if it rises above you. A sound directly overhead,
+underfoot or at your position uses the angle straight ahead. The full distance,
+including height, still counts for the level.
 
-**On two speakers** the front and the rear share of a side come out of one speaker.
-Added up as they are they would be up to 1.21 times the sound's level, since both
-carry the same samples. The port takes the root of their squares added up, which
-leaves a side its left or right share: a placed sound is as loud on two speakers
-wherever it stands, and never louder than the game's number. The same goes for a
-sound of one channel that the game shares among the speakers itself, and for
-another player's voice in a map; a side of it that has only a rear bin keeps that
-bin's level. Two of the game's own rules agree with it: it counts a sound at four
-speakers as the root of their squares ([its levels](../../../src/sound_driver_channel_properties.cpp)),
-and on two speakers its own sends move a sound from behind to the front as loud as
-it is ([its sends](../../../src/sound_stream_codecs.cpp)).
+**On two or six speakers** each ear gets the full level after distance loss.
+Straight ahead, low tones reach each ear at the same level as in a sound
+without a place. The ear filters soften the middle and high tones.
+A sound on your right reaches your right ear first. It takes a little longer
+to travel around your head to your left ear. Each ear hears a different mix of
+low, middle and high tones. On stereo a sound directly behind you reaches
+both ears at once, with more bass and less treble than the same sound ahead.
 
-**The centre** goes to each side at 0.7071. The game has separate centre levels
-for stereo and surround. When the game sends another player's voice evenly to
-the speakers, it gives the front pair and the centre the same sound at full
+The reference for every row is the same sound without a place. Each group
+of three numbers gives the difference in dB for 0.2–1, 1–4 and 4–12 kHz,
+in that order. The last column counts samples at 48,000 per second.
+
+| Angle from ahead | Near ear (dB) | Far ear (dB) | Far ear delay |
+| ---: | --- | --- | ---: |
+| 0° | 0.0, −2.4, −3.0 | 0.0, −2.4, −3.0 | 0 |
+| 30° | −1.1, −1.0, −0.8 | +5.2, +0.5, −5.8 | 12 |
+| 60° | −1.3, +0.3, +0.1 | +7.6, 0.0, −8.9 | 22 |
+| 90° | −4.1, −2.6, +0.2 | +6.3, +3.1, −10.6 | 30 |
+| 120° | −1.0, −0.1, +1.9 | +7.5, −0.5, −8.6 | 22 |
+| 150° | +5.6, +4.5, −2.5 | +5.2, +1.3, −6.1 | 13 |
+| 180° | +5.2, +3.1, −5.4 | +5.2, +3.1, −5.4 | 0 |
+
+[The ear filters](../ears.c) take the nearest three-degree step and interpolate
+the weights and travel time between rows. At rest the delay is rounded to a
+whole sample. The four weights multiply the current sample and three sums
+of earlier samples, 1–3, 4–8 and every second sample from 10 to 18 back.
+These weights approximate the measured band powers. The measurements alone
+cannot tell us the exact waveform.
+
+[The test](../test_positions.py) plays the same noise in each band through
+the mixer with and without a place. At each three-degree step the level in
+each ear must be within 0.7 dB of the table, interpolating in dB between rows.
+On six speakers it adds the power of the two corners on each side. Across
+all directions and bands together it checks the total to within 0.2 dB.
+
+As the sound moves, the weights and delays glide to their new values over
+256 frames. A delay partway between samples takes a little of each. Another
+move during a glide starts where the last frame left off. The room still
+hears the whole sound before it reaches the ears.
+
+**On six speakers** both pairs use the ear filters for the same angle.
+Mirror a sound behind you to the front on its own side. A sound 120° to
+your right uses the filters for 60° to the right. The original angle
+determines the rear pair's share of the power. It rises in a straight line
+from zero at 45° to all at 135°. The front pair takes the rest.
+
+Inside half a meter, replace that rear share with
+`((share − 0.5) × meters + 1) / 2`. Measure horizontally, at 3.048 meters
+per world unit. The gain of each pair is the square root of its share.
+A footstep directly below you reaches both pairs at −3.0 dB each. At
+0.49 m straight behind you the rear gets −2.1 dB and the front −4.2 dB.
+At exactly 0.5 m the rear takes all of it. The jump is in the console
+measurements. The center and low speakers get none of these four sends.
+
+**Combining bins on stereo.** Both corner bins on a side carry the same
+filtered samples. The mixer combines their levels as the square root of the
+sum of their squares. Together they give the full filtered level. The rule holds for
+mono sounds the game routes itself, including other players' voices. With a
+front bin on one side, a lone rear bin on the other keeps its level.
+See [the game's levels](../../../src/sound/sound_driver_channel_properties.cpp)
+and [its sends](../../../src/sound/sound_stream_codecs.cpp).
+
+**The center bin** goes to each side at 0.7071. The game has separate center
+levels for stereo and surround. For a source with speaker mode `_sound_speakers_center`
+(which uses the center and low-frequency bins on surround), `add_source_mixbins` in
+`sound_stream_codecs.cpp` sends half the gain to each front speaker on stereo (when four
+slots remain), bypassing the center bin. When the game sends another player's voice evenly to
+the speakers, it gives the front pair and the center the same sound at full
 level. On two speakers each side then gets 1 + 0.7071 times that level.
 
 ## Filters, oscillators and envelopes
 
 **The low-pass** is the loop of two integrators that the game's two numbers belong
-to ([their writers](../../../src/sound_filter_coefficients.cpp),
+to ([their writers](../../../src/sound/sound_filter_coefficients.cpp),
 [public description](https://ccrma.stanford.edu/~jos/svf/)): `band += step * (x -
 low - damping * band)`, then `low += step * band`. The step is `2 * sin(pi * corner /
 rate)`, written as a logarithm of 4,096 steps an octave, and the damping is the
 resonance's inverse. At the game's highest corner, 8,000 Hz, the step is 1.
-With no resonance every sample then comes out as it went in. The game sets
-this corner on every placed voice, so
-most sounds pass untouched. The other form is a
+With no resonance every sample then comes out as it went in. The default
+cutoff for placed voices is 8,000 Hz. The game can change it with the mix
+(`sound_driver_voices_and_fades.cpp`). The other form is a
 [peaking filter](https://www.w3.org/TR/audio-eq-cookbook/), and a sound of one
 channel can have both. A filter works after the resampling and before the sends.
 
-**The oscillators** run at 1,500 steps a second. Each unit of depth on the first
-moves the pitch by up to 32 of the 4,096 pitch steps in an octave. On the second,
-a depth of 16 moves the filter's corner by an octave or the level by a decibel.
+**The oscillators** run at 1,500 steps a second. On number 0 a depth of 16 moves the
+filter's corner by an octave or the level by a decibel. On number 1 each unit of
+depth moves the pitch by up to 32 of the 4,096 pitch steps in an octave.
 
 **The envelope** counts 93.75 steps a second, 512 frames each: a rise at the start,
 and a fall after the game lets go of a sound.
 
-The game sets the [oscillators](../../../src/sound_driver_channels.cpp) and
-the [envelope](../../../src/sound_stream_codecs.cpp). The mixer applies both
+The game sets the [oscillators](../../../src/sound/sound_driver_channels.cpp) and
+the [envelope](../../../src/sound/sound_stream_codecs.cpp). The mixer applies both
 in `modulation.c`.
+
+## Speech by radio
+
+The scripts of ten levels play some lines by radio. The game sends them through a low-pass at 1,200 Hz to
+bin 13. There one of the console's effect programs distorted the sound. The game sets
+[seven values](../../../src/sound/sound_transmission_and_effects.cpp) for the effect. One sets the level.
+The other six set the center frequency, gain and quality of each of two equalizers, one before the
+distortion and one after it.
+The lower the quality Q, the wider the band. Both radio equalizers use
+`sin(angle) × sinh(1 / (2 Q))` for the width, where the angle is the center frequency
+in radians per sample. At Q = 0.5 the factor multiplying the sine is 1.175.
+A voice's own peaking filter uses `sin(angle) / (2 Q)`.
+
+For radio speech the game sets the level to 0.25 or 0.2.
+It cuts 30 dB around 120 Hz before distortion and 30 dB around 80 Hz afterwards. The input that reads the
+bin plays to all six speaker bins at full level.
+
+`distortion.c` uses these numbers. What the console's program did to the wave between the two equalizers is not known.
+The port makes `x / sqrt(abs(x) + 1/256)` of each sample `x`, where 1 is full scale. That gives the speech overtones
+above the low-pass and leaves a line about as loud by radio as without. The 1/256 is the port's own choice. It keeps
+the gain at 16 or less: without it the gain would grow without end toward silence, and the least noise in a pause
+would be heard. Wherever the wave crosses zero, the curve makes a steep edge of it. That is the rasp of the line and no
+click of the mixer.
 
 ## Rooms
 
-The game programs two rooms, for the place the player is in and the one before it,
-and fades between them ([its writer](../../../src/sound_driver_channels.cpp)). A sound reaches
-them through bin 10, a placed one whole, whichever way the listener looks. Each room
-comes back through four returns, two in front and two behind, whose levels the game
-sets.
+[`sound_listener_update_environments`](../../../src/sound/sound_looping_paths.cpp) finds up to two rooms
+near the first player's camera. [The driver](../../../src/sound/sound_driver_channels.cpp) sets their levels
+as they fade in and out. A placed sound feeds bin 10 at the same level whichever way the listener looks.
+Each room has four returns, two in front and two behind.
 
-**What stands between.** The game gives each placed voice how much of it is blocked
-directly and through a wall. The highs are taken down by that much and the lows by
-a part of it, with a low-pass whose level at 5,000 Hz is the one asked for. A direct
-block leaves the room's answer whole.
+**What stands between.** The game gives each placed voice two losses
+(`environment.c`). *Obstruction* reduces the highs on the direct path to
+the speakers alone. *Occlusion* reduces the highs on both the direct path
+and the path to the rooms. It reduces the lows on both paths by a quarter
+as many decibels. At 48,000 samples per second the one-pole low-pass
+mixes each input sample with the previous output. The proportion gives
+the requested loss at 5 kHz. With the lows unchanged, a 9 dB loss there
+gives 15.4 dB of loss at 12 kHz. The filter
+[glides](#levels-and-the-way-to-the-speakers) to its new setting to avoid
+a click when the sound comes out into the open.
 
-**The echo** (`reverb.c`) is a network of eight delay lines whose ends are mixed and
-fed back ([public description](https://www.dsprelated.com/freebooks/pasp/FDN_Reverberation.html)).
-In front of them four short all-passes make one click a train of dozens, so a
-footstep never comes back as a second footstep. The early reflections are four such
-trains for each speaker. The game counts the delay before the late echo from
-the first early reflection. It sets the echo's level and the time it takes to
-fall by 60 dB. For the high frequencies it also sets a reference frequency and
-a ratio to multiply the decay time by. The four returns have different echoes.
+**The echo** runs at 24,000 samples a second on the console. In
+[reverb.c](../reverb.c) the port keeps the mixer at 48,000 and filters
+the room's input at 12 kHz. Two paths of three all-pass filters each
+line up at low frequencies and cancel at high frequencies. The second
+path arrives one sample later. The coefficients minimize the largest
+phase difference below 11.5 kHz, giving over 60 dB of attenuation above
+12.5 kHz. The direct sound keeps its full bandwidth.
+
+The game sets the delay to the first reflection, then the time from
+there to the late echo. All four returns carry the first reflection
+and four more at 6.7%, 10.5%, 17.4% and 24.0% of that interval. Their
+levels are 0.52, 0.57, 0.54 and 0.60 times the first reflection's level.
+With diffusion, four short all-pass filters spread a click into many
+small returns before it reaches either part of the echo.
+
+**The late echo** comes from eight delay lines whose ends are mixed and
+fed back ([how this works](https://www.dsprelated.com/freebooks/pasp/FDN_Reverberation.html)).
+Each speaker takes a different mix. The game sets the time for the level
+to fall by 60 dB. At the reference frequency it multiplies that time
+by a ratio. Values above 1 count as 1, so high tones fade at least as
+fast as low tones. The one-pole filter on each trip through a line runs
+at 24,000 samples per second. The mixer keeps separate histories for even
+and odd frames, so each filter looks back two mixer frames. In a room
+with 1.5 seconds of decay at low frequencies and 1.2 seconds at 5 kHz,
+the [test click](../test_numbers.py) takes about 0.95 seconds to fade at 9 kHz.
+
 A room at -64 dB or less is emptied at once. Reloading the effects empties both.
 
-The console ran a program of the game's file for this. The port keeps that file's
-state, which the game reads and writes, but does not run the program: the echo is
-the port's own.
+**To hear just the direct sound in a fork**, skip the call to [`sound_room_mix`](../reverb.c)
+in [`sound_bus_mix`](../bus.c). Leave both calls to `render_buses` in place. That removes
+the two rooms' echo while keeping the inputs that play placed sounds and radio speech.
+
+## What the mix costs
+
+With 25 voices in a fight, the mixer used about 9 million instructions per
+picture on 64-bit ARM. This counts the work from reading the samples to
+rounding the speaker sums, excluding the delay and filter at each ear.
+The count assumes a new block at every change to a sound, so it can run high.
+The table groups the instructions by source line.
+
+| Part | Share |
+| --- | --- |
+| each sound's gains and routes, and the inputs that sounds play into (`routing.c`, `bus.c`) | 24 % |
+| the packed samples (`samples.c`) | 17 % |
+| adding each sound to the speakers, the inputs and the rooms (`sums.c`) | 17 % |
+| sounds of another rate or pitch (`sound_mix_span` in `mixer.c`) | 17 % |
+| the rooms' echo (`reverb.c`) | 10 % |
+| what stands between (`environment.c`) | 7 % |
+| filters, packets, the game's calls, the cut to 16 bits | 9 % |
+
+With an output open, the mixer renders at most 256 frames per block.
+**Every block, however short, costs each audible voice a fresh calculation
+of its gains.** A call that mixes ends a block. In such a fight the game makes
+some 70 calls a picture, in bursts of a few milliseconds, and more than half
+ask a stream's status, set what is set already, or give a deferred position.
+So the device limits which calls mix:
+
+- One that starts, stops or feeds a sound mixes everything that is due (`sound_lock_and_mix`).
+- Calls such as setting the pitch or asking for a buffer's status mix when at least
+  32 frames are due or a flush is due (`sound_lock_and_mix_if_step_due`).
+- A call that sets the volume, filter or envelope takes the lock first
+  (`sound_lock_without_mixing`). Only a change calls `sound_mix_if_step_due`.
+  A deferred position waits for `CommitDeferredSettings`.
+- A stream's status mixes if a packet or a flush may have ended. With an
+  oscillator varying the pitch of a playing packet, it always mixes
+  (`may_have_ended` in `stream.c`).
+
+**One busy second.** In [the test with 48 voices](../busy_test.c), a 10 ms
+tick brings 480 frames, in blocks of 256 and 224. Of 388 device blocks, 111
+are shorter than 32 frames. They come from the work call stopping for packet
+callbacks and pitch steps, and from the last few frames before a commit.
+Run `python3 port/sound/test.py --only "the same samples"` and look for
+`BLOCKS` in `build/port/sound/test.log` for the counts by caller.
+
+A voice can take several reads per block. The resampler fills its input
+across loop ends and reads through changes of level and cutoff while the
+pitch holds and the packet lasts. That saves setting up the fractional
+position again. A loop at the game's silent level needs only its cursor
+until it first sounds, provided it has no filter or wall loss to remember.
+
+The filter and envelope still take their original steps. The mixer checks
+each stage of each channel at the end of a block. It adds the absolute values
+stored in each stage and stops the filter when no sum exceeds a millionth
+of a 16-bit sample step (`filter.c`). Changing block ends can change the last
+bit of a sample: in seven minutes from four levels, 18 samples of 43 million
+differed, each by one such step.
+
+**The sums.** A placed sound goes to four corners with a gain each. On two speakers all four go into one sum, and one pass
+over the samples adds them. On six, the front pair and the rear pair have a sum each, and a pass adds only corners of one
+pair that follow each other in the voice's list. The two sides of a frame go through a pass side by side (`add_corners` in
+`routing.c`). `same_samples_test.c` holds it to the same bits as one gain after the other.

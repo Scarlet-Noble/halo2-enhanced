@@ -23,9 +23,9 @@
 
 /* The devices that a search met and the game does not have. A device is known by
    its number and its node's inode: the kernel gives the number of an unplugged
-   device to the next one, and makes the node anew. A search drops those it no
-   longer met, so the list is never longer than the folder. The backend's thread
-   alone uses it. */
+   device to the next one and creates a new node. At the end of each search,
+   the list drops devices the search did not find. It then has at most one
+   record per folder entry. Only the backend's thread uses it. */
 enum port_evdev_met_state
 {
 	PORT_EVDEV_NO_GAMEPAD,  /* it was opened, and needs no other look */
@@ -38,7 +38,7 @@ struct port_evdev_met
 	ino_t node;
 	enum port_evdev_met_state state;
 	long long since;        /* when it was met first (milliseconds) */
-	int now;                /* the search that runs has met it */
+	int seen;               /* found in the current search */
 };
 static struct port_evdev_met *port_evdev_met;
 static int port_evdev_met_count;
@@ -53,8 +53,9 @@ static struct port_evdev_met *port_evdev_find_met(const struct stat *status)
 	return NULL;
 }
 
-/* whether a device needs no look: it is plugged in, or known to be no
-   gamepad */
+/* Returns 1 if a device needs no look: the backend has it already, or it is
+   known to be no gamepad. Also marks a device on the list as met by this
+   search, so that port_evdev_drop_unmet keeps it */
 static int port_evdev_known(const struct stat *status)
 {
 	struct port_evdev_met *met;
@@ -68,7 +69,7 @@ static int port_evdev_known(const struct stat *status)
 		return 1;
 	met = port_evdev_find_met(status);
 	if (met)
-		met->now = 1;
+		met->seen = 1;
 	return met && met->state == PORT_EVDEV_NO_GAMEPAD;
 }
 
@@ -94,30 +95,34 @@ static struct port_evdev_met *port_evdev_note_met(const struct stat *status, enu
 		met->since = port_monotonic_ms();
 	}
 	met->state = state;
-	met->now = 1;
+	met->seen = 1;
 	return met;
 }
 
-/* before a search, and after it */
+/* port_evdev_begin_met runs before a search and marks every device on the
+   list as not met yet. port_evdev_drop_unmet runs after it and removes the
+   devices that the search did not meet */
 static void port_evdev_begin_met(void)
 {
 	int i;
 	for (i = 0; i < port_evdev_met_count; i++)
-		port_evdev_met[i].now = 0;
+		port_evdev_met[i].seen = 0;
 }
 
 static void port_evdev_drop_unmet(void)
 {
 	int i, kept = 0;
 	for (i = 0; i < port_evdev_met_count; i++)
-		if (port_evdev_met[i].now)
+		if (port_evdev_met[i].seen)
 			port_evdev_met[kept++] = port_evdev_met[i];
 	port_evdev_met_count = kept;
 }
 
-/* The gamepads and joysticks met that number their buttons in a way of their own
-   and have no line, so that nobody can say which button is which: each model
-   once. The backend's thread alone uses the list */
+/* Remember up to eight models of gamepad or joystick whose button layout we
+   cannot identify from a controller mapping or the kernel's button codes.
+   Each must have nonzero vendor and product IDs and both ABS_X and ABS_Y.
+   Keep one entry per model across searches. Only the backend's thread
+   uses this list. */
 static struct { unsigned int ids; int told; } port_evdev_unknown[8];
 static int port_evdev_unknown_count;
 
@@ -132,19 +137,22 @@ static void port_evdev_note_unknown(const struct port_evdev_description *descrip
 		port_evdev_unknown[port_evdev_unknown_count++].ids = description->ids;
 }
 
-/* whether a gamepad is plugged in. SHOWN: one that a program shows */
-static int port_evdev_any(int shown)
+/* Is any gamepad attached? With only_virtual set, count only devices
+   created by another program. */
+static int port_evdev_any(int only_virtual)
 {
 	int i, any = 0;
 	pthread_mutex_lock(&port_evdev_lock);
 	for (i = 0; i < PORT_EVDEV_MAX; i++)
-		any |= port_evdev_pads[i].fd >= 0 && (!shown || port_evdev_pads[i].is_virtual);
+		any |= port_evdev_pads[i].fd >= 0 && (!only_virtual || port_evdev_pads[i].is_virtual);
 	pthread_mutex_unlock(&port_evdev_lock);
 	return any;
 }
 
-/* says once of each why the game does not have it, after a whole search and
-   while no gamepad is plugged in, even one that waits: a wheel may always be there */
+/* Warn once about each model with an unknown button layout. Wait until
+   a search finishes with no attached gamepad, even one waiting for a port.
+   A wheel may always be present. The list retains models from earlier
+   searches, so a device may already be unplugged when the warning appears. */
 static void port_evdev_tell_unknown(void)
 {
 	const int playing = port_evdev_any(0);
@@ -162,7 +170,7 @@ static void port_evdev_tell_unknown(void)
 	}
 }
 
-static int port_evdev_entry(const struct dirent *entry)
+static int port_evdev_is_event_entry(const struct dirent *entry)
 {
 	return strncmp(entry->d_name, "event", 5) == 0;
 }
@@ -226,11 +234,14 @@ static int port_evdev_has_controls(const struct port_evdev_controls *pad)
 		port_evdev_has_axis(pad, ABS_HAT0X) || port_evdev_has_key(pad, BTN_DPAD_UP));
 }
 
-/* whether an open event device is a gamepad: it reports BTN_A and a stick or
-   a direction pad, has a line or is half a gamepad, and SDL's device lists do not leave it out.
-   The motion sensor and the touch pad of a gamepad are devices of their own with
-   the gamepad's numbers, so its line fits them too: they have none of a
-   gamepad's buttons */
+/* Returns 1 if the open device qualifies as a gamepad. The device must
+   supply its identity, pass SDL's device lists and report at least one
+   joystick or gamepad button. It must also have a mapping, be half a
+   gamepad or report BTN_A and a stick or direction pad.
+
+   The button test rules out a gamepad's motion sensor and touch pad.
+   Each is a separate device with the gamepad's numbers, so its mapping
+   fits them too. Neither reports gamepad buttons. */
 static int port_evdev_is_gamepad(int fd)
 {
 	struct port_evdev_description description;
@@ -280,16 +291,16 @@ static int port_evdev_is_virtual(const char *folder, const char *entry)
 	return strstr(target, "/devices/virtual/input/") != NULL;
 }
 
-/* one entry of the devices' folder, plugged in when it is a gamepad. PROGRAMS:
-   only one that a program made counts now, else only the others */
-static void port_evdev_try(const char *folder, const char *entry, int programs)
+/* Try to attach the gamepad at this directory entry. If want_virtual is 1,
+   consider only virtual devices. If it is 0, consider only other devices. */
+static void port_evdev_try(const char *folder, const char *entry, int want_virtual)
 {
 	char path[1024];
 	struct stat status;
 	int fd;
 	if (snprintf(path, sizeof(path), "%s/%s", folder, entry) >= (int)sizeof(path) || stat(path, &status) != 0 || !S_ISCHR(status.st_mode))
 		return;
-	if (port_evdev_known(&status) || port_evdev_is_virtual(folder, entry) != programs)
+	if (port_evdev_known(&status) || port_evdev_is_virtual(folder, entry) != want_virtual)
 		return;
 	/* for writing too where the user may, for rumble; reading is all the rest
 	   needs */
@@ -304,31 +315,36 @@ static void port_evdev_try(const char *folder, const char *entry, int programs)
 	}
 	if (!port_evdev_is_gamepad(fd))
 		port_evdev_note_met(&status, PORT_EVDEV_NO_GAMEPAD);
-	else if (port_evdev_add(fd, status.st_rdev, programs) != -1)
+	else if (port_evdev_add(fd, status.st_rdev, want_virtual) != -1)
 		return; /* the pad has the stream now */
 	close(fd);
 }
 
-/* looks for gamepads not yet attached, the programs' own last, and by their
+/* Return the input folder to watch and search for gamepads. */
+const char *port_evdev_folder(void)
+{
+	const char *folder = port_setting("HALO2_PORT_INPUT_DIR");
+	return folder ? folder : "/dev/input";
+}
+
+/* looks for gamepads not yet attached, virtual devices last, and by their
    numbers (event2 before event10): the folder itself lists the newest
    first, which would give the first port to the pad plugged in last */
 void port_evdev_search(void)
 {
-	const char *folder = port_setting("HALO2_PORT_INPUT_DIR");
+	const char *folder = port_evdev_folder();
 	const char *enabled = port_setting("HALO2_PORT_GAMEPADS");
 	struct dirent **entries;
-	int count, i, programs;
+	int count, i, want_virtual;
 	if (enabled && enabled[0] == '0')
 		return;
-	if (!folder || !*folder)
-		folder = "/dev/input";
-	count = scandir(folder, &entries, port_evdev_entry, versionsort);
+	count = scandir(folder, &entries, port_evdev_is_event_entry, versionsort);
 	if (count < 0)
 		return;
 	port_evdev_begin_met();
-	for (programs = 0; programs < 2; programs++)
+	for (want_virtual = 0; want_virtual < 2; want_virtual++)
 		for (i = 0; i < count; i++)
-			port_evdev_try(folder, entries[i]->d_name, programs);
+			port_evdev_try(folder, entries[i]->d_name, want_virtual);
 	port_evdev_drop_unmet();
 	for (i = 0; i < count; i++)
 		free(entries[i]);

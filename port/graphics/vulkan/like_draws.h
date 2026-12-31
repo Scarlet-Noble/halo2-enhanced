@@ -1,19 +1,19 @@
 /* port/graphics/vulkan/like_draws.h: whether a draw goes on in the command before
-   it, what a draw that writes no colour may leave out, and a draw's states as a
+   it, what a draw that writes no color may leave out, and a draw's states as a
    pipeline's key.
    Part of graphics_vulkan.c. */
 
-/* Can this draw extend the pending command (commands.h)? Its vertices
-   must immediately follow the pending ones in the buffer. The render pass,
+/* Can this draw extend the pending command (commands.h)? Its corners, or their
+   numbers in shared and chip, must immediately follow the pending ones in the buffer. The render pass,
    recorded state, texture views, samplers and uniform data must all match. */
 static int port_vk_held_takes(VkPipeline pipeline, VkRect2D const *scissor, float const blend[4],
 	uint32_t const stencil[3], struct port_vulkan_image const *image, struct port_vulkan_image const *depth,
-	struct port_vulkan_texture *const textures[], VkSampler const samplers[], uint32_t first_vertex)
+	struct port_vulkan_texture *const textures[], VkSampler const samplers[], uint32_t first, size_t bytes)
 {
 	int stage;
 	if (!port_vk_held.count || !port_vk_merging ||
-		port_vk_open_colour != image || port_vk_open_depth != depth ||
-		first_vertex != port_vk_held.first + port_vk_held.count ||
+		port_vk_open_color != image || port_vk_open_depth != depth ||
+		first != port_vk_held.first + port_vk_held.count ||
 		!port_vk_kept_state.pipeline_set || port_vk_kept_state.pipeline != pipeline ||
 		!port_vk_kept_state.view_set || memcmp(&port_vk_kept_state.scissor, scissor, sizeof(*scissor)) != 0 ||
 		!port_vk_kept_state.blend_set || memcmp(port_vk_kept_state.blend, blend, 4 * sizeof(float)) != 0 ||
@@ -23,17 +23,15 @@ static int port_vk_held_takes(VkPipeline pipeline, VkRect2D const *scissor, floa
 		if (port_vk_held.views[stage] != (textures[stage] ? textures[stage]->view : VK_NULL_HANDLE) ||
 			port_vk_held.samplers[stage] != samplers[stage])
 			return 0;
-	/* (the same pipeline: both have lamps or neither) */
-	return memcmp(port_vk_uniforms[0], port_vk_uniforms[1], port_vk_uniforms_size) == 0;
+	return memcmp(port_vk_uniforms[0], port_vk_uniforms[1], bytes) == 0;
 }
 
-/* Copies the pixel state and disables work unnecessary for a depth-only pass. Blending has no effect.
+/* Disables work unnecessary for a depth-only pass. Blending has no effect.
    Keeps the pixel program and texture reads when an alpha test or alpha kill can
    discard a pixel before it updates depth or stencil. */
-static void port_vk_reduce(struct port_pixel_state const *pixel, struct port_pixel_state *reduced)
+static void port_vk_reduce(struct port_pixel_state *reduced)
 {
 	int stage;
-	*reduced = *pixel;
 	reduced->blend = 0;
 	if (!reduced->alpha_test && !reduced->kill)
 	{
@@ -44,17 +42,9 @@ static void port_vk_reduce(struct port_pixel_state const *pixel, struct port_pix
 	}
 }
 
-/* the texture modes that read a texel */
-static int port_vk_mode_reads(DWORD mode)
-{
-	return mode == 1 || mode == 2 || mode == PORT_VK_BUMP_ENV_MAP || port_pixel_mode_looks_up(mode);
-}
-
-/* the pipeline's states of a draw, but for its shader. pass: 0 the colour
-   image's, 1 with the depth buffer, 2 the depth buffer's alone, 3 the depth
-   buffer's stencil bytes with it; write: the colour channels written; over_w:
-   the depth buffer holds one over the word (the lighter way), so the nearer is
-   the larger there, and each compare of less becomes one of greater */
+/* Build the pipeline key for a PORT_VK_PASS_* pass, leaving the shader for the caller.
+   write selects color channels. With over_w, the lighter path stores reciprocal depth,
+   so nearer pixels have larger values and ordered comparisons reverse. */
 static void port_vk_states_of(struct port_pixel_state const *pixel, int pass, VkFlags write, int over_w,
 	struct port_vulkan_pipeline_key *key)
 {
@@ -72,7 +62,7 @@ static void port_vk_states_of(struct port_pixel_state const *pixel, int pass, Vk
 	};
 	memset(key, 0, sizeof(*key));
 	key->pass = pass;
-	key->write = pass == 3 ? 1 : write;  /* (the bytes are the only channel, the first) */
+	key->write = pass == PORT_VK_PASS_STENCIL_BYTES ? 1 : write;  /* (the bytes are the only channel, the first) */
 	/* the blend as the pipeline's state, where the shader does not do it
 	   itself (port_vk_blend_reads) */
 	if (pixel->blend && !port_vk_blend_reads)

@@ -2,15 +2,19 @@
 import os
 
 from driver import levels, watches
+from driver.level_changes import ready_after_load
 from driver.look import LET_GO
 
-# the pause screen and its last item, then the dialog's first choice (it opens on its second, cancel); from the main
-# menu to the campaign's saved game (its first entry when there is one, src/settings_and_options_screens.cpp); and the
-# pause screen's second item, back to the last checkpoint, which asks nothing (src/pause_game.cpp)
+# Button presses, each with the seconds since the one before it.
+# QUIT_LINES takes the pause screen's last item, then the dialog's first choice (it opens on its second, cancel).
+# AGAIN_LINES goes from the main menu to the campaign's saved game (its first entry when there is one,
+# settings_and_options_screens.cpp). BACK_LINES takes the pause screen's second item, back to the last checkpoint,
+# which asks nothing (pause_game.cpp).
 QUIT_LINES = ("+1 tap start-button", "+4 tap dpad-down", "+2 tap dpad-down", "+2 tap dpad-down",
               "+2 tap dpad-down", "+3 tap a-button", "+5 tap dpad-up", "+3 tap a-button")
 AGAIN_LINES = ("+40 tap a-button", "+25 tap a-button")
 BACK_LINES = ("+1 tap start-button", "+4 tap dpad-down", "+3 tap a-button")
+MIN_PLAY_VOLUMES = 41  # Minimum trigger volume count for level_loaded to report a loaded level.
 SAVE_GOALS = "2"            # the goals before which run.py --keep-saves asks for a save (the save_at option)
 # A save by goal waits if the game's last known checkpoint is more than SAVE_AGE ticks old. One put off for
 # that may still be made at this goal or one of the next SAVE_LATE goals
@@ -21,7 +25,7 @@ PEN, PEN_TICKS = 14.0, 4500
 
 def level_loaded(volume_count):
     """Return True when the trigger volume count indicates a loaded level, as in Driver.sample."""
-    return isinstance(volume_count, int) and volume_count > 40
+    return isinstance(volume_count, int) and volume_count >= MIN_PLAY_VOLUMES
 
 
 class Saves:
@@ -49,8 +53,9 @@ class Saves:
         return False
 
     def save_by_goal(self, seconds, tick, reads, pos, goal):
-        """The save before each goal that the save_at option names, 60 ticks after the way to it is open.
-        True when it is begun."""
+        """Start a save requested by save_at and return True when it begins.
+        Wait at least 60 ticks after the way to the goal opens. If the last known checkpoint is too old,
+        keep trying at this goal and up to SAVE_LATE goals beyond it."""
         s, (due, due_index) = self.s, self.s.get("save_due") or (None, None)
         if due is not None and not due_index <= s["goal"] <= due_index + SAVE_LATE:
             due = s["save_due"] = None
@@ -74,8 +79,9 @@ class Saves:
         return False
 
     def save(self, seconds, tick, pos):
-        """The pause screen's quit, by which the game writes its last saved state to the profile in a solo campaign
-        only (src/main_quit_and_bsp_switch.cpp). The presses are timed in seconds: a paused game makes no ticks."""
+        """Quit through the pause screen. In a solo campaign only, the game tries to restore the selected checkpoint
+        and saves the resulting state to the profile (src/main/main_quit_and_bsp_switch.cpp).
+        The presses are timed in seconds: a paused game makes no ticks."""
         s = self.s
         s["saved"] = tick
         s["saving"] = {"phase": "quit", "at": seconds, "out": 0, "tries": 1}
@@ -84,7 +90,10 @@ class Saves:
         self.send(LET_GO + QUIT_LINES)
 
     def saving(self, seconds, tick, prev, volume_count, pos):
-        """The quit, the menus back to the save, and its load. True while the walk must wait."""
+        """Follow a save that has begun, by its phase. Return True while the walk must wait.
+        "quit" lasts until three samples in a row show no level, "menu" until the level is loaded again and "load"
+        until its ticks go on. If the quit has not left the level after 90 seconds, the walk goes on. The menus' presses
+        are made again after 240 seconds, twice at most."""
         s, v = self.s, self.s["saving"]
         there = level_loaded(volume_count)
         if v["phase"] == "quit":
@@ -110,16 +119,19 @@ class Saves:
         if v["phase"] == "menu":
             v.update(phase="load", at=seconds)
             self.log("%.1f s: the level is loaded again (tick %s)" % (seconds, tick))
-        if pos is None or tick is None or prev is None or not 200 < prev < tick < prev + 300:
+        if not ready_after_load(pos, prev, tick):
             return True
         s.pop("saving")
         self.log("%.1f s: the save goes on (tick %d, left at %d) at %s" % (seconds, tick, s["saved"], self.where(pos)))
         return False
 
     def shut_in(self, seconds, tick, pos, goal):
-        """Back to the last checkpoint, if that is older than the time there, from a place the unit does not come out
-        of; twice a goal. In the fourth to the seventh level, but for goals where a long stay in a small place is right
-        (NO_PEN). True when it goes."""
+        """Request a checkpoint restore if the unit is trapped. Return True when the request is sent.
+        On levels four through seven, the unit counts as trapped if it stays within a square of side PEN
+        for PEN_TICKS at one volume goal. The checkpoint must predate that stay.
+        Clear the record while hold_said marks a door wait and at NO_PEN goals, where a long stay is expected.
+        During a fight, keep measuring the stay but wait until the fight ends to request a restore.
+        Request at most two restores per goal."""
         s, pen = self.s, self.s.get("pen")
         if not 4 <= self.level <= 7 or not isinstance(goal, int) or goal in levels.NO_PEN or s.get("hold_said"):
             s.pop("pen", None)
@@ -144,6 +156,8 @@ class Saves:
         return True
 
     def back_to_checkpoint(self, seconds):
-        """The pause screen's second item; nothing is sent meanwhile (Goals.waits_for_set_back)."""
-        self.s["going_back"], self.s["trigger"] = seconds, False
+        """Request a return to the last checkpoint through the pause screen's second item.
+        Send the menu presses before blocking further commands until the restore or timeout."""
+        self.s["trigger"] = False
         self.send(LET_GO + BACK_LINES)
+        self.s["going_back"] = seconds

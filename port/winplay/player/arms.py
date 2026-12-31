@@ -5,21 +5,24 @@ For a weapon never seen with rounds, infer that it is empty after ARMS_DRY ineff
 
 import struct
 
+from winplay.player.aim import AIM_FIRING_READS
 from winplay.player.common import (
     LEVEL_ARMS_SWAP, LEVEL_FIGHT_NEAR, LEVEL_PULL_ROUNDS, TRIGGER_HELD)
 from winplay.player.weapons import definition_field, weapon_charge, weapon_kind, weapon_trigger
 
 UNIT_WEAPON_SLOT, UNIT_WEAPONS = 0x212, 0x218   # a unit's two hand slots (one char each), and its four weapons' handles
 UNIT_GRENADES = 0x23e           # the grenades of each kind it holds (two chars)
-WEAPON_ROUNDS = 0x22a           # two shorts of a weapon: the rounds to spare, the rounds loaded
-# Release the trigger at HEAT_STOP of the overheat threshold or when the game shuts the weapon down.
+WEAPON_ROUNDS = 0x22a           # where a weapon has its ROUND_COUNTS:
+ROUND_COUNTS = struct.Struct("<2h")     # the rounds to spare, the rounds loaded
+# While tracking by the look rule, release the trigger at HEAT_STOP of the overheat threshold
+# or when the game shuts the weapon down. Both checks require a positive threshold and valid heat and status readings.
 # Resume at HEAT_GO or below once the shutdown flag clears.
 WEAPON_HEAT, WEAPON_STATUS_FLAGS, WEAPON_SHUT, DEFINITION_HEAT = 0x180, 0x16c, 2, 0x154
 HEAT_STOP, HEAT_GO = 0.6, 0.25
 MUTE_AFTER, MUTE_READS = 4.0, 20    # minimum elapsed seconds and firing reads with unchanged charge
 ARMS_DRY = 10                   # ineffective bursts before treating a weapon never seen with rounds as empty
 ARMS_ROWS = 200                 # the reads of the weapons that the report keeps
-# Reload below LOAD_PART of the largest observed load. Allow LOAD_TICKS per attempt.
+# Reload below LOAD_PART of the largest observed load or when unloaded. Allow LOAD_TICKS per attempt.
 # After LOADS attempts, wait LOAD_AGAIN seconds before retrying. Wait LOAD_QUIET seconds after a hit.
 LOAD_PART, LOAD_TICKS, LOADS, LOAD_AGAIN, LOAD_QUIET = 0.5, 45, 3, 60.0, 2.0
 
@@ -30,7 +33,8 @@ def rounds_of(weapon):
 
 
 class Arms:
-    """What is held, as last read: arms is {"slot": the one in hand, "held": [{"slot", "index", "loaded", "spare", "kind"}]}."""
+    """What is held, as last read: arms is {"slot": the one in hand, "held": [{"slot", "index", "loaded", "spare", "kind"}]}.
+    A part of level.LevelAnswer. What self has that this file does not set comes from the rest of that class."""
 
     def fresh(self):
         self.arms, self.arms_rows = None, []        # the weapons held; the reads the report keeps
@@ -41,7 +45,7 @@ class Arms:
         self.overheat_threshold, self.cools = {}, set()  # the overheat threshold of each and those that cool now
         self.mute, self.tried = set(), None         # the kinds that fire nothing; the one in hand whose charge is watched
         self.swaps = 0                              # weapon switches requested
-        self.loaded = 0                             # reloads confirmed by an increase in loaded rounds
+        self.reloads = 0                            # reloads confirmed by an increase in loaded rounds
         Arms.begin_again(self)
 
     def begin_again(self):
@@ -61,9 +65,9 @@ class Arms:
         slot, held = struct.unpack("<2b", slots)[0], []
         for k, handle in enumerate(struct.unpack("<4i", handles)):
             obj = w.object_address(handle) if handle != -1 else None
-            rounds = w.read_at(obj + WEAPON_ROUNDS, 4) if obj else None
+            rounds = w.read_at(obj + WEAPON_ROUNDS, ROUND_COUNTS.size) if obj else None
             if rounds is not None:
-                held.append(self.held_weapon(k, handle & 0xffff, obj, struct.unpack("<2h", rounds), k == slot, second))
+                held.append(self.held_weapon(k, handle & 0xffff, obj, ROUND_COUNTS.unpack(rounds), k == slot, second))
         self.arms = {"slot": slot, "held": held}
         counts = w.read_at(me + UNIT_GRENADES, 2)
         self.grenades = None if counts is None else sum(max(0, n) for n in struct.unpack("<2b", counts))
@@ -71,7 +75,9 @@ class Arms:
             self.arms_rows.append([round(second, 1), slot, [[x["index"], x["loaded"], x["spare"]] for x in held]])
 
     def held_weapon(self, k, index, obj, rounds, in_hand, second):
-        """The weapon at OBJ in the unit's slot K; ROUNDS: (to spare, loaded). A charge counts as rounds that are loaded."""
+        """Return the record of the weapon at OBJ in the unit's slot K. ROUNDS: (to spare, loaded).
+        A charge counts as rounds that are loaded. Also keep what the reading shows: that it had rounds, the most it was
+        loaded with, what its trigger does and whether its kind fires nothing."""
         (spare, loaded), kind = rounds, weapon_kind(self.watcher, obj)
         self.weapon_at[index] = obj
         if spare + loaded == 0:
@@ -97,10 +103,10 @@ class Arms:
             [x["index"] for x in before["held"]] != [x["index"] for x in self.arms["held"]]
 
     def fires_not(self, index, charge, second):
-        """Has the charge stayed constant for both MUTE_AFTER seconds and MUTE_READS firing reads?
-        Restart the count when the weapon, charge or fight changes, or the weapon needs to cool."""
+        """Return True if the charge stays constant for MUTE_AFTER seconds and MUTE_READS firing reads.
+        Restart the count when the weapon, charge or fight changes, or when there is no fight."""
         t, f = self.tried, self.fight
-        reads = f["note"].get("aim", [0, 0, 0])[2] if f is not None and not self.hot() else None
+        reads = f["note"].get("aim", [0, 0, 0])[AIM_FIRING_READS] if f is not None else None
         if t is None or t["index"] != index or t["charge"] != charge or reads is None or t["fight"] is not f:
             self.tried = {"index": index, "charge": charge, "from": second, "fight": f, "reads": reads or 0}
             return False
@@ -147,13 +153,17 @@ class Arms:
             self.cools.discard(index)
         return index in self.cools
 
+    def few_loaded(self, weapon, most):
+        """Return True if the largest load seen in this weapon is between one and MOST rounds, including charge."""
+        index = weapon["index"]
+        return index in self.with_rounds and 0 < self.most_loaded.get(index, 0) <= most
+
     def pulls(self, weapon):
         """Whether a held weapon is fired pull by pull: by its trigger's kind, or, where that is not read, by its magazine."""
         behavior = self.triggers.get(weapon.get("kind")) if weapon is not None else None
         if behavior is not None:
             return behavior != TRIGGER_HELD
-        return weapon is not None and weapon["index"] in self.with_rounds and \
-            0 < self.most_loaded.get(weapon["index"], 0) <= LEVEL_PULL_ROUNDS
+        return weapon is not None and self.few_loaded(weapon, LEVEL_PULL_ROUNDS)
 
     # ---- the pushes
 
@@ -162,7 +172,9 @@ class Arms:
         return self.swapped_at is None or second - self.swapped_at >= LEVEL_ARMS_SWAP
 
     def change_weapon(self, view, pad, now, second, r, words, quick=False):
-        """The other weapon taken in hand. QUICK: in a fight, whose next push does not wait until it is up."""
+        """Request a switch to the other weapon.
+        In a fight, QUICK lets the next push start without waiting for the weapon to come up.
+        That push ends with a press, which the runtime notes twice, down and up. Hence its notes=2."""
         self.swapped_at = second
         self.swaps += 1
         if quick:
@@ -171,14 +183,15 @@ class Arms:
             self._push(view, pad, now, second, r, "swap",
                        [("press", ["y-button", "4t"]), ("stick", ["right", "0", "0"], "+20t")], words)
 
-    def give_up_least(self, view, pad, now, second, r):
+    def give_up_least(self, view, pad, now, second, r, words=None):
         """Request a switch to the weapon with the fewest rounds so it can be given up.
-        Return True only when a switch is requested."""
+        Return True only when a switch is requested. Use the round count in the message unless WORDS is given."""
         hand, least = self.in_hand(), self.least_held()
         if hand is None or hand is least or not self.may_change(second):
             return False
-        self.change_weapon(view, pad, now, second, r,
-                           "the level: the other weapon in hand, to give it up (%d rounds)" % rounds_of(least))
+        if words is None:
+            words = "the level: the other weapon in hand, to give it up (%d rounds)" % rounds_of(least)
+        self.change_weapon(view, pad, now, second, r, words)
         return True
 
     def may_load(self, second):
@@ -189,22 +202,25 @@ class Arms:
                 self.retreat is not None and self.retreat["stand"] is None or \
                 self.hit_at is not None and second - self.hit_at < LOAD_QUIET:
             return False
-        if self.running() and not self.kept.get("resting") and any(x["loaded"] > 0 for x in held):
+        if self.running() and not self.current_way.get("resting") and any(x["loaded"] > 0 for x in held):
             return False
         return not any(o["distance"] <= LEVEL_FIGHT_NEAR and self.in_sight(o) for o in self.enemies())
 
     def short_arms(self, second, part):
-        """Return weapons with spare rounds and less than PART of their largest observed load, skipping retry delays.
+        """Return weapons with spare rounds that are unloaded or below PART of their largest observed load.
+        Skip weapons still in a retry delay.
         Count successful reloads and clear completed or expired attempts."""
         short = []
         for x in self.held_arms():
             tries = self.loads.get(x["index"])
-            if tries is not None and (x["loaded"] > tries["loaded"] or second >= tries["until"] > 0.0):
-                self.loaded += x["loaded"] > tries["loaded"]
-                del self.loads[x["index"]]
-                tries = None
-            if x["spare"] > 0 and x["loaded"] < max(1, part * self.most_loaded.get(x["index"], 1)) and \
-                    not (tries is not None and tries["until"] > 0.0):
+            if tries is not None:
+                reloaded = x["loaded"] > tries["loaded"]
+                if reloaded or second >= tries["until"] > 0.0:
+                    self.reloads += reloaded
+                    del self.loads[x["index"]]
+                elif tries["until"] > 0.0:
+                    continue
+            if x["spare"] > 0 and x["loaded"] < max(1, part * self.most_loaded.get(x["index"], 1)):
                 short.append(x)
         return short
 

@@ -12,34 +12,44 @@ wrong. Some agree with the host.
 
 An objective list is what full_house_test_objective.h writes: at each change the
 clock, the game time, a number for what changed, and the value."""
+import collections
 import contextlib
 import io
 import os
 import random
 import sys
 import tempfile
+from functools import partial
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import full_house_compare as compare               # noqa: E402
 
 END = 110000                                       # when every copy stopped looking, in milliseconds
+TICK_MS = 33                                       # one tick of the simulated game clock
 COPIES = ("host", "client", "client2")
 CARRIER = compare.NOTE_CARRIER                     # who carries the first thing
+FIRST_SCORE = compare.NOTE_PLAYER_SCORE
 OTHER_SCORE = compare.NOTE_PLAYER_SCORE + 1
 VEHICLE_SLOT = 7
+
+# Ownership codes in full_house_test_jumps.h. Code 2 marks a move by the test.
+JUMP_OTHERS, JUMP_OWN = 0, 1
+JUMP_OTHERS_VEHICLE, JUMP_OWN_VEHICLE = 3, 4
+TWO_MINUTES_TICKS = 2 * compare.TICKS_PER_MINUTE
 
 
 def game():
     """A game with one ball and two players: either may take it each time, and has
     a point for it a moment later."""
-    notes, at, carrier, score = [(1000, CARRIER, -1), (1000, 0, 0), (1000, OTHER_SCORE, 0)], 1000, -1, [0, 0]
+    at, carrier, score = 1000, -1, [0, 0]
+    notes = [(at, CARRIER, carrier), (at, FIRST_SCORE, 0), (at, OTHER_SCORE, 0)]
     while at < 100000:
         at += random.randrange(300, 4000)
         carrier = -1 if carrier >= 0 else random.randrange(2)
         notes.append((at, CARRIER, carrier))
         if carrier >= 0:
             score[carrier] += 1
-            notes.append((at + 100, carrier, score[carrier]))
+            notes.append((at + 100, compare.NOTE_PLAYER_SCORE + carrier, score[carrier]))
     return notes
 
 
@@ -52,33 +62,63 @@ def fits(notes):
     return later(notes, 50)
 
 
-CASES = (
+OBJECTIVES = (
     ("a client 50 ms behind", True, fits),
     ("a client 1.2 s behind", True, lambda notes: later(notes, 1200)),
     ("a client 4 s behind", False, lambda notes: later(notes, 4000)),
     ("a carrier the host never had", False,
      lambda notes: [(c, k, 3 if k == CARRIER and 30000 < c < 45000 else v) for c, k, v in fits(notes)]),
-    ("a score that never came", False, lambda notes: [n for n in fits(notes) if not (n[1] == 0 and n[2] >= 3)]),
+    ("a score that never came", False, lambda notes: [n for n in fits(notes) if not (n[1] == FIRST_SCORE and n[2] >= 3)]),
     ("a score 2 s before the host has it", False,
-     lambda notes: [(c - 2000 if (k, v) == (0, 4) else c, k, v) for c, k, v in fits(notes)]),
+     lambda notes: [(c - 2000 if (k, v) == (FIRST_SCORE, 4) else c, k, v) for c, k, v in fits(notes)]),
     ("nothing new after the middle", False, lambda notes: [n for n in fits(notes) if n[0] < 50000]),
     ("the last change missing", False, lambda notes: fits(notes)[:-1]),
     ("a player the client knows nothing of", False, lambda notes: [n for n in fits(notes) if n[1] != OTHER_SCORE]),
 )
 
 
-def judged_right(good, change):
-    """Whether the comparison says of the changed list what it should; what
-    it printed."""
+def write_sample_header(exchange, name, own):
+    """Write the two words own_players reads, a zero sample count and the local player mask."""
+    with open(os.path.join(exchange, name + "-samples"), "wb") as f:
+        f.write((0).to_bytes(compare.SAMPLE_WORD_BYTES, sys.byteorder) + own.to_bytes(compare.SAMPLE_WORD_BYTES, sys.byteorder))
+
+
+def comparison_report(suffix, texts, compare_lists, masks=()):
+    """Write each copy's list and optional local player mask, then return the verdict and printed report."""
+    assert 2 <= len(texts) <= len(COPIES)
+    assert not masks or len(masks) == len(texts)
+    names = COPIES[:len(texts)]
     said = io.StringIO()
     with tempfile.TemporaryDirectory() as exchange:
-        notes = game()
-        for name, its in (("host", notes), ("client", change(notes))):
-            with open(os.path.join(exchange, name + "-objective"), "w") as f:
-                for clock, key, value in sorted(its) + [(END, -1, 0)]:
-                    f.write("%d %d %d %d\n" % (clock, clock // 33, key, value))
+        for name, text in zip(names, texts):
+            with open(os.path.join(exchange, name + suffix), "w") as f:
+                f.write(text)
+        for name, mask in zip(names, masks):
+            write_sample_header(exchange, name, mask)
         with contextlib.redirect_stdout(said):
-            return compare.same_objective(exchange, ["host", "client"], "ball") == good, said.getvalue()
+            agreement = compare_lists(exchange, names)
+    return agreement, said.getvalue()
+
+
+def lists_judged_right(suffix, texts, compare_lists, expected_agreement, masks=()):
+    """Return whether the verdict matched the expectation, along with the printed report."""
+    agreement, report = comparison_report(suffix, texts, compare_lists, masks)
+    return agreement == expected_agreement, report
+
+
+def format_objective(notes):
+    """Sort the changes and include the game tick and the final clock reading."""
+    return "".join("%d %d %d %d\n" % (clock, clock // TICK_MS, key, value)
+                   for clock, key, value in sorted(notes) + [(END, -1, 0)])
+
+
+def objective_judged_right(expected_agreement, change):
+    """Compare the host's objective list with a copy that CHANGE makes of it.
+    Return whether the verdict was EXPECTED_AGREEMENT, and the printed report."""
+    notes = game()
+    client = change(notes)
+    return lists_judged_right("-objective", (format_objective(notes), format_objective(client)),
+                              partial(compare.same_objective, kind="ball"), expected_agreement)
 
 
 def lying(moved=lambda clock, place: place, begin=1000, until=END, ground=1):
@@ -92,40 +132,47 @@ def lying(moved=lambda clock, place: place, begin=1000, until=END, ground=1):
 
 
 def falling(clock, place):
-    """The second place is on an edge: there the flag tips over and falls."""
+    """The flag falls straight down at its second stop."""
     return place[:2] + (place[2] - (4.0 * (clock - 20000) / 1000 if 20000 <= clock < 40000 else 0),)
+
+
+def displace_flag(clock, place):
+    """Move the flag two units along the x axis during its third stop."""
+    if 40000 <= clock < 60000:
+        return (place[0] + 2,) + place[1:]
+    return place
 
 
 PLACES = (
     ("a flag 0.02 away", True, lying(lambda clock, place: (place[0] + 0.02,) + place[1:])),
     ("a flag that comes to rest a second later", True, lying(lambda clock, place: (place[0] - 2 * (clock % 20000 < 1000),) + place[1:])),
     ("a copy that joined the running game", True, lying(begin=45000)),
-    ("a flag 2 away, once", False, lying(lambda clock, place: (place[0] + 2 * (40000 <= clock < 60000),) + place[1:])),
+    ("a flag 2 away, once", False, lying(displace_flag)),
     ("a flag that never came to its third place", False, lying(lambda clock, place: (min(place[0], 3.0),) + place[1:])),
     ("no flag any more after the middle", False, lying(until=END // 2)),
     ("a flag that falls through the ground", False, lying(falling)),
 )
 PLACES_OVER_A_PIT = (
     ("a flag that falls from the edge of a pit", True, lying(falling, ground=0)),
-    ("a flag 2 away over a pit", False, lying(lambda clock, place: (place[0] + 2 * (40000 <= clock < 60000),) + place[1:], ground=0)),
+    ("a flag 2 away over a pit", False, lying(displace_flag, ground=0)),
 )
 
 
-def places_judged_right(good, client, ground=1):
-    said = io.StringIO()
-    with tempfile.TemporaryDirectory() as exchange:
-        for name, text in (("host", lying(ground=ground)), ("client", client)):
-            with open(os.path.join(exchange, name + "-lies"), "w") as f:
-                f.write(text)
-        with contextlib.redirect_stdout(said):
-            return compare.same_places(exchange, ["host", "client"]) == good, said.getvalue()
+def places_judged_right(expected_agreement, client, ground=1):
+    return lists_judged_right("-lies", (lying(ground=ground), client), compare.same_places, expected_agreement)
 
 
 def world(vehicle=lambda clock, place: place, wheel=lambda clock, turn: turn, vehicles=lambda clock: True, crate=lambda clock: 0.0,
           rolls=lambda clock: 0.0, grenade=(30000, 30000), rim=0, fallen=0):
-    """The map's own things, twice a second: a vehicle that a grenade moves in
-    the middle of the game, a wheel that turns round in three seconds, and a
-    crate that a second round brings."""
+    """Return a copy's list of the map's own things, twice a second: a vehicle
+    that a grenade moves in the middle of the game, a wheel that turns round in
+    three seconds, 40 weapons, and a crate that a second round brings.
+
+    VEHICLE changes the vehicle's place and WHEEL the wheel's turn, from 0 to 1.
+    VEHICLES says whether the vehicle is there. CRATE is how far the crate has
+    sunk, and ROLLS how far it has rolled along the x axis. GRENADE is from when
+    to when a loose grenade lies on the map. RIM is 1 if the crate has no ground
+    under it. FALLEN is how many weapons fall through the floor."""
     rows = []
     for clock in range(1000, END, 500):
         if vehicles(clock):
@@ -144,7 +191,7 @@ def world(vehicle=lambda clock, place: place, wheel=lambda clock, turn: turn, ve
 
 def falls(clock):
     """How far a crate has fallen that tipped over at 70 seconds."""
-    return max(0.0, 5.0 * ((clock - 70000) / 1000) ** 2) if clock > 70000 else 0.0
+    return 5.0 * ((clock - 70000) / 1000) ** 2 if clock > 70000 else 0.0
 
 
 def gate(clock):
@@ -184,14 +231,8 @@ WORLDS = (
 )
 
 
-def world_judged_right(good, client, host=world()):
-    said = io.StringIO()
-    with tempfile.TemporaryDirectory() as exchange:
-        for name, text in (("host", host), ("client", client)):
-            with open(os.path.join(exchange, name + "-world"), "w") as f:
-                f.write(text)
-        with contextlib.redirect_stdout(said):
-            return compare.same_world(exchange, ["host", "client"]) == good, said.getvalue()
+def world_judged_right(expected_agreement, client, host=world()):
+    return lists_judged_right("-world", (host, client), compare.same_world, expected_agreement)
 
 
 def meetings(change=lambda name, number, row: row):
@@ -255,53 +296,44 @@ MEETINGS = (
 )
 
 
-def write_sample_header(exchange, name, own):
-    """Write the two words own_players reads, a zero sample count and the local player mask."""
-    with open(os.path.join(exchange, name + "-samples"), "wb") as f:
-        f.write((0).to_bytes(4, sys.byteorder) + own.to_bytes(4, sys.byteorder))
+def meetings_judged_right(expected_agreement, text, way="start"):
+    texts = [text[name] for name in COPIES]
+    masks = [1 << member for member in range(len(COPIES))]
+    return lists_judged_right("-hits", texts, partial(compare.same_hits, far=[], way=way), expected_agreement, masks)
 
 
-def meetings_judged_right(good, text, way="start"):
-    said = io.StringIO()
-    with tempfile.TemporaryDirectory() as exchange:
-        for member, name in enumerate(COPIES):
-            with open(os.path.join(exchange, name + "-hits"), "w") as f:
-                f.write(text[name])
-            write_sample_header(exchange, name, 1 << member)
-        with contextlib.redirect_stdout(said):
-            return compare.same_hits(exchange, COPIES, [], way=way) == good, said.getvalue()
+def jump_report(host, client):
+    """Write both jump lists and return the verdict and printed counts for two local player masks."""
+    return comparison_report("-jumps", (host, client), compare.same_jumps, masks=(1, 2))
 
 
 def jumps_counted_right():
-    """Of the host's player 0 the client saw a teleporter's jump, which the
-    host has too, and one that nobody else has: one jump is to be told."""
-    said = io.StringIO()
-    with tempfile.TemporaryDirectory() as exchange:
-        for name, own, extra in (("host", 1, ""), ("client", 2, "50000 0 0 1.40 0 0 0 1.4 0 0\n")):
-            write_sample_header(exchange, name, own)
-            with open(os.path.join(exchange, name + "-jumps"), "w") as f:
-                f.write("%d 0 %d 9.00 0 0 0 9 0 0\n%s0 -1 3600 3600 0 0 0 0 0 0\n" % (20000 if own == 1 else 20100, own == 1, extra))
-        with contextlib.redirect_stdout(said):
-            good = compare.same_jumps(exchange, ["host", "client"])
-    told = said.getvalue()
-    return good and told.count(" jumped on its screen 0 times") == 3 and "client: others' players jumped on its screen 1 times" in told, told
+    """Return whether the jump counts are correct, along with the printed report.
+    Both copies see the host's player 0 teleport. Only the client sees a second
+    jump. The client should count one jump by another player. The other three
+    counts should be zero."""
+    teleport = "%d 0 %d 9.00 0 0 0 9 0 0\n"
+    extra = "50000 0 %d 1.40 0 0 0 1.4 0 0\n" % JUMP_OTHERS
+    counts = "0 -1 %d %d 0 0 0 0 0 0\n" % (TWO_MINUTES_TICKS, TWO_MINUTES_TICKS)
+    agreement, told = jump_report(teleport % (20000, JUMP_OWN) + counts, teleport % (20100, JUMP_OTHERS) + extra + counts)
+    return (agreement and told.count(" jumped on its screen 0 times") == 3
+            and "client: others' players jumped on its screen 1 times" in told), told
 
 
 def hops_counted_right():
-    """The host's player 0 drives. Its vehicle bumps into something, which
-    both see; and on the client's screen alone it stops for a tick and makes up
-    for it in the next, three lines of one hop. One is to be told."""
-    said, bump = io.StringIO(), "%d 0 %d 0.40 0 0 0 0 0 0\n"
-    slip = "".join("%d 0 3 %s 5 0 0 5 0 0\n" % (50000 + 33 * i, step) for i, step in enumerate(("0.30", "0.60", "0.30")))
-    with tempfile.TemporaryDirectory() as exchange:
-        for name, own, text in (("host", 1, bump % (20000, 4)), ("client", 2, bump % (20100, 3) + slip)):
-            write_sample_header(exchange, name, own)
-            with open(os.path.join(exchange, name + "-jumps"), "w") as f:
-                f.write(text + "0 -1 0 0 %d %d 0 0 0 0\n" % ((0, 3600) if own == 1 else (3600, 0)))
-        with contextlib.redirect_stdout(said):
-            good = compare.same_jumps(exchange, ["host", "client"])
-    told = said.getvalue()
-    return good and "host: its own vehicles jumped on its screen 0 times" in told and \
+    """Return whether the vehicle jump counts are correct, along with the printed report.
+    Both copies see the host's player 0 bump the vehicle into something.
+    Only the client sees it stop for a tick and catch up on the next tick.
+    The client should count those three records as one jump of 0.60, the
+    largest change. The host should count no jumps by its own vehicles."""
+    bump = "%d 0 %d 0.40 0 0 0 0 0 0\n"
+    slip = "".join("%d 0 %d %s 5 0 0 5 0 0\n" % (50000 + TICK_MS * i, JUMP_OTHERS_VEHICLE, step)
+                   for i, step in enumerate(("0.30", "0.60", "0.30")))
+    counts = "0 -1 0 0 %d %d 0 0 0 0\n"
+    host = bump % (20000, JUMP_OWN_VEHICLE) + counts % (0, TWO_MINUTES_TICKS)
+    client = bump % (20100, JUMP_OTHERS_VEHICLE) + slip + counts % (TWO_MINUTES_TICKS, 0)
+    agreement, told = jump_report(host, client)
+    return agreement and "host: its own vehicles jumped on its screen 0 times" in told and \
         "client: others' vehicles jumped on its screen 1 times in 2 minutes of driving: 0 of less than 0.5, 1 of 0.5 to 1" in told, told
 
 
@@ -316,16 +348,18 @@ ROOFS = (
 )
 
 
-def roofs_judged_right(good, client):
+def format_rides(notes):
+    """A copy's list: player 0 rides in no vehicle, then each change of the vehicle between upright (0) and on its roof
+    (1), then the end of the trial."""
     key = compare.BOARD_VEHICLE + VEHICLE_SLOT
+    changes = "".join("%d 0 %d %d\n" % (clock, key, value) for clock, value in notes)
+    return "0 0 0 -1\n" + changes + "50000 0 -1 0\n"
+
+
+def roofs_judged_right(expected_agreement, client):
     host = ((0, 0), (10000, 1), (12500, 0), (30000, 1), (32500, 0))
-    said = io.StringIO()
-    with tempfile.TemporaryDirectory() as exchange:
-        for name, notes in (("host", host), ("client", client)):
-            with open(os.path.join(exchange, name + "-rides"), "w") as f:
-                f.write("0 0 0 -1\n" + "".join("%d 0 %d %d\n" % (clock, key, value) for clock, value in notes) + "50000 0 -1 0\n")
-        with contextlib.redirect_stdout(said):
-            return compare.same_objective(exchange, ["host", "client"], "", "", "-rides") == good, said.getvalue()
+    return lists_judged_right("-rides", (format_rides(host), format_rides(client)),
+                              partial(compare.same_objective, kind="", what="-rides"), expected_agreement)
 
 
 def looks(change=lambda clock, key, value: (clock, key, value)):
@@ -342,7 +376,7 @@ def looks(change=lambda clock, key, value: (clock, key, value)):
 
 LOOKS = (
     ("everybody looks the same 0.3 s later", True, looks(lambda clock, key, value: (clock + 300, key, value))),
-    ("another colour on one copy", False, looks(lambda clock, key, value: (clock, key, 12 if key == compare.NAME else value))),
+    ("another color on one copy", False, looks(lambda clock, key, value: (clock, key, 12 if key == compare.NAME else value))),
     ("no emblem on a body", False, looks(lambda clock, key, value: (clock, key, -1 if key == compare.EMBLEM else value))),
     ("a second weapon that one copy never shows", False,
      looks(lambda clock, key, value: None if key == compare.SECOND_WEAPON and value > 0 else (clock, key, value))),
@@ -354,21 +388,35 @@ LOOKS = (
 )
 
 
-def looks_judged_right(good, client):
-    with tempfile.TemporaryDirectory() as folder:
-        for name, notes in zip(COPIES, (looks(), looks(), client)):
-            with open(os.path.join(folder, name + "-looks"), "w") as f:
-                f.writelines("%d 0 %d %d\n" % note for note in sorted(notes) + [(END, -1, 0)])
-        said = io.StringIO()
-        with contextlib.redirect_stdout(said):
-            right = compare.same_looks(folder, COPIES, finds=True) == good
-        return right, said.getvalue()
+def format_looks(notes):
+    """Write appearance changes in clock order, followed by the end marker."""
+    return "".join("%d 0 %d %d\n" % note for note in sorted(notes) + [(END, -1, 0)])
+
+
+def looks_judged_right(expected_agreement, client):
+    host = format_looks(looks())
+    return lists_judged_right("-looks", (host, host, format_looks(client)),
+                              partial(compare.same_looks, finds=True), expected_agreement)
+
+
+# The comparison matches whole records. These subtypes stand for two distinct
+# announcements in this fixture only. The field order follows words_end.
+TEST_KILL, TEST_NEW_LEADER = 1, 7
+Announcement = collections.namedtuple("Announcement", "type subtype recipient_player_index cause_player_index cause_team "
+                                      "effect_player_index effect_team display_count territory_index")
+
+
+def announcement(subtype, cause, effect=-1):
+    """Build a broadcast announcement for this test's players without teams."""
+    return Announcement(type=0, subtype=subtype, recipient_player_index=-1, cause_player_index=cause, cause_team=-1,
+                        effect_player_index=effect, effect_team=-1, display_count=0, territory_index=-1)
 
 
 def words(change=lambda clock, word: [(clock, word)]):
     """A copy's announcements: four kills, the last two the same, and a new leader."""
-    kills = [(20000, (1, 0, 3)), (40000, (1, 2, 1)), (60000, (1, 3, 0)), (75000, (1, 3, 0)), (75000, (7, 3, -1))]
-    host = [(clock, (0, subtype, -1, cause, -1, effect, -1, 0, -1)) for clock, (subtype, cause, effect) in kills]
+    host = [(20000, announcement(TEST_KILL, 0, 3)), (40000, announcement(TEST_KILL, 2, 1)),
+            (60000, announcement(TEST_KILL, 3, 0)), (75000, announcement(TEST_KILL, 3, 0)),
+            (75000, announcement(TEST_NEW_LEADER, 3))]
     return [line for clock, word in host for line in change(clock, word)]
 
 
@@ -377,26 +425,24 @@ WORDS = (
     ("one that came at the third try", True, words(lambda clock, word: [(clock + 3000 * (clock == 40000), word)])),
     ("a kill that one copy never heard of", False, words(lambda clock, word: [(clock, word)] * (clock != 40000))),
     ("a kill told twice", False, words(lambda clock, word: [(clock, word)] * (1 + (clock == 60000)))),
-    ("a kill by somebody else", False, words(lambda clock, word: [(clock, word[:3] + (2,) + word[4:] if clock == 20000 else word)])),
+    ("a kill by somebody else", False, words(lambda clock, word: [(clock, word._replace(cause_player_index=2) if clock == 20000 else word)])),
 )
 
 
-def words_judged_right(good, client):
-    with tempfile.TemporaryDirectory() as folder:
-        for name, lines in zip(COPIES, (words(), words(), client)):
-            with open(os.path.join(folder, name + "-words"), "w") as f:
-                f.writelines(" ".join(map(str, (clock,) + word)) + "\n" for clock, word in lines)
-                f.write("1000 %d\n" % END)
-        said = io.StringIO()
-        with contextlib.redirect_stdout(said):
-            right = compare.same_words(folder, COPIES) == good
-        return right, said.getvalue()
+def format_words(lines):
+    """Write the announcements in delivery order. The last line has the clocks when the copy began and stopped looking."""
+    return "".join(" ".join(map(str, (clock,) + word)) + "\n" for clock, word in lines) + "1000 %d\n" % END
 
 
-def report_case(name, good, result):
-    """Print the verdict and any failure diagnostics, returning the number of failures to add."""
+def words_judged_right(expected_agreement, client):
+    host = format_words(words())
+    return lists_judged_right("-words", (host, host, format_words(client)), compare.same_words, expected_agreement)
+
+
+def report_case(name, expected_agreement, result):
+    """Print the expected verdict and any failure diagnostics. Return the number of failures to add."""
     right, said = result
-    print("%-6s  %s: %s" % ("ok" if right else "FAILED", name, "agrees" if good else "found wrong"))
+    print("%-6s  %s: %s" % ("ok" if right else "FAILED", name, "agrees" if expected_agreement else "found wrong"))
     if not right:
         print(said)
     return int(not right)
@@ -406,20 +452,24 @@ def main():
     random.seed(5)
     wrong = 0
     for cases, ground in ((PLACES, 1), (PLACES_OVER_A_PIT, 0)):
-        for name, good, client in cases:
-            wrong += report_case(name, good, places_judged_right(good, client, ground))
-    for name, good, *lists in WORLDS:
-        wrong += report_case(name, good, world_judged_right(good, *lists))
-    for name, good, text, *way in MEETINGS:
-        wrong += report_case(name, good, meetings_judged_right(good, text, *way))
+        for name, expected_agreement, client in cases:
+            wrong += report_case(name, expected_agreement, places_judged_right(expected_agreement, client, ground))
+    for name, expected_agreement, *lists in WORLDS:
+        wrong += report_case(name, expected_agreement, world_judged_right(expected_agreement, *lists))
+    for name, expected_agreement, text, *way in MEETINGS:
+        wrong += report_case(name, expected_agreement, meetings_judged_right(expected_agreement, text, *way))
     wrong += report_case("a player who jumps on one screen alone", True, jumps_counted_right())
     wrong += report_case("a vehicle that slips a tick on one screen alone", True, hops_counted_right())
-    for cases, judge in ((ROOFS, roofs_judged_right), (LOOKS, looks_judged_right), (WORDS, words_judged_right), (CASES, judged_right)):
-        for name, good, client in cases:
-            wrong += report_case(name, good, judge(good, client))
+    for cases, judge in ((ROOFS, roofs_judged_right), (LOOKS, looks_judged_right),
+                         (WORDS, words_judged_right), (OBJECTIVES, objective_judged_right)):
+        for name, expected_agreement, client in cases:
+            wrong += report_case(name, expected_agreement, judge(expected_agreement, client))
     print("full house compare test: %s" % ("FAIL" if wrong else "pass"))
     return 1 if wrong else 0
 
 
 if __name__ == "__main__":
+    if "-h" in sys.argv[1:] or "--help" in sys.argv[1:]:
+        print(__doc__)
+        sys.exit(0)
     sys.exit(main())

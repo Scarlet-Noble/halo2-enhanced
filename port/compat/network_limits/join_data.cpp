@@ -1,12 +1,13 @@
-// The state of a running game, which the host sends to a machine that joins. The packed data begins with the size
-// that it unpacks to, and only the size of the game's own state fits.
+// Tests that a machine joining a running game accepts only the right size of game state from the host.
+// The packed data starts with the size it expands to. The test also checks that the decoder rejects
+// a block that ends early.
 // @with port/library/blocks.c port/library/checksum.c
 
-#include "../../../src/simulation_world_and_updates.cpp"
-#include "../../../src/zlib_block_decompress.cpp"
-#include "../../../src/zlib_block_compress.cpp"
-#include "../../../src/zlib_inflate_streams.cpp"
-#include "../../../src/zlib_inflate_loop.cpp"
+#include "../../../src/network/simulation/simulation_world_and_updates.cpp"
+#include "../../../src/base/zlib_block_decompress.cpp"
+#include "../../../src/base/zlib_block_compress.cpp"
+#include "../../../src/base/zlib_inflate_streams.cpp"
+#include "../../../src/base/zlib_inflate_loop.cpp"
 #include "limits.h"
 
 s_game_state_globals g_game_state_globals;            /* where the game's state is, among others */
@@ -23,27 +24,30 @@ long __stdcall texture_cache_borrow_memory(long size, long, long, long)
 {
 	return (long)memory_before_a_wall(size);
 }
-/* the time that the unpacking takes, which nobody asks for here: on a PC's processor and on ARM */
+/* Stand in for the clock by which the game limits its wait for that block. The first try succeeds here, so the time does
+   not matter. On x86 the game calls port_time_stamp_in_place, on ARM port_time_stamp. */
 extern "C" void __cdecl port_time_stamp_in_place(void) {}
 extern "C" unsigned __int64 __cdecl port_time_stamp(void) PORT_C_LABEL("port_time_stamp");
 extern "C" unsigned __int64 __cdecl port_time_stamp(void) { return 0; }
 
-/* The pool in that block gives the decoder its working memory. */
+/* The game gives the decoder working memory from a pool in the texture cache.
+   Here each allocation ends at a protected page instead. */
 void loop_allocator_initialize(s_loop_allocator *, long, const char *, c_memory_source *) {}
 void *__stdcall loop_allocator_zalloc(void *, long count, long size) { return memory_before_a_wall(count * size); }
 void __stdcall loop_allocator_zfree(void *, void *) {}
 
-/* Builds a packed block that expands to size zero bytes. The size comes first. The block gives 1 to 258
-   zeros directly, then repeats the last zero 258 times at a time until it reaches the requested size. */
 static unsigned char *packed;
 static long packed_bits;
 
+/* Appends the low count bits of value to the packed data, lowest bit first. */
 static void pack_bits(unsigned long value, long count)
 {
 	for (long i = 0; i < count; i++, packed_bits++)
 		packed[packed_bits / 8] |= (value >> i & 1) << packed_bits % 8;
 }
 
+/* Writes a code from the compression format's fixed table. These codes go into the block
+   high bit first. Ordinary fields go in low bit first. */
 static void pack_code(unsigned long code, long count)
 {
 	while (count--)
@@ -57,17 +61,22 @@ static void pack_big_endian_32(unsigned long value)
 		pack_bits(value >> (8 * i), 8);
 }
 
+/* Builds a block of packed zeros and returns its packed size in bytes.
+   The block starts with a header that holds size, the number of bytes it unpacks to.
+   It gives 1 to 258 zeros directly, then repeats the last zero in groups of 258. */
 static long pack_zeros(long size)
 {
+	enum { REPEAT_LENGTH = 258 };
+
 	memset(packed, 0, k_join_buffer_size);
 	packed_bits = 0;
 	pack_big_endian_32(size);
 	pack_bits(0x0178, 16);              /* the header of the format */
 	pack_bits(1 | 1 << 1, 3);           /* the last block, with the codes that are fixed */
 	long left = size;
-	for (long literals = 1 + (size - 1) % 258; literals; literals--, left--)
-		pack_code(0x30, 8);
-	for (; left; left -= 258)
+	for (long literals = 1 + (size - 1) % REPEAT_LENGTH; literals; literals--, left--)
+		pack_code(0x30, 8);             /* the fixed code for one zero byte */
+	for (; left; left -= REPEAT_LENGTH)
 	{
 		pack_code(0xc5, 8);             /* a length of 258 */
 		pack_code(0, 5);                /* a distance of 1 */
@@ -80,7 +89,8 @@ static long pack_zeros(long size)
 	return packed_bits / 8;
 }
 
-/* Unpacks data of which the last bytes are missing. It lies at the end of the memory that may be read. */
+/* Returns true if the decoder accepts a packed block with its last 100 bytes missing.
+   The remaining data ends at the last byte the decoder may read. */
 static bool unpacks_without_its_end(void)
 {
 	long size = pack_zeros(k_game_state_size) - 100, unpacked;
@@ -96,7 +106,7 @@ static bool joins_with(long size)
 	static c_simulation_world_state world;
 
 	unloads_the_map = false;
-	world.state = _world_synchronous_client;
+	world.role = _world_synchronous_client;
 	world.connection_state = _world_connection_joining;
 	world.buffer = packed;
 	world.buffer_size = pack_zeros(size);
@@ -105,6 +115,7 @@ static bool joins_with(long size)
 
 static void port_test(void)
 {
+	/* The game asks the cache for a block only if it has pages. */
 	texture_cache.page_count = 1;
 	packed = memory_before_a_wall(k_join_buffer_size);
 	g_game_state_globals.base_address = memory_before_a_wall(k_game_state_size);

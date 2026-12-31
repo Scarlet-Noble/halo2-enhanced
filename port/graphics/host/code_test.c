@@ -3,7 +3,7 @@
    file and in a folder of the driver's own.
 
    The file: what is written comes back whole, for the same card and driver
-   alone. With any of its bytes turned, cut off at any length or a byte too
+   alone. With a bit of any byte flipped, cut off at any length or a byte too
    long it gives nothing and is gone. Bytes with an invalid driver header,
    too few bytes or too many are not written, and the old file stays when
    a new one cannot be written. With the setting at 0 nothing is read,
@@ -13,6 +13,8 @@
    there and the player has set nothing about the driver's store; and threads
    that read the environment meanwhile miss nothing.
 
+   Start at main. It sets up the paths and runs file_checks followed by
+   folder_checks. Each file check uses what the previous one leaves behind.
    CODE_TEST_FOLDER names the folder the test works in. */
 
 #define _GNU_SOURCE
@@ -30,6 +32,8 @@
 #define TEST_NAME "code"
 #include "host_test.h"
 
+/* the port's own folder, the kept file, the file that a new one is written to before it takes the kept
+   file's place, and the driver's folder; then the reads and child processes so far, for the last line */
 static char root[600], path[700], beside[720], folder[700];
 static unsigned long tries;
 
@@ -48,7 +52,7 @@ static void bytes_of(unsigned char *out, size_t size, struct port_code_card cons
 		out[i] = (unsigned char)((i * 31 + seed) >> (i & 3));
 }
 
-/* a file's bytes; -1 with none of that name */
+/* Return the file size in bytes, or -1 if stat fails. */
 static long size_of(char const *name)
 {
 	struct stat what;
@@ -74,7 +78,8 @@ static void put(void const *bytes, long size)
 	fclose(file);
 }
 
-/* the driver's bytes that the checks below write: SMALL is this card's */
+/* the driver's bytes that the checks below write: SMALL stays the same, for this card. The checks fill OTHER
+   anew, for this card or another */
 static unsigned char small[1000], other[1000];
 
 /* no file yet, one that is written, and a newer one in its place */
@@ -87,6 +92,13 @@ static void written_and_read(void)
 		port_code_write(&card, small, sizeof(small)) && reads(&card, small, sizeof(small)) &&
 		reads(&card, small, sizeof(small)) && size_of(beside) < 0);
 	test_check("a new one takes the old one's place", port_code_write(&card, other, 900) && reads(&card, other, 900));
+}
+
+/* Write the damaged file and return true if the reader rejects it and removes it. */
+static int rejected_and_deleted(void const *bytes, long size)
+{
+	put(bytes, size);
+	return reads(&card, NULL, 0) && size_of(path) < 0;
 }
 
 /* a file with a byte changed, cut off or a byte too long: it gives nothing and is deleted */
@@ -102,18 +114,13 @@ static void damaged_file(void)
 	{
 		memcpy(turned, kept, (size_t)whole);
 		turned[i] ^= (unsigned char)(1u << (i & 7));
-		put(turned, whole);
-		wrong += !reads(&card, NULL, 0) || size_of(path) >= 0;
+		wrong += !rejected_and_deleted(turned, whole);
 	}
 	test_check("with any one of its bytes turned it gives nothing and is gone", !wrong);
 	for (i = wrong = 0; i < whole; i++)
-	{
-		put(kept, i);
-		wrong += !reads(&card, NULL, 0) || size_of(path) >= 0;
-	}
+		wrong += !rejected_and_deleted(kept, i);
 	test_check("cut off at any length it gives nothing and is gone", !wrong);
-	put(kept, whole + 1);
-	test_check("nor does one with a byte too many", reads(&card, NULL, 0) && size_of(path) < 0);
+	test_check("nor does one with a byte too many", rejected_and_deleted(kept, whole + 1));
 }
 
 /* Check that changing any part of the card or driver identity invalidates the saved file. */
@@ -232,7 +239,8 @@ static void *reader(void *missed)
 }
 
 /* Checks whether the driver gets the expected cache folder and size limit.
-   The child sets name to value first if name is not NULL. It calls port_code_folder
+   The child sets name to value first if name is not NULL. It starts THREADS readers of
+   the environment, at most four, that run meanwhile. It calls port_code_folder
    twice in either case. Each case needs its own process because the port chooses
    the folder once per run.
    Returns 1 if the settings match and CODE_TEST_FOLDER remains present, or 0 otherwise.

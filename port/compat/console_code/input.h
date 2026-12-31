@@ -1,9 +1,12 @@
 /* Generate the same input for the port and console functions and run either one.
+   Start at make_input to see how a trial is built and at run to see how it is used.
+   find_port_way determines where the port expects its arguments.
    Each pointer argument and global variable gets a block of words. Pointers found
    inside those blocks get blocks of their own (learn.h).
    Part of test.c. */
 
-enum { BLOCKS = 60, NUMBERS = 256 };
+enum { SMALL_INTEGER_LIMIT = 6 };
+enum { BLOCKS = 60, WORDS_PER_BLOCK = 256, BYTES_PER_BLOCK = WORDS_PER_BLOCK * sizeof(unsigned) };
 enum { PAGE_BYTES = 4096, PAGE_OFFSET_MASK = PAGE_BYTES - 1 };
 enum { BOOL_BYTE_MASK = 0x01010101 };  /* low bit of each byte */
 enum { NUMBER, WHOLE, POINTER }; /* what a word of a block is; WHOLE: a small whole number */
@@ -29,8 +32,9 @@ struct function
 /* what is known of the blocks, for each word */
 static struct
 {
-	unsigned char kind[BLOCKS * NUMBERS], to[BLOCKS * NUMBERS]; /* to: the block that a pointer points to */
-	unsigned truths[BLOCKS * NUMBERS]; /* 1 in each byte that is a bool */
+	unsigned char kind[BLOCKS * WORDS_PER_BLOCK];
+	unsigned char to[BLOCKS * WORDS_PER_BLOCK]; /* The block that a pointer points to. */
+	unsigned truths[BLOCKS * WORDS_PER_BLOCK]; /* 1 in each byte that is a bool */
 	int blocks;
 } shape;
 static int only_truths; /* restrict every byte of NUMBER words to 0 or 1 while trying calling conventions */
@@ -38,21 +42,22 @@ static int only_truths; /* restrict every byte of NUMBER words to 0 or 1 while t
 struct trial
 {
 	unsigned arguments[ARGUMENTS];
-	unsigned words[BLOCKS * NUMBERS];
+	unsigned words[BLOCKS * WORDS_PER_BLOCK];
 };
 static size_t trial_size(void)
 {
-	return offsetof(struct trial, words) + sizeof(unsigned) * NUMBERS * (size_t)shape.blocks;
+	return offsetof(struct trial, words) + BYTES_PER_BLOCK * (size_t)shape.blocks;
 }
 
 /* Each call works on a copy of the input ending at room_end. The memory beyond it
    is inaccessible, so an oversized count can cause a fault that learn.h can use. */
 static struct trial *working_trial;
 static char *room_end;
-static unsigned *block_at(int number) { return &working_trial->words[number * NUMBERS]; }
+static unsigned *block_at(int number) { return &working_trial->words[number * WORDS_PER_BLOCK]; }
 
 static int make_room(void)
 {
+	/* Closed memory lies on both sides of the trial, 32 MB above it, so that also a count that is far too large ends in it. */
 	enum { ROOM = 1 << 26, MIDDLE = ROOM / 2 };
 	char *place = mmap(NULL, ROOM, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 	const size_t size = (sizeof(struct trial) + PAGE_OFFSET_MASK) & ~(size_t)PAGE_OFFSET_MASK;
@@ -81,11 +86,11 @@ static float random_fraction(void)
 /* Fill the block with floats in [-scale, scale). If directions is set, normalize each complete triple. */
 static void make_numbers(unsigned *block, float scale, int directions)
 {
-	float number[NUMBERS];
+	float number[WORDS_PER_BLOCK];
 	int i;
-	for (i = 0; i < NUMBERS; i++)
+	for (i = 0; i < WORDS_PER_BLOCK; i++)
 		number[i] = scale * (2.0f * random_fraction() - 1.0f);
-	for (i = 0; directions && i + 2 < NUMBERS; i += 3)
+	for (i = 0; directions && i + 2 < WORDS_PER_BLOCK; i += 3)
 	{
 		float *v = &number[i], length = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
 		v[0] /= length;
@@ -99,7 +104,7 @@ static void make_numbers(unsigned *block, float scale, int directions)
    so making one word small leaves the others as they were. */
 static unsigned small(unsigned word)
 {
-	return (word * 2654435761u >> 16) % 6;
+	return (word * 2654435761u >> 16) % SMALL_INTEGER_LIMIT;
 }
 
 /* Fill t with the numbered input. Its pointers refer to the working copy that run
@@ -119,7 +124,8 @@ static void make_input(struct function const *f, unsigned number, struct trial *
 	for (i = 0; f->arguments[i]; i++)
 	{
 		const char kind = f->arguments[i];
-		/* Draw once even for non-floats so the rest of the input keeps the same sequence. */
+		/* Draw a fraction for every argument, even when it goes unused.
+		   Pointers and floats take one draw. Integer arguments take a second draw below. */
 		const float share = random_fraction();
 		const float one = number & 1 ? share * 128.0f - 64.0f : share;
 		if (kind == 'P')
@@ -127,11 +133,11 @@ static void make_input(struct function const *f, unsigned number, struct trial *
 		else if (kind == 'f')
 			memcpy(&t->arguments[i], &one, 4);
 		else
-			t->arguments[i] = next() % (kind == 'b' ? 2 : 6);
+			t->arguments[i] = next() % (kind == 'b' ? 2 : SMALL_INTEGER_LIMIT);
 	}
 	for (i = 0; i < shape.blocks; i++)
-		make_numbers(&t->words[i * NUMBERS], scale, directions);
-	for (i = 0; i < shape.blocks * NUMBERS; i++)
+		make_numbers(&t->words[i * WORDS_PER_BLOCK], scale, directions);
+	for (i = 0; i < shape.blocks * WORDS_PER_BLOCK; i++)
 		if (shape.kind[i] == WHOLE)
 			t->words[i] = small(t->words[i]);
 		else if (shape.kind[i] == POINTER)
@@ -153,8 +159,10 @@ static int pointer_argument_count(struct function const *f)
 	return count;
 }
 
-/* Global blocks follow the pointer arguments' blocks. Copy them into the selected program
-   before the call and back into the trial afterwards. */
+/* Copy the global variables between the trial and the selected program.
+   Before the call, pass zero for back to copy them into the program.
+   After the call, pass one to copy them back into the trial.
+   The global blocks follow the pointer arguments' blocks. */
 static void copy_globals(struct function const *f, int console, int back)
 {
 	int i, block = pointer_argument_count(f);
@@ -166,7 +174,8 @@ static void copy_globals(struct function const *f, int console, int back)
 	}
 }
 
-/* Return the bits to compare, keeping only the part written for the declared result type. */
+/* Return the bits to compare, keeping only the part written for the declared result type.
+   If from_unit is set, take a float from the x87 stack instead of xmm0. */
 static unsigned result_of(struct function const *f, struct call const *call, int from_unit)
 {
 	switch (f->result)
@@ -218,9 +227,10 @@ static void find_port_way(struct function const *f)
 	port_way.from_unit = 1;
 }
 
-/* Pass NULL for console to call the port, or a proposed calling convention to call the console.
-   On success, working_trial holds the updated input and *result holds the return word, or zero for pointers and void.
-   Return 0 on a fault or timeout. */
+/* Run one function on a copy of the input. Return 1 if the call finishes normally
+   or 0 on a fault or timeout.
+   Pass NULL for console to call the port, or a proposed calling convention to call the console.
+   On success, working_trial holds the updated input and *result holds the return word, or zero for pointers and void. */
 static int run(struct function const *f, struct way const *console, struct trial const *input, unsigned *result)
 {
 	struct way const *way = console ? console : &port_way;

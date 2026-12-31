@@ -1,8 +1,9 @@
 /* Format %e, %f and %g for print.h using Microsoft's rounding rules.
    Start at port_format_float. For finite numbers, port_float_digits
    rounds half up to 17 significant digits. Then port_round_digits
-   rounds half up to the requested precision. Even the letters in
-   a NaN or infinity pass through the second round. */
+   rounds half up to the requested precision, capped at 512.
+   For %g and %G, zero precision means one significant digit.
+   Even the letters in a NaN or infinity pass through the second round. */
 
 /* The float conversion checks in checks.h read the same binary64 fields. */
 #define PORT_DOUBLE_FRACTION_BITS 52
@@ -18,10 +19,10 @@
    shorter than this bound even with its five exponent characters. */
 #define PORT_FLOAT_ROOM (309 + PORT_MAX_PRECISION + 4)
 #define PORT_BIG_WORDS 84   /* 2^53 * 5^1074 needs 80 32-bit words */
-#define PORT_EXACT_DIGITS 800 /* and has at most 767 decimal digits */
+#define PORT_EXACT_DIGITS 800 /* 767 digits, padded to 774 in groups of nine, plus a terminator */
 
 /* point locates the decimal point relative to the first digit.
-   For 0.0012, digits is "12" and point is -2. The string omits trailing
+   For 0.001953125, digits is "1953125" and point is -2. The string omits trailing
    zeros and can also hold an infinity or NaN. */
 struct port_float {
 	int negative;
@@ -31,7 +32,9 @@ struct port_float {
 
 /* Shifts the integer in big left by bits places.
    The integer occupies count words, least significant first.
-   Each operation updates big in place and returns the new word count. */
+   port_big_shift, port_big_multiply and port_big_divide each update big in place
+   and return the new word count. A shift or a product can add words at the end,
+   so big needs room for them. */
 static int port_big_shift(unsigned int *big, int count, int bits)
 {
 	const int whole = bits / 32, rest = bits % 32;
@@ -83,7 +86,7 @@ static int port_big_divide(unsigned int *big, int count, unsigned int divisor, u
 static int port_exact_digits(unsigned long long significand, int exponent, char *digits, int *point)
 {
 	unsigned int big[PORT_BIG_WORDS], digit_group;
-	char reversed[PORT_EXACT_DIGITS + 16];
+	char reversed[PORT_EXACT_DIGITS];
 	int words = 2, count = 0, fives, i;
 	big[0] = (unsigned int)significand;
 	big[1] = (unsigned int)(significand >> 32);
@@ -142,14 +145,17 @@ static void port_first_rounding(const char *exact, int count, struct port_float 
 			digits[i]++;
 		}
 	}
-	for (i = (int)strlen(digits) - 1; i > 0 && digits[i] == '0'; i--)
+	for (i = kept - 1; i > 0 && digits[i] == '0'; i--)
 		digits[i] = 0;
 }
 
-/* Split the double before rounding so NaNs retain their sign and kind. */
+/* Set number to the sign of value, its first 17 significant digits rounded
+   half up and the position of its decimal point. An infinity or NaN gets its
+   text in place of the digits. The fields come from the bits of the double,
+   so NaNs retain their sign and kind. */
 static void port_float_digits(double value, struct port_float *number)
 {
-	char exact[PORT_EXACT_DIGITS + 16];
+	char exact[PORT_EXACT_DIGITS];
 	unsigned long long bits, significand;
 	int exponent, count;
 	memcpy(&bits, &value, sizeof(bits));
@@ -177,9 +183,12 @@ static void port_float_digits(double value, struct port_float *number)
 	port_first_rounding(exact, count, number);
 }
 
-/* Round to count significant digits, padding with zeros as needed.
-   A negative count puts the rounding position before the first digit.
-   Reserve a leading zero for a carry that moves the decimal point. */
+/* Write number to out, rounded to count significant digits and padded with
+   zeros as needed, and set *point to its decimal point. A carry can add a digit
+   in front and move the decimal point. Reserve space for a leading zero and
+   a terminator. For a nonnegative count, out needs room for count + 2 characters.
+   A negative count puts the rounding position before the first digit and leaves
+   out empty, but out still needs room for two characters. */
 static void port_round_digits(const struct port_float *number, int count, char *out, int *point)
 {
 	int length = (int)strlen(number->digits);
@@ -287,8 +296,7 @@ static __attribute__((noinline)) void port_format_float(struct port_output *out,
 		p = port_layout_fixed(p, digits, point, precision, alternate);
 	} else if (conversion == 'e' || conversion == 'E') {
 		port_round_digits(&number, precision + 1, digits, &point);
-		p = port_layout_exponent(p, digits, number.digits[0] != '0' ? point - 1 : 0, precision,
-		                         alternate, conversion == 'E');
+		p = port_layout_exponent(p, digits, point - 1, precision, alternate, conversion == 'E');
 	} else {
 		/* For %g the rounded exponent picks the layout. */
 		int exponent;
@@ -300,11 +308,9 @@ static __attribute__((noinline)) void port_format_float(struct port_output *out,
 			p = port_layout_exponent(p, digits, exponent, precision - 1, alternate, conversion == 'G');
 		else
 			p = port_layout_fixed(p, digits, point, precision - 1 - exponent, alternate);
-		*p = 0;
-		if (!alternate)
-			port_crop_zeros(text);
-		p = text + strlen(text);
 	}
 	*p = 0;
+	if ((conversion == 'g' || conversion == 'G') && !alternate)
+		port_crop_zeros(text);
 	port_put_float(out, spec, text);
 }

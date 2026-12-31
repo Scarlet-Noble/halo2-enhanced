@@ -9,16 +9,18 @@
 
 /* ---- the callers on a stack ---- */
 
-/* the callers a report names at most (port/link/name_report.py shows
-   up to twelve) */
+/* the possible return addresses the stack scan reports at most
+   (port/link/name_report.py shows up to twelve callers) */
 #define PORT_REPORT_CALLERS 12
 
-/* the stack whose frames are followed: that of the thread that crashed (start_crash.h) */
+/* The bounds of the stack whose frames are followed. port_thread_callers (start_crash.h) sets them
+   for the thread that crashed or for one that is held still. */
 static uint32_t port_walked_low, port_walked_high;
 
 static int port_program_read(uint32_t address, void *bytes, size_t length);
 
-/* Byte offsets in the Windows executable (PE) header and each section record. */
+/* Byte offsets from the image base, the PE header and each section record,
+   the size of a section record and the flag for executable sections. */
 enum
 {
 	port_pe_offset = 0x3c,
@@ -32,9 +34,10 @@ enum
 	port_section_executable = 0x20000000
 };
 
-/* Finds the span of executable sections once for the reporting thread.
-   A crash can overlap a time limit. Each thread's read callback sees its
-   own complete bounds without waiting for the other thread. */
+/* Finds the span of executable sections once for each reporting thread.
+   A crash can overlap a time limit. Each thread keeps its own code
+   bounds so it can read code without waiting for the other thread.
+   The stack bounds that port_program_read uses are shared. */
 static const struct port_program_code *port_program(void)
 {
 	static __thread struct port_program_code program;
@@ -60,7 +63,9 @@ static const struct port_program_code *port_program(void)
 	return &program;
 }
 
-/* bytes of the code or of the stack followed; 0 for any others */
+/* Copies length bytes from address into bytes and returns 1.
+   Returns 0 without copying if the range falls outside the program's
+   code span and the stack being examined. */
 static int port_program_read(uint32_t address, void *bytes, size_t length)
 {
 	const struct port_program_code *program = port_program();
@@ -74,10 +79,11 @@ static int port_program_read(uint32_t address, void *bytes, size_t length)
 	return 1;
 }
 
-/* "; stack: " and the possible return addresses found on a stack from
-   its pointer to its top (the words between are read only when the
-   pointer is inside the bounds given), nearest the pointer first;
-   nothing when none is found */
+/* Appends "; stack: " and up to PORT_REPORT_CALLERS possible return
+   addresses, nearest the stack pointer first. Returns the next free
+   position in the text. Appends nothing when it finds none.
+   STACK is the stack pointer. The words from there up to STACK_HIGH are
+   read only when the pointer is inside the bounds given. */
 static char *port_callers(char *at, const unsigned long *stack, unsigned long stack_low, unsigned long stack_high)
 {
 	const struct port_program_code *program;
@@ -99,17 +105,19 @@ static char *port_callers(char *at, const unsigned long *stack, unsigned long st
 
 /* ---- the threads' places ---- */
 
-/* the thread that crashed, for its line in the list: its id, its
-   instruction and stack pointers as the exception left them, and its
-   stack's committed part */
+/* Where a thread is: its instruction and stack pointers, and the lowest
+   address and the top of its stack's committed part. For the thread that
+   crashed the pointers are as the exception left them. The id is filled
+   in for that thread only. */
 struct port_thread_context
 {
 	unsigned long id, eip, esp, stack_low, stack_top;
 };
 
-/* 1 while the list is taken. Wait up to wait_ms sleeps of a millisecond
-   each; 1 when the list is the caller's to write. A crash or the time
-   limit goes ahead even if the wait runs out */
+/* port_places_busy is 1 while a thread writes the list.
+   port_places_take tries to claim the list for the caller. It returns 1
+   on success or 0 after at most wait_ms sleeps of one millisecond each.
+   A crash report or a time limit proceeds even if the wait expires. */
 static volatile long port_places_busy;
 
 static int port_places_take(int wait_ms)
@@ -155,8 +163,10 @@ static unsigned long port_main_stack_high, port_main_thread_id;
 #define PORT_PLACE_THREADS 512
 static unsigned long port_place_words = PORT_PLACE_WORDS;
 
-/* the fallback's thread (left out of the places, as the time limit's own
-   is), and whether the places are done */
+/* The ID of the thread that ends a timed run when it takes too long
+   (port_time_fallback in start_watch.h), and whether the threads' places
+   are done, which that thread waits for. The time limit's list leaves
+   out its own thread and the fallback thread if its ID is known. */
 static volatile unsigned long port_fallback_thread_id;
 static volatile int port_places_done;
 
@@ -173,9 +183,13 @@ typedef char port_registers_size[sizeof(struct port_registers) == 0x2cc &&
 	__builtin_offsetof(struct port_registers, esp) == 0xc4 ? 1 : -1];
 #define PORT_REGISTERS_CONTROL 0x00010001ul
 
-/* where the main thread is: held still for the moment its registers and
-   its callers are read (memory reads only: it may hold any lock), then
-   let go before the line is written */
+/* Writes a line with the main thread's place and its possible callers.
+   Writes nothing when there is no handle or the thread cannot be held.
+   Use the handle and stack top saved at startup. port_thread_hold would
+   open a new handle and query the stack again at the time limit.
+   The thread is held still while its registers and its callers are read
+   (memory reads only: it may hold any lock). It is let go before the line
+   is written. */
 static void port_main_thread_place(void)
 {
 	static struct port_registers registers __attribute__((aligned(16)));
@@ -219,6 +233,57 @@ static unsigned long port_copy_stack_words(const struct port_thread_context *pla
 	return count;
 }
 
+/* Holds a thread still and copies its instruction and stack pointers into *PLACE.
+   The caller initializes the stack bounds in *PLACE to zero. This function fills
+   them in if it gets the address of the thread's information block.
+   Returns the thread's handle, which the caller gives to port_thread_go_on.
+   On failure it returns null and puts the rest of the thread's line in *WHY.
+
+   System calls that may take a lock come before the thread is held. Read the
+   information block while the thread is held. Until then the thread may end
+   and its information block may disappear. */
+static void *port_thread_hold(unsigned long id, struct port_registers *registers, struct port_thread_context *place,
+	const char **why)
+{
+	/* THREAD_BASIC_INFORMATION gives the information block, with the stack
+	   base and limit at offsets 4 and 8. */
+	unsigned long basic[7], block = 0;
+	void *thread = OpenThread(port_thread_report_access, 0, id);
+	*why = " could not be opened (it may have ended)";
+	if (!thread)
+		return 0;
+	if (NtQueryInformationThread(thread, 0, basic, sizeof(basic), 0) == 0)
+		block = basic[1];
+	*why = " at an unknown place (it could not be held still)";
+	if (SuspendThread(thread) != 0xfffffffful)
+	{
+		registers->parts = PORT_REGISTERS_CONTROL;
+		if (GetThreadContext(thread, registers))
+		{
+			place->eip = registers->eip;
+			place->esp = registers->esp;
+			if (block)
+			{
+				place->stack_top = ((const unsigned long *)block)[1];
+				place->stack_low = ((const unsigned long *)block)[2];
+			}
+			return thread;
+		}
+		ResumeThread(thread);
+		*why = " at an unknown place (its registers could not be read)";
+	}
+	NtClose(thread);
+	return 0;
+}
+
+/* Lets a thread that port_thread_hold holds run again and closes its handle. */
+static void port_thread_go_on(void *thread)
+{
+	ResumeThread(thread);
+	NtClose(thread);
+}
+
+/* Appends the instruction pointer, stack pointer, stack top and any words copied. */
 static char *port_format_thread_place(char *at, const struct port_thread_context *place,
 	const unsigned long *words, unsigned long got)
 {
@@ -235,7 +300,7 @@ static char *port_format_thread_place(char *at, const struct port_thread_context
 	{
 		at = port_text(at, "; stack words:");
 		if (!got)
-			at = port_text(at, " none (the stack pointer is outside the thread's stack)");
+			at = port_text(at, " none (no complete aligned word within the known stack bounds)");
 		for (i = 0; i < got; i++)
 		{
 			*at++ = ' ';
@@ -245,17 +310,16 @@ static char *port_format_thread_place(char *at, const struct port_thread_context
 	return at;
 }
 
-/* The faulting thread waits in the crash filter. Use its saved exception
-   context. For other threads read the stack bounds before suspending them
-   and resume each thread before formatting its line. */
+/* Writes one thread's instruction pointer, stack pointer, stack top and
+   stack words, or a message if the thread or its registers are unavailable.
+   The faulting thread waits in the crash filter, so use its saved exception
+   context. Any other thread goes on before its line is written. */
 static void port_thread_place(unsigned long id, const struct port_thread_context *crashed)
 {
 	static unsigned long words[PORT_PLACE_WORDS_MOST];
 	static char text[PORT_PLACE_WORDS_MOST * 11 + 400];
 	struct port_thread_context place = {0};
-	unsigned long got = 0;
 	char *at = text;
-	int read = 0;
 	at = port_text(at, "port windows: thread ");
 	at = port_hex(at, id);
 	if (id == port_main_thread_id)
@@ -263,56 +327,61 @@ static void port_thread_place(unsigned long id, const struct port_thread_context
 	if (crashed)
 	{
 		place = *crashed;
-		got = port_copy_stack_words(&place, words);
-		read = 1;
+		at = port_format_thread_place(at, &place, words, port_copy_stack_words(&place, words));
 	}
 	else
 	{
-		/* THREAD_BASIC_INFORMATION gives the information block, with the stack
-		   base and limit at offsets 4 and 8. */
 		static struct port_registers registers __attribute__((aligned(16)));
-		unsigned long basic[7];
-		void *thread = OpenThread(port_thread_report_access, 0, id);
-		if (!thread)
+		const char *why;
+		void *thread = port_thread_hold(id, &registers, &place, &why);
+		if (thread)
 		{
-			at = port_text(at, " could not be opened (it may have ended)\n");
-			*at = 0;
-			port_say(text);
-			return;
-		}
-		if (NtQueryInformationThread(thread, 0, basic, sizeof(basic), 0) == 0 && basic[1])
-		{
-			place.stack_top = ((const unsigned long *)basic[1])[1];
-			place.stack_low = ((const unsigned long *)basic[1])[2];
-		}
-		if (SuspendThread(thread) != 0xfffffffful)
-		{
-			registers.parts = PORT_REGISTERS_CONTROL;
-			if (GetThreadContext(thread, &registers))
-			{
-				read = 1;
-				place.eip = registers.eip;
-				place.esp = registers.esp;
-				got = port_copy_stack_words(&place, words);
-			}
-			ResumeThread(thread);
-			if (!read)
-				at = port_text(at, " at an unknown place (its registers could not be read)");
+			const unsigned long got = port_copy_stack_words(&place, words);
+			port_thread_go_on(thread);
+			at = port_format_thread_place(at, &place, words, got);
 		}
 		else
-			at = port_text(at, " at an unknown place (it could not be held still)");
-		NtClose(thread);
+			at = port_text(at, why);
 	}
-	if (read)
-		at = port_format_thread_place(at, &place, words, got);
 	at = port_text(at, "\n");
 	*at = 0;
 	port_say(text);
 }
 
+static unsigned long port_place_ids[PORT_PLACE_THREADS];
+
+/* Puts the IDs of this process's threads into port_place_ids, without the calling thread and LEFT_OUT.
+   Returns how many there are, or -1 after a line that says that there is no list.
+   The snapshot takes the heap's lock, so no thread may be held still meanwhile. */
+static long port_threads_list(unsigned long left_out)
+{
+	/* THREADENTRY32 holds its size, a count, the thread ID, the process
+	   ID, two priorities and flags. The calling thread's information
+	   block holds the current process ID at offset 0x20. */
+	unsigned long entry[7], process, me = port_thread_id();
+	long count = 0;
+	void *snapshot;
+	__asm__ volatile("movl %%fs:0x20, %0" : "=r"(process));
+	snapshot = CreateToolhelp32Snapshot(0x4ul, 0);
+	if (snapshot == (void *)-1)
+	{
+		port_say("port windows: the threads' places: the system's list of threads could not be read\n");
+		return -1;
+	}
+	entry[0] = sizeof(entry);
+	if (Thread32First(snapshot, entry))
+		do
+		{
+			if (entry[3] == process && entry[2] != me && entry[2] != left_out && count < PORT_PLACE_THREADS)
+				port_place_ids[count++] = entry[2];
+			entry[0] = sizeof(entry);
+		} while (Thread32Next(snapshot, entry));
+	NtClose(snapshot);
+	return count;
+}
+
 /* Reports where the process's threads are at a crash, at the time limit or on request.
-   Takes a snapshot of the system's thread list before suspending any thread because the snapshot takes
-   the heap's lock. Selects up to PORT_PLACE_THREADS threads of this process, excluding the calling thread.
+   Selects up to PORT_PLACE_THREADS threads of this process, excluding the calling thread.
    A line before the list gives the thread count and one after it gives the number of lines written.
 
    At a crash, adds the faulting thread first, with the registers saved by the exception.
@@ -321,30 +390,12 @@ static void port_thread_place(unsigned long id, const struct port_thread_context
    the request whose thread writes the report. */
 static void port_threads_places(const struct port_thread_context *crashed, unsigned long request)
 {
-	static unsigned long ids[PORT_PLACE_THREADS];
-	/* THREADENTRY32: its size, a count, the thread's id, its process's
-	   id, two priorities and flags */
-	unsigned long entry[7], process, me = port_thread_id(), count = 0, i;
-	unsigned long fallback = __atomic_load_n(&port_fallback_thread_id, __ATOMIC_SEQ_CST);
+	const long count = port_threads_list(crashed ? crashed->id : __atomic_load_n(&port_fallback_thread_id, __ATOMIC_SEQ_CST));
 	char text[360], *at = text;
-	void *snapshot;
-	__asm__ volatile("movl %%fs:0x20, %0" : "=r"(process));
-	snapshot = CreateToolhelp32Snapshot(0x4ul, 0);
-	if (snapshot == (void *)-1)
-	{
-		port_say("port windows: the threads' places: the system's list of threads could not be read\n");
+	long i;
+	if (count < 0)
 		return;
-	}
-	entry[0] = sizeof(entry);
-	if (Thread32First(snapshot, entry))
-		do
-		{
-			if (entry[3] == process && entry[2] != me && (crashed ? entry[2] != crashed->id : entry[2] != fallback) &&
-				count < PORT_PLACE_THREADS)
-				ids[count++] = entry[2];
-			entry[0] = sizeof(entry);
-		} while (Thread32Next(snapshot, entry));
-	NtClose(snapshot);
+	const unsigned long total = (unsigned long)count + (crashed ? 1 : 0);
 	if (request)
 	{
 		at = port_text(at, "port windows: the threads at request ");
@@ -354,7 +405,7 @@ static void port_threads_places(const struct port_thread_context *crashed, unsig
 	else
 		at = port_text(at, crashed ? "port windows: the threads at the crash: " :
 			"port windows: the threads at the time limit: ");
-	at = port_decimal(at, count + (crashed ? 1 : 0));
+	at = port_decimal(at, total);
 	at = port_text(at, crashed ? " (the thread that crashed first, as the exception left it; the report's own thread "
 		"left out), each other held still in turn; up to " : request ? " (the requests' own thread left out), each "
 		"held still in turn; up to " : " (the time limit's own two left out), each held still in turn; up to ");
@@ -365,10 +416,10 @@ static void port_threads_places(const struct port_thread_context *crashed, unsig
 	if (crashed)
 		port_thread_place(crashed->id, crashed);
 	for (i = 0; i < count; i++)
-		port_thread_place(ids[i], 0);
+		port_thread_place(port_place_ids[i], 0);
 	at = text;
 	at = port_text(at, "port windows: the threads' places end (lines written: ");
-	at = port_decimal(at, count + (crashed ? 1 : 0));
+	at = port_decimal(at, total);
 	at = port_text(at, ")\n");
 	*at = 0;
 	port_say(text);

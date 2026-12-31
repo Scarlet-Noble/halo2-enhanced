@@ -115,14 +115,16 @@ PORT_HALVES void port_halves_store_si256(__m256i *p, __m256i v)
 #define port_halves_castps_si256(v) ((__m256i)(v))
 #define port_halves_castsi256_ps(v) ((__m256)(v))
 #define port_halves_castsi256_si128(v) port_halves_lowi(v)
-/* (the upper half of what a cast widens is always given next) */
+/* Widen four lanes to eight. The x86 casts leave the upper half undefined.
+   Every caller fills it next with an insert, so any value may stand there. */
 #define port_halves_castps128_ps256(v) port_halves_both((v), (v))
 #define port_halves_castsi128_si256(v) port_halves_bothi((v), (v))
 /* WHICH is 1, the upper half, wherever it is asked for */
 #define port_halves_insertf128_ps(v, half, which) port_halves_both(port_halves_low(v), (half))
 #define port_halves_inserti128_si256(v, half, which) port_halves_bothi(port_halves_lowi(v), (half))
 #define port_halves_extracti128_si256(v, which) port_halves_highi(v)
-/* the halves the other way round (the one order asked for, 1, of one register twice) */
+/* Swaps the two halves of v. This is right only for the arguments the
+   renderer passes: the same register as v and as same, and 1 as order. */
 #define port_halves_permute2x128_si256(v, same, order) port_halves_bothi(port_halves_highi(v), port_halves_lowi(v))
 PORT_HALVES __m256i port_halves_broadcastsi128_si256(__m128i v) { return port_halves_bothi(v, v); }
 PORT_HALVES __m256i port_halves_broadcastd_epi32(__m128i v)
@@ -146,8 +148,11 @@ PORT_HALVES __m256i port_halves_sll_epi32(__m256i v, __m128i n)
 {
 	return port_halves_bothi(_mm_sll_epi32(port_halves_lowi(v), n), _mm_sll_epi32(port_halves_highi(v), n));
 }
-/* Makes a mask with bit n set in each lane (0 <= n <= 31).
-   Adding n to the exponent of 1.0f gives 2^n before conversion to an integer. */
+/* Make a mask with bit n set in each lane (0 <= n <= 31).
+   Adding n to the exponent of 1.0f gives 2^n. For n = 31 the result
+   exceeds the signed integer range. The x86 conversion returns
+   0x80000000 in that case, exactly the mask we need. graphics_neon.h
+   gives the same result on ARM. */
 PORT_HALVES __m128i port_halves_bit(__m128i n)
 {
 	return _mm_cvttps_epi32(_mm_castsi128_ps(_mm_add_epi32(_mm_slli_epi32(n, 23), _mm_set1_epi32(0x3f800000))));

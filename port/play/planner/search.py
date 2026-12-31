@@ -1,5 +1,7 @@
-"""Find a route over one structure's floors. Exclude shut doors and penalise routes near falls
-or places where the unit got stuck."""
+"""Find routes over one structure's floors and map the ground around a point.
+Start with Search.way to find a route. It excludes shut doors and adds a cost near falls
+and places where the unit got stuck. Search.smooth replaces stretches of the route with
+straight walks. Grid.ground marks floors, walls and falls on a local map."""
 import heapq
 import math
 
@@ -10,7 +12,13 @@ MOST = 900000           # the places one search looks at
 STEEP = 1.0             # rise per horizontal unit above which a climb of more than 0.5 costs extra
 HELD = 30.0             # what a place that held the unit costs more
 JUMP_PENALTY, STEEP_PENALTY = 3.0, 15.0
-EDGE_WEIGHT, FALL_WEIGHT = 0.15, 0.8       # extra cost per unit of travel
+LIFT_RADIUS_SQUARED = 50                   # squared distance in grid columns, exclusive
+LIFT_APPROACH_PENALTY, LIFT_RIDE_COST = 2.0, 3.0
+EDGE_WEIGHT, FALL_WEIGHT = 0.15, 0.8       # extra cost per unit of the step's base cost
+FALL_MAX_RISE, FALL_MAX_DROP = 1.3, 3.0    # nearby floors that count when scoring a fall
+STEP_MARGIN = 0.4                          # clearance from shut doors and kill volumes
+SHORTCUT_MARGIN = 0.3                      # clearance from shut doors alone
+SHORTCUT_LIMIT = 50                        # exclusive upper bound on the route index difference
 INITIAL_COST_LIMIT = 1e9                   # a first route to a place must cost less than this
 SIDES = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
 
@@ -65,26 +73,31 @@ class Grid(menu_fight.Ways):
                 for y in range(column[1] - reach, column[1] + reach + 1)
                 for i, h in enumerate(self.mesh.floors.get((x, y), ())) if abs(h - height) < close]
 
+    def wall_layers(self, z):
+        """Return the mask of layers where a solid column blocks the unit standing at height z."""
+        return self.mesh.layers(z + 0.3, z + 1.2)
+
     def deep(self, place):
         """Score the risk of a fall in eight directions. Stop at a wall. A missing floor within two columns
         adds 1, one three or four columns away adds 0.4. The unit can stray 0.8 from its route."""
         got = self.falls.get(place)
         if got is None:
             z, got, mesh = self.height(place), 0, self.mesh
-            body = mesh.layers(z + 0.3, z + 1.2)
+            body = self.wall_layers(z)
             for dx, dy in SIDES:
                 for k in (1, 2, 3, 4):
                     column = (place[0] + dx * k, place[1] + dy * k)
                     if mesh.solid.get(column, 0) & body:
                         break                       # (a wall)
-                    if not any(-1.3 <= z - h <= 3.0 for h in mesh.floors.get(column, ())):
+                    if not any(-FALL_MAX_DROP <= h - z <= FALL_MAX_RISE for h in mesh.floors.get(column, ())):
                         got += 1.0 if k < 3 else 0.4
                         break
             self.falls[place] = got
         return got
 
     def floor_near(self, box, reach=4.0):
-        """Whether any floor of the structure is nearer to a trigger volume than that."""
+        """Return True if any floor is less than reach units from the volume's target area.
+        Use the distance from off_box, which adds the horizontal and vertical distances."""
         left, size, cell, floors = off_box(box), box.extent, menu_fight.CELL, self.mesh.floors
         ends = [[box.corner[k] + box.forward[k] * a * size[0] + box.left[k] * b * size[1] + box.up[k] * c * size[2] for a in (0, 1)
                  for b in (0, 1) for c in (0, 1)]
@@ -99,7 +112,7 @@ class Grid(menu_fight.Ways):
         "#" marks a wall or a narrower gap."""
         size, z, mesh = menu_fight.CELL, at[2], self.mesh
         x, y, n = int(at[0] // size), int(at[1] // size), int(reach / size)
-        body = mesh.layers(z + 0.3, z + 1.2)
+        body = self.wall_layers(z)
 
         def letter(column):
             if any(-1.5 <= h - z <= 1.3 for h in mesh.floors.get(column, ())):
@@ -117,7 +130,8 @@ class Grid(menu_fight.Ways):
 
 
 class Search:
-    """Finds a route over one grid's floors. Steps avoid shut doors and kill volumes. Shortcuts may cross kill volumes.
+    """Finds a route over one grid's floors. Step destinations avoid shut doors and kill volumes.
+    Shortcuts may cross kill volumes.
     most_drop limits a single drop. most_cost limits the cost so far plus the estimated distance left
     so an unreachable goal need not send the search over the whole grid."""
 
@@ -135,19 +149,20 @@ class Search:
         for place in self.grid.around(column, 2, point[2], 1.0) if column else ():
             self.worse[place] = HELD
 
-    def add_column(self, foot, top):
-        """Add a lift from foot to top. Only the centre column carries the unit.
+    def add_lift(self, foot, top):
+        """Add a lift from foot to top. Only the center column carries the unit.
         Make nearby steps cost more and guard against dropping into the lift."""
         self.lifts.append(foot)
         low, high = self.grid.place(foot, 2), self.grid.place(top, 2)
         if not low:
             return
         z = self.grid.height(low)
-        for place in self.grid.around(low, 7, z, 0.6):
-            if 0 < (place[0] - low[0]) ** 2 + (place[1] - low[1]) ** 2 < 50:
-                self.worse[place] = max(self.worse.get(place, 0.0), 2.0)
+        reach = math.isqrt(LIFT_RADIUS_SQUARED - 1)
+        for place in self.grid.around(low, reach, z, 0.6):
+            if 0 < (place[0] - low[0]) ** 2 + (place[1] - low[1]) ** 2 < LIFT_RADIUS_SQUARED:
+                self.worse[place] = max(self.worse.get(place, 0.0), LIFT_APPROACH_PENALTY)
         for place in self.grid.around(low, 0, z, 0.5) if high else ():
-            self.carried.setdefault(place, []).append((high, 3.0, "carried"))
+            self.carried.setdefault(place, []).append((high, LIFT_RIDE_COST, "carried"))
 
     def way(self, start, left):
         """Return (route, goal reached, distance left). Each route step is (place, how it was reached).
@@ -175,29 +190,36 @@ class Search:
             for _ in range(3):
                 before, _ = came[back]
                 back = before or back
-            base, height = grid.point(back), grid.height(place)
-            for other, length, how in grid.steps(place) + self.carried.get(place, []):
-                if other in done or how == "jump" and self.no_jumps:
+            for other, how, step_cost in self.steps_from(place, grid.point(back), done):
+                point, candidate_cost = grid.point(other), cost[place] + step_cost
+                if candidate_cost >= cost.get(other, INITIAL_COST_LIMIT):
                     continue
-                point = grid.point(other)
-                if how == "drop" and height - point[2] > self.most_drop:
+                if within(point, self.barred, STEP_MARGIN):
+                    done.add(other)
                     continue
-                if how != "carried" and base[2] - point[2] > 1.0 and any(math.dist(point[:2], foot[:2]) < 1.0
-                                                                         for foot in self.lifts):
-                    continue
-                extra_cost = self.worse.get(other, 0.0) + (JUMP_PENALTY if how == "jump" else 0.0)
-                cost_per_unit = 1.0 + EDGE_WEIGHT * grid.edge(other) + FALL_WEIGHT * grid.deep(other)
-                candidate_cost = cost[place] + length * cost_per_unit + extra_cost
-                if how == "walk" and point[2] - base[2] > max(0.5, STEEP * math.dist(point[:2], base[:2])):
-                    candidate_cost += STEEP_PENALTY
-                if candidate_cost < cost.get(other, INITIAL_COST_LIMIT):
-                    if within(point, self.barred, 0.4):
-                        done.add(other)
-                        continue
-                    cost[other], came[other] = candidate_cost, (place, how)
-                    to_go, _ = left(point)
-                    heapq.heappush(heap, (candidate_cost + to_go, other))
+                cost[other], came[other] = candidate_cost, (place, how)
+                to_go, _ = left(point)
+                heapq.heappush(heap, (candidate_cost + to_go, other))
         return self.trail(came, closest), False, nearest
+
+    def steps_from(self, place, base, done):
+        """The steps that may be taken from a place to places not yet done, each as (place, how it is reached, its cost).
+        base is where the way was a few steps before, from which a climb or a descent is measured."""
+        grid = self.grid
+        for other, length, how in grid.steps(place) + self.carried.get(place, []):
+            if other in done or how == "jump" and self.no_jumps:
+                continue
+            point = grid.point(other)
+            if how == "drop" and grid.height(place) - point[2] > self.most_drop:
+                continue
+            if how != "carried" and base[2] - point[2] > 1.0 and any(math.dist(point[:2], foot[:2]) < 1.0
+                                                                     for foot in self.lifts):
+                continue
+            cost_per_unit = 1.0 + EDGE_WEIGHT * grid.edge(other) + FALL_WEIGHT * grid.deep(other)
+            cost = length * cost_per_unit + self.worse.get(other, 0.0) + (JUMP_PENALTY if how == "jump" else 0.0)
+            if how == "walk" and point[2] - base[2] > max(0.5, STEEP * math.dist(point[:2], base[:2])):
+                cost += STEEP_PENALTY
+            yield other, how, cost
 
     @staticmethod
     def trail(came, place):
@@ -210,8 +232,9 @@ class Search:
         return out[::-1]
 
     def safe(self, found, i, k):
-        """Check that a shortcut stays on floors, clears shut doors and never exceeds the original route's
-        highest fall risk between i and k."""
+        """Return True if every interior sample of the shortcut has a floor, clears shut doors
+        and has no greater fall risk than the highest on the route from i through k.
+        The caller uses grid.straight to check that the unit can walk the line."""
         grid = self.grid
         a, b = grid.point(found[i][0]), grid.point(found[k][0])
         most = max(grid.deep(place) for place, _ in found[i:k + 1])
@@ -222,7 +245,7 @@ class Search:
             if place is None or grid.deep(place) > most:
                 return False
             z = grid.height(place)
-            if within((x, y, z), self.doors, 0.3):
+            if within((x, y, z), self.doors, SHORTCUT_MARGIN):
                 return False
         return True
 
@@ -233,7 +256,7 @@ class Search:
         while i < len(found) - 1:
             j = i + 1
             if found[j][1] == "walk":
-                for k in range(j + 1, min(len(found), i + 50)):
+                for k in range(j + 1, min(len(found), i + SHORTCUT_LIMIT)):
                     if found[k][1] != "walk":
                         break
                     if self.grid.straight(found[i][0], found[k][0]) and self.safe(found, i, k):

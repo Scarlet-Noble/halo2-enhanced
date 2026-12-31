@@ -1,33 +1,39 @@
 /* port/graphics/graphics_plan.c: what a draw's state asks of each of its pixels,
-   worked out once a draw: its *plan*. Here a plan is made, begun by a band and
-   ended, one pixel goes through it, and its check counts and reports. The steps
-   a plan's pixels take are in files of their own:
+   worked out once a draw: its *plan*. Start with port_plan_begin_in, which makes
+   a plan. port_pixel_plan_band begins it on a band, and port_pixel_plan_end ends
+   it. port_pixel_plan_shade takes one pixel through it, and
+   port_pixel_plan_finish does a pixel's alpha test and blend. The plan's check
+   counts and reports here too. The other steps a plan's pixels take are in files
+   of their own:
 
-     graphics_plan_colour.c     the draw's colour program, for one pixel and
+     graphics_plan_color.c      the draw's color program, for one pixel and
                                 for a span of four
      graphics_plan_levels.c     the levels of detail
      graphics_plan_unchanged.c  the pixels a draw leaves as they were
      graphics_wide.c            four or eight pixels side by side from end to
                                 end, the way nearly every draw goes
 
-   Every step takes the same numbers in the same order as the plain way does
-   (graphics_pixel.c), so each pixel has the same bytes, whatever the form. */
+   Each form aims to give each pixel the same bytes as the plain way
+   (graphics_pixel.c). Some steps can skip work that cannot change them. */
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#include "graphics_plan.h"
+#include "graphics_settings.h"
+#include "graphics_combiners.h"
+#include "graphics_shader_internal.h"   /* final combiner flags */
 
 /* ---- a draw's plan ----
 
    The plain way decodes each combiner stage's words, converts the constants
    from theirs, works out the stages' level-of-detail numbers and copies a sampler
-   for levels that need one, pixel after pixel. A plan does that work once
-   a draw (port_pixel_plan_begin):
+   for levels that need one, pixel after pixel. A plan prepares the following
+   once a draw (port_pixel_plan_begin). Paths that use port_pixel_textures
+   can still work out level-of-detail numbers and copy samplers per pixel:
 
-   - the colour program decoded, its constants as floats (graphics_plan_colour.c);
+   - the color program decoded, its constants as floats (graphics_plan_color.c);
    - each stage's level-of-detail numbers (port_stage_lod_numbers');
    - each level of a flat texture or of a cube map's face as a sampler of its own,
      with its swizzle's masks and how its texels are read;
@@ -35,8 +41,10 @@
 
    HALO2_PORT_PIXEL_PLAN selects how to draw. Unset or 1 uses the plan by default.
    Set it to 0 to use the plain way alone as the reference. Set it to check to
-   run both ways on draws that get a plan. The check compares each pixel's level
-   of detail, color, alpha test and blend results, and bytes written bit for bit.
+   run both ways on draws that get a plan. The check compares levels of detail,
+   colors, alpha tests and blend results bit for bit. When the plain rasterizer
+   uses the faster rounding to the nearest integer, it also compares the two
+   ways of packing a color into bytes before it applies the write mask.
    It keeps the plan's result and prints the counts on the error output
    ("graphics: pixel plan check: ..."). */
 
@@ -66,18 +74,20 @@ struct port_plan_wait port_plan_waits[PORT_PLAN_BANDS];
 /* (whether the plan's and machine code's last report is registered) */
 int port_plan_last_told;
 
+enum { PORT_PIXEL_PLAN_CHECK = 2 };
+
+/* Return what HALO2_PORT_PIXEL_PLAN asks for: 0 the plain way alone, 1 plans,
+   2 plans compared with the plain way (the check). With the check on, the first
+   call also registers the last report for the program's end. */
 int port_pixel_plan_mode(void)
 {
 	static int mode = -1;
 	if (mode < 0)
 	{
-		char const *asked = getenv("HALO2_PORT_PIXEL_PLAN");
-		int got = !asked || strcmp(asked, "0") != 0 ? 1 : 0;
-		if (asked && strcmp(asked, "check") == 0)
-			got = 2;
-		if (got == 2)
+		int const asked = port_graphics_check_mode(getenv("HALO2_PORT_PIXEL_PLAN"));
+		if (asked == PORT_PIXEL_PLAN_CHECK)
 			port_at_end(port_plan_last_report, &port_plan_last_told);
-		mode = got;
+		mode = asked;
 	}
 	return mode;
 }
@@ -96,9 +106,9 @@ int port_pixel_span_mode(void)
 	return mode;
 }
 
-/* 1 when lrintf (the x87 unit's rounding on the 32-bit host) and a float
-   added to 2^23 (the unit floats are added in) both round to the nearest,
-   ties to even: the start-up's rounding, which the game keeps */
+/* 1 when lrintf and a float added to 2^23 both round to the nearest,
+   ties to even: the start-up's rounding, which the game keeps.
+   On 32-bit x86 these tests check x87 and SSE rounding separately. */
 int port_pixel_rounds_nearest(void)
 {
 	volatile float half = 2.5f, odd = 3.5f, big = 8388608.0f;
@@ -106,14 +116,22 @@ int port_pixel_rounds_nearest(void)
 	return lrintf(a) == 2 && lrintf(b) == 4 && (a + c) - c == 2.0f && (b + c) - c == 4.0f;
 }
 
-/* one level of a stage's texture as the plan reads it, its sampler copy
-   made (port_plan_level_of, port_plan_face_level_of) */
-static void port_plan_level_finish(struct port_plan_level *l)
+/* A power-of-two size wraps by masking. All other cases leave the coordinate unchanged. */
+static inline __attribute__((always_inline)) DWORD port_wrap_mask(DWORD address, DWORD size)
+{
+	return address == D3DTADDRESS_WRAP && !(size & (size - 1)) ? size - 1 : ~(DWORD)0;
+}
+
+/* Finish the level after the caller fills in its sampler l->s. Set the
+   size as floats, wrap masks, limits and texel reader. Alternate tiles so
+   adjacent levels can keep their compressed blocks at the same time.
+   Leave the choice of a cached level open. */
+static void port_plan_level_finish(struct port_plan_level *l, DWORD level)
 {
 	l->width = (float)l->s.width;
 	l->height = (float)l->s.height;
-	l->wrap_u = l->s.address_u == 1 && !(l->s.width & (l->s.width - 1)) ? l->s.width - 1 : ~(DWORD)0;
-	l->wrap_v = l->s.address_v == 1 && !(l->s.height & (l->s.height - 1)) ? l->s.height - 1 : ~(DWORD)0;
+	l->wrap_u = port_wrap_mask(l->s.address_u, l->s.width);
+	l->wrap_v = port_wrap_mask(l->s.address_v, l->s.height);
 	l->scale_and_wrap[0] = l->s.linear ? 1.0f : l->width;
 	l->scale_and_wrap[1] = l->s.linear ? 1.0f : l->height;
 	memcpy(&l->scale_and_wrap[2], &l->wrap_u, sizeof(float));
@@ -121,7 +139,7 @@ static void port_plan_level_finish(struct port_plan_level *l)
 	l->limits_and_wrap_w[0] = (int)l->s.width - 1;
 	l->limits_and_wrap_w[1] = (int)l->s.height - 1;
 	l->limits_and_wrap_w[2] = (int)l->s.depth - 1;
-	l->limits_and_wrap_w[3] = l->s.address_w == 1 && !(l->s.depth & (l->s.depth - 1)) ? (int)l->s.depth - 1 : -1;
+	l->limits_and_wrap_w[3] = (int)port_wrap_mask(l->s.address_w, l->s.depth);
 	l->depth_scale[0] = (float)l->s.depth;
 	l->swizzle_mask = l->swizzle_common = 0;
 	__atomic_store_n(&l->kept, NULL, __ATOMIC_RELAXED);
@@ -145,13 +163,13 @@ static void port_plan_level_finish(struct port_plan_level *l)
 			l->swizzle_common = common;
 		}
 	}
+	l->tile = level & 1;
 }
 
 void port_plan_level_of(struct port_plan_level *l, struct port_sampler const *s, DWORD level)
 {
 	port_sampler_level_of(s, level, &l->s);
-	port_plan_level_finish(l);
-	l->tile = level & 1;
+	port_plan_level_finish(l, level);
 }
 
 /* one level of one face of a cube map */
@@ -159,8 +177,7 @@ static void port_plan_face_level_of(struct port_plan_level *l, struct port_sampl
 	size_t face_offset)
 {
 	port_sampler_face_level(s, level, face_offset, &l->s);
-	port_plan_level_finish(l);
-	l->tile = level & 1;
+	port_plan_level_finish(l, level);
 }
 
 /* 1 when the final combiner reads V1 + R0 as it is (not inverted, not its
@@ -170,10 +187,10 @@ static int port_final_sum_open(struct port_pixel_state const *state)
 {
 	DWORD abcd = state->definition.PSFinalCombinerInputsABCD;
 	int shift;
-	if (!state->program || (state->definition.PSFinalCombinerInputsEFG & 0x80))
+	if (!state->program || (state->definition.PSFinalCombinerInputsEFG & PORT_FINAL_CLAMP_SUM))
 		return 0;
 	for (shift = 0; shift < 32; shift += 8)
-		if (((abcd >> shift) & 0x3f) == PORT_REG_V1R0)
+		if (((abcd >> shift) & PORT_FINAL_INPUT_MASK) == PORT_REG_V1R0)
 			return 1;
 	return 0;
 }
@@ -197,7 +214,7 @@ static int port_pixel_signs(struct port_pixel_state const *state)
    and less than PORT_ALPHA_KILLED. The span marks that lane and continues
    with the others. The mark replaces the pixel's alpha with PORT_PIXEL_LEFT_OUT,
    a NaN whose top fraction bit is 0. No sum, product or bound produces that
-   kind of NaN, so graphics_raster_lanes.h recognizes it by its bits alone
+   kind of NaN, so graphics_raster_lanes_finish.h recognizes it by its bits alone
    when it finishes the span.
 
    HALO2_PORT_PIXEL_KILL allows this test when unset or 1. Set it to 0 to
@@ -215,8 +232,8 @@ static int port_plan_kill_of(struct port_pixel_state const *state)
 	if (!port_pixel_kill_value || !state->program || !port_pixel_wide_mode())
 		return 0;
 	for (stage = 0; stage < PORT_TEXTURE_STAGES; stage++)
-		if ((state->kill >> stage & 1) && ((state->texture_modes[stage] != 1 && state->texture_modes[stage] != 6) ||
-			!state->samplers[stage].on || state->samplers[stage].kind == PORT_TEXEL_DEPTH24))
+		if ((state->kill >> stage & 1) && ((state->texture_modes[stage] != PORT_MODE_FLAT &&
+			state->texture_modes[stage] != PORT_MODE_BUMP) || !state->samplers[stage].on || state->samplers[stage].kind == PORT_TEXEL_DEPTH24))
 			return 0;
 	return 1;
 }
@@ -233,17 +250,16 @@ static void port_plan_texture_begin(struct port_pixel_plan *plan, struct port_pi
 	DWORD level, face;
 	port_stage_lod_numbers(s, t->numbers);
 	t->most = spreads ? port_sampler_spread(s) : 1;
-	if (mode == 3 && s->on)
+	if (mode == PORT_MODE_CUBE && s->on)
 		plan->cube_lods |= 1u << stage;
-	/* port_pixel_textures' cases (any other mode leaves the stage's register as
-	   it is) */
-	if ((mode >= 1 && mode <= 4) || mode == 6 || mode == 9 || mode == 11 || mode == 12 || mode == 17)
+	/* (any other mode leaves the stage's register as it is) */
+	if (port_pixel_mode_reads(mode) || mode == PORT_MODE_COORDINATES || mode == PORT_MODE_DOT)
 		plan->used[plan->used_count++] = stage;
-	t->fast = own && (mode == 1 || mode == 6 || mode == 9) && !s->cube;
+	t->fast = own && port_pixel_mode_reads_flat(mode) && !s->cube;
 	if (t->fast)
 		for (level = 0; level < s->mip_levels && level < PORT_SAMPLER_LEVELS; level++)
 			port_plan_level_of(&t->level[level], s, level);
-	t->cube_fast = own && (mode == 3 || mode == 11 || mode == 12) && s->cube;
+	t->cube_fast = own && port_pixel_mode_reads_cube(mode) && s->cube;
 	if (t->cube_fast)
 		for (face = 0; face < 6; face++)
 			for (level = 0; level < s->mip_levels && level < PORT_SAMPLER_LEVELS; level++)
@@ -258,13 +274,13 @@ static struct port_pixel_plan *port_plan_begin_in(struct port_pixel_plan *plan, 
 	int const mode = port_pixel_plan_mode();
 	unsigned const spreads = port_pixel_spreads(state);
 	DWORD stage;
-	/* (a V1 + R0 past 1 and a colour sign on a texture that is not a pair are
+	/* (a V1 + R0 past 1 and a color sign on a texture that is not a pair are
 	   port_pixel_shade's alone so far: such a draw goes a pixel at a time) */
 	if (!mode || (state->kill && !port_plan_kill_of(state)) || port_final_sum_open(state) ||
 		port_pixel_signs(state) || __sync_lock_test_and_set(&plan->busy, 1))
 		return NULL;
 	plan->kill = state->kill;
-	plan->check = mode == 2;
+	plan->check = mode == PORT_PIXEL_PLAN_CHECK;
 	plan->nearest = port_pixel_rounds_nearest();
 	plan->program = state->program;
 	plan->fog = state->fog;
@@ -282,7 +298,7 @@ static struct port_pixel_plan *port_plan_begin_in(struct port_pixel_plan *plan, 
 	   ways are drawn and compared */
 	plan->code = NULL;
 	plan->code_check = 0;
-	if (port_pixel_code_mode() == 2)
+	if (port_pixel_code_mode() == PORT_PIXEL_CODE_CHECK)
 		port_plan_code_of(plan);
 	/* the spans' pixels side by side */
 	port_plan_wide_of(plan, state);
@@ -299,7 +315,7 @@ static struct port_pixel_plan *port_plan_begin_in(struct port_pixel_plan *plan, 
 		port_kept_ahead(plan, state);
 		port_plan_alike_of(plan, state);
 	}
-	if (!plan->code && (!port_plan_eight_of(plan, state) || port_pixel_wide_mode() == 2))
+	if (!plan->code && (!port_plan_eight_of(plan, state) || port_pixel_wide_mode() == PORT_PIXEL_WIDE_CHECK))
 		port_plan_code_of(plan);
 	/* (one step, plans being begun on several threads) */
 	plan->draws = __atomic_add_fetch(&port_plan_draws_all, 1, __ATOMIC_RELAXED);
@@ -322,7 +338,7 @@ struct port_pixel_plan *port_pixel_plan_begin_at(struct port_pixel_state const *
 void port_pixel_plan_band(struct port_pixel_plan *plan, unsigned band, struct port_pixel_state const *state)
 {
 	struct port_plan_band *b = &port_plan_bands[band];
-	port_wide_band_begin(plan, band);
+	port_wide_band_begin(plan, band, state);
 	/* the draw's constants in the band's slots, and in the span's slots,
 	   each part in every pixel's lane */
 	if (plan->program)
@@ -351,10 +367,26 @@ int port_pixel_plan_checking(struct port_pixel_plan const *plan)
 
 /* ---- the check's reports ---- */
 
-static unsigned long port_code_totals[2];   /* spans run both ways, different */
-static unsigned long port_plan_totals[6];   /* compared, colour, level of detail, alpha test and blend, bytes, bytes compared */
+struct port_check_totals
+{
+	unsigned long compared, color_different, lod_different, finish_different;
+	unsigned long bytes_compared, bytes_different;
+	unsigned long code_compared, code_different;
+};
+
+struct port_last_report
+{
+	unsigned long draws, different;
+	int reported;
+};
+
+/* the differences reported so far, the ones not printed too */
 static unsigned port_plan_reported;
 
+/* Print one difference that the check found: WHAT differs, the bits of both
+   values (the line calls the plain way the interpreter), whether the draw has
+   a program, its stage count and its texture modes.
+   Only the first 20 are printed. */
 void port_plan_report_difference(char const *what, struct port_pixel_state const *state, float const plan_value[4],
 	float const reference[4])
 {
@@ -388,42 +420,61 @@ static void port_plan_span_lods_report(char const *when)
 /* the checks' totals, the sums of the bands' counts (each count grows
    only, written by the thread that holds its band; a sum taken while bands
    draw may lack their last counts, and the next has them) */
-static void port_plan_sum_totals(void)
+static struct port_check_totals port_plan_sum_totals(void)
 {
-	unsigned long plan_sums[6] = { 0, 0, 0, 0, 0, 0 }, code_sums[2] = { 0, 0 };
+	struct port_check_totals totals = { 0 };
 	DWORD band;
 	for (band = 0; band < PORT_PLAN_BANDS; band++)
 	{
 		struct port_plan_band const *b = &port_plan_bands[band];
-		plan_sums[0] += __atomic_load_n(&b->compared, __ATOMIC_RELAXED);
-		plan_sums[1] += __atomic_load_n(&b->colour_different, __ATOMIC_RELAXED);
-		plan_sums[2] += __atomic_load_n(&b->lod_different, __ATOMIC_RELAXED);
-		plan_sums[3] += __atomic_load_n(&b->finish_different, __ATOMIC_RELAXED);
-		plan_sums[4] += __atomic_load_n(&b->bytes_different, __ATOMIC_RELAXED);
-		plan_sums[5] += __atomic_load_n(&b->bytes_compared, __ATOMIC_RELAXED);
-		code_sums[0] += __atomic_load_n(&b->code_compared, __ATOMIC_RELAXED);
-		code_sums[1] += __atomic_load_n(&b->code_different, __ATOMIC_RELAXED);
+		totals.compared += __atomic_load_n(&b->compared, __ATOMIC_RELAXED);
+		totals.color_different += __atomic_load_n(&b->color_different, __ATOMIC_RELAXED);
+		totals.lod_different += __atomic_load_n(&b->lod_different, __ATOMIC_RELAXED);
+		totals.finish_different += __atomic_load_n(&b->finish_different, __ATOMIC_RELAXED);
+		totals.bytes_different += __atomic_load_n(&b->bytes_different, __ATOMIC_RELAXED);
+		totals.bytes_compared += __atomic_load_n(&b->bytes_compared, __ATOMIC_RELAXED);
+		totals.code_compared += __atomic_load_n(&b->code_compared, __ATOMIC_RELAXED);
+		totals.code_different += __atomic_load_n(&b->code_different, __ATOMIC_RELAXED);
 	}
-	memcpy(port_plan_totals, plan_sums, sizeof(port_plan_totals));
-	memcpy(port_code_totals, code_sums, sizeof(port_code_totals));
+	return totals;
+}
+
+/* Count differences before packing the pixel into bytes. */
+static inline __attribute__((always_inline)) unsigned long port_plan_differences(struct port_check_totals const *totals)
+{
+	return totals->color_different + totals->lod_different + totals->finish_different;
 }
 
 /* Print the pixel comparisons followed by the span level counts. */
-static void port_plan_report_totals(unsigned long draws, char const *when)
+static void port_plan_report_totals(struct port_check_totals const *totals, unsigned long draws, char const *when)
 {
 	fprintf(stderr, "graphics: pixel plan check: %s%lu draws, %lu pixels shaded both ways, %lu different "
-		"(colour %lu, level of detail %lu, alpha test and blend %lu); %lu pixels' bytes compared, %lu different\n",
-		when, draws, port_plan_totals[0], port_plan_totals[1] + port_plan_totals[2] + port_plan_totals[3],
-		port_plan_totals[1], port_plan_totals[2], port_plan_totals[3], port_plan_totals[5], port_plan_totals[4]);
+		"(color %lu, level of detail %lu, alpha test and blend %lu); %lu pixels' bytes compared, %lu different\n",
+		when, draws, totals->compared, port_plan_differences(totals), totals->color_different,
+		totals->lod_different, totals->finish_different, totals->bytes_compared, totals->bytes_different);
 	port_plan_span_lods_report(when);
 }
 
 /* Print the comparisons between generated code and the span combiners. */
-static void port_code_report_totals(unsigned long draws, char const *when)
+static void port_code_report_totals(struct port_check_totals const *totals, unsigned long draws, char const *when)
 {
 	fprintf(stderr, "graphics: pixel code check: %s%lu draws with code (%lu left to the combiners), "
 		"%lu spans run both ways, %lu different\n", when, draws, port_code_refused_all,
-		port_code_totals[0], port_code_totals[1]);
+		totals->code_compared, totals->code_different);
+}
+
+/* Record the first report, a change in differences or another 500 draws. Return 1 when a report is due. */
+static inline __attribute__((always_inline)) int port_plan_report_due(struct port_last_report *last, unsigned long draws,
+	unsigned long different)
+{
+	/* Setup numbers plans on several threads. A plan that ends later can
+	   have a slightly earlier number, even across the counter's wrap. */
+	if (last->reported && last->different == different && (long)(draws - last->draws) < 500)
+		return 0;
+	last->reported = 1;
+	last->draws = draws;
+	last->different = different;
+	return 1;
 }
 
 void port_pixel_plan_end(struct port_pixel_plan *plan)
@@ -432,28 +483,18 @@ void port_pixel_plan_end(struct port_pixel_plan *plan)
 		return;
 	if (plan->check)
 	{
-		static unsigned long last_different, printed_draws;
-		unsigned long different;
-		port_plan_sum_totals();
-		different = port_plan_totals[1] + port_plan_totals[2] + port_plan_totals[3] + port_plan_totals[4];
-		if (different != last_different || plan->draws - printed_draws >= 500 || printed_draws == 0)
-		{
-			port_plan_report_totals(plan->draws, "");
-			last_different = different;
-			printed_draws = plan->draws;
-		}
+		static struct port_last_report last_plan;
+		struct port_check_totals totals = port_plan_sum_totals();
+		unsigned long different = port_plan_differences(&totals) + totals.bytes_different;
+		if (port_plan_report_due(&last_plan, plan->draws, different))
+			port_plan_report_totals(&totals, plan->draws, "");
 	}
-	/* the machine code's check */
 	if (plan->code_check)
 	{
-		static unsigned long last_different, printed_draws;
-		port_plan_sum_totals();
-		if (port_code_totals[1] != last_different || port_code_draws_all - printed_draws >= 500 || printed_draws == 0)
-		{
-			port_code_report_totals(port_code_draws_all, "");
-			last_different = port_code_totals[1];
-			printed_draws = port_code_draws_all;
-		}
+		static struct port_last_report last_code;
+		struct port_check_totals totals = port_plan_sum_totals();
+		if (port_plan_report_due(&last_code, port_code_draws_all, totals.code_different))
+			port_code_report_totals(&totals, port_code_draws_all, "");
 	}
 	__sync_lock_release(&plan->busy);
 }
@@ -463,13 +504,13 @@ void port_pixel_plan_end(struct port_pixel_plan *plan)
    and when a draw ends with new differences stand) */
 void port_plan_last_report(void)
 {
-	/* the plans' draws over every plan (the pool's too) */
-	int checked = port_pixel_plan_mode() == 2;
-	port_plan_sum_totals();   /* the bands' counts as they stand at the end */
+	/* (port_plan_draws_all below counts over every plan, the pool's too) */
+	int checked = port_pixel_plan_mode() == PORT_PIXEL_PLAN_CHECK;
+	struct port_check_totals totals = port_plan_sum_totals();   /* the bands' counts as they stand at the end */
 	if (checked && port_plan_draws_all)
-		port_plan_report_totals(port_plan_draws_all, "at the end, ");
-	if (port_pixel_code_mode() == 2 && port_plan_draws_all)
-		port_code_report_totals(port_code_draws_all, "at the end, ");
+		port_plan_report_totals(&totals, port_plan_draws_all, "at the end, ");
+	if (port_pixel_code_mode() == PORT_PIXEL_CODE_CHECK && port_plan_draws_all)
+		port_code_report_totals(&totals, port_code_draws_all, "at the end, ");
 }
 
 void port_pixel_plan_bytes(unsigned band, int same)
@@ -481,7 +522,7 @@ void port_pixel_plan_bytes(unsigned band, int same)
 
 /* ---- one pixel through the plan: port_pixel_shade's steps ---- */
 
-int port_pixel_plan_shade(struct port_pixel_plan *plan, unsigned band, struct port_pixel_state const *state,
+void port_pixel_plan_shade(struct port_pixel_plan *plan, unsigned band, struct port_pixel_state const *state,
 	float const diffuse[4], float const specular[4], float const texture[4][4], float fog, float out[4])
 {
 	struct port_plan_band *b = &port_plan_bands[band];
@@ -511,15 +552,14 @@ int port_pixel_plan_shade(struct port_pixel_plan *plan, unsigned band, struct po
 		b->compared++;
 		if (memcmp(reference, out, sizeof(reference)) != 0)
 		{
-			b->colour_different++;
-			port_plan_report_difference("a colour", state, out, reference);
+			b->color_different++;
+			port_plan_report_difference("a color", state, out, reference);
 		}
 	}
-	return 1;
 }
 
 /* ---- the plan's alpha test and blend: port_pixel_finish's steps, the
-   blend colour converted once ---- */
+   blend color converted once ---- */
 
 /* port_factor's four parts at once, a part a lane (each lane the value
    port_factor gives that part: the same steps on the same numbers; a value
@@ -530,25 +570,25 @@ static inline __attribute__((always_inline)) port_vec port_plan_factor(DWORD fac
 	port_vec one = port_vsplat(1.0f);
 	switch (factor)
 	{
-	case 0: return port_vsplat(0.0f);
-	case 1: return one;
-	case 0x300: return s;
-	case 0x301: return one - s;
-	case 0x302: return port_vsplat(s[3]);
-	case 0x303: return port_vsplat(1.0f - s[3]);
-	case 0x304: return port_vsplat(d[3]);
-	case 0x305: return port_vsplat(1.0f - d[3]);
-	case 0x306: return d;
-	case 0x307: return one - d;
-	case 0x308:
+	case PORT_BLEND_ZERO: return port_vsplat(0.0f);
+	case D3DBLEND_ONE: return one;
+	case PORT_BLEND_SRC_COLOR: return s;
+	case PORT_BLEND_INV_SRC_COLOR: return one - s;
+	case D3DBLEND_SRCALPHA: return port_vsplat(s[3]);
+	case D3DBLEND_INVSRCALPHA: return port_vsplat(1.0f - s[3]);
+	case PORT_BLEND_DEST_ALPHA: return port_vsplat(d[3]);
+	case PORT_BLEND_INV_DEST_ALPHA: return port_vsplat(1.0f - d[3]);
+	case PORT_BLEND_DEST_COLOR: return d;
+	case PORT_BLEND_INV_DEST_COLOR: return one - d;
+	case PORT_BLEND_SRC_ALPHA_SAT:
 	{
 		float rest = 1.0f - d[3], v = s[3] < rest ? s[3] : rest;
 		return (port_vec){ v, v, v, 1.0f };
 	}
-	case 0x8001: return k;
-	case 0x8002: return one - k;
-	case 0x8003: return port_vsplat(k[3]);
-	case 0x8004: return port_vsplat(1.0f - k[3]);
+	case D3DBLEND_CONSTANTCOLOR: return k;
+	case PORT_BLEND_INV_CONSTANT_COLOR: return one - k;
+	case D3DBLEND_CONSTANTALPHA: return port_vsplat(k[3]);
+	case D3DBLEND_INVCONSTANTALPHA: return port_vsplat(1.0f - k[3]);
 	default: return one;
 	}
 }
@@ -572,13 +612,14 @@ static int port_plan_finish_run(struct port_pixel_plan const *plan, struct port_
 		port_vec c = port_vload(color), dv = port_plan_color(destination), v;
 		switch (state->operation)
 		{
-		case 0x8007: v = port_vselect(c < dv, c, dv); break;
-		case 0x8008: v = port_vselect(c > dv, c, dv); break;
+		case PORT_BLEND_OP_MIN: v = port_vselect(c < dv, c, dv); break;
+		case PORT_BLEND_OP_MAX: v = port_vselect(c > dv, c, dv); break;
 		default:
 		{
 			port_vec s = c * port_plan_factor(state->source_factor, c, dv, plan->blend_color);
 			port_vec t = dv * port_plan_factor(state->destination_factor, c, dv, plan->blend_color);
-			v = state->operation == 0x800a ? s - t : state->operation == 0x800b ? t - s : s + t;
+			v = state->operation == PORT_BLEND_OP_SUBTRACT ? s - t :
+				state->operation == PORT_BLEND_OP_REVERSE_SUBTRACT ? t - s : s + t;
 			break;
 		}
 		}

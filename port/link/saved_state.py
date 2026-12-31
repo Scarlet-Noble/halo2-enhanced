@@ -12,18 +12,31 @@ there any more when the save is loaded, and the game has to set it again, or
 never use it, before something calls it. A machine that joins a running game
 is sent the host's state in the same way.
 
-SAVE is a saved campaign, or a folder that has some below it (the saves' folder
-u: the newest is taken). PROGRAM is the one that wrote it: link.py's
-image-run.elf, or a Windows image with its .map beside it. The state's first
-object gives the address of the program's class table. This can rule out a
-program and says how far Windows may have moved it.
+SAVE is a saved campaign, or a folder that has some below it, such as the folder
+of the console's drive u: with the saves. Of several the newest is taken.
+PROGRAM is the one that wrote it: link.py's image-run.elf, or a Windows image
+with its .map beside it. The state's first object begins with the address of its
+class table, the compiler's table of the class's virtual functions, which lies
+in the program. This can rule out a program and says how far Windows may have
+moved it.
 
-Every word of the state that is the start of one of the program's functions,
-variables or class tables is listed by its name and by the table of the state
-it is in, and held to saved_known.tsv, which says why each known one does no
-harm. Exit status: 0 when all are known, 1 when one is not, 2 when there is
-nothing to read, or the class table does not fit the program. Nothing else of the save is
-printed. Standard library only.
+The report lists words that match the start of a function, variable or class
+table in the program. It gives each name, its location in the state's tables
+and the number of matches. It checks the names against saved_known.tsv,
+which explains why each known address does no harm.
+
+The summary also gives the state's size and base address. It counts other
+words that fall in the program's loaded address ranges without printing
+their values.
+
+The exit status is 0 if all names are known, 1 if any name is new and 2 if
+there is nothing to read or the class table does not fit the program.
+The script uses only the standard library.
+
+Start at main. It reads the save with saved and the executable with program.
+Then moved uses the first object's class table to adjust the program's
+addresses. Finally, addresses counts matches and main checks their names
+against saved_known.tsv.
 """
 
 import argparse
@@ -38,17 +51,17 @@ import whole
 HERE = Path(__file__).resolve().parent
 KNOWN = HERE / "saved_known.tsv"
 FILE = "auxilary.bin"               # a campaign's file in its save's folder (port/runtime/save_files.h)
-STATE = 0x3fe000                    # the state's bytes (src/game_state_profile_file.cpp); the signature comes after them
+STATE = 0x3fe000                    # the state's bytes (game_state_profile_file.cpp); the signature comes after them
 STATE_BASE_OFFSET = 4
-# s_record_pool in include/data_array.h
+# s_record_pool in include/base/data_array.h
 POOL_MARK, POOL_HEAD = 0x64407440, 0x4c
 POOL_NAME_CAPACITY = 32
 POOL_MAXIMUM_COUNT_OFFSET = 0x20
 POOL_SIGNATURE_OFFSET = 0x2c
 POOL_DATA_OFFSET = 0x44
-# the state's first object, behind its header (game_state_allocate_storage), and its class table
+# The first object after the state header (game_state_allocate_storage) and its class table
 FIRST, FIRST_TABLE = 0x1288, "??_7c_game_state_allocator@@6B@"
-MOVED_BY = 0x10000                  # Windows moves a program by whole pieces of this size
+MOVE_STEP = 0x10000                 # Windows moves a program by whole pieces of this size
 SET_AGAIN, UNUSED = "set again", "not used"
 
 
@@ -61,6 +74,8 @@ class Unusable(Exception):
 ELF_PROGRAM_TABLE_OFFSET = 28
 ELF_PROGRAM_STRIDE_OFFSET = 42
 ELF_LOAD = 1
+PE_IMAGE_BASE_OFFSET = 28       # from the start of the 32-bit optional header
+COFF_VIRTUAL_SIZE_OFFSET = 8   # virtual size and address follow the section name
 
 
 def elf_program(data):
@@ -72,6 +87,7 @@ def elf_program(data):
         kind, _, start, _, _, length = struct.unpack_from("<6I", data, place + i * size)
         if kind == ELF_LOAD:
             loads.append((start, start + length))
+    # Read every ordinary symbol table. whole.Elf reads only the first and also looks up section names.
     sections = whole.elf_sections(data)
     for table in sections:
         if table.kind != whole.ELF_SYMBOLS:
@@ -85,17 +101,24 @@ def elf_program(data):
 
 
 def windows_program(data, path):
-    """the same of a Windows program, whose names are in the linker's map"""
+    """Return the loaded address ranges and a map from addresses to names.
+    Read the ranges from the Windows executable and the names from the
+    linker's map. Adjust the names if the two files give different load addresses."""
     try:
         text = path.with_suffix(".map").read_text(errors="replace")
     except OSError:
         raise Unusable("%s has no %s beside it, which has the names" % (path, path.with_suffix(".map").name))
-    head = struct.unpack_from("<I", data, 60)[0]
-    count, optional = struct.unpack_from("<H", data, head + 6)[0], struct.unpack_from("<H", data, head + 20)[0]
-    base = struct.unpack_from("<I", data, head + 52)[0]
+    pe, = whole.PE_HEADER_POINTER.unpack_from(data, whole.PE_HEADER_OFFSET)
+    coff = pe + len(whole.PE_SIGNATURE)
+    _, count, _, _, _, optional_size, _ = whole.COFF_HEADER.unpack_from(data, coff)
+    optional = coff + whole.COFF_HEADER.size
+    base, = struct.unpack_from("<I", data, optional + PE_IMAGE_BASE_OFFSET)
+    sections = optional + optional_size
     loads, names = [], {}
     for i in range(count):
-        length, start = struct.unpack_from("<II", data, head + 24 + optional + 40 * i + 8)
+        # Read the virtual size and address alone. The rest of a header is not needed and may lie past the end of data.
+        section = sections + i * whole.COFF_SECTION_HEADER.size
+        length, start = struct.unpack_from("<II", data, section + COFF_VIRTUAL_SIZE_OFFSET)
         loads.append((base + start, base + start + length))
     preferred = re.search(r"^ Preferred load address is ([0-9a-f]+)", text, re.M)
     by = base - int(preferred.group(1), 16) if preferred else 0
@@ -110,16 +133,16 @@ def program(path):
     except OSError as e:
         raise Unusable("%s cannot be read (%s)" % (path, e.strerror))
     if data[:5] == b"\x7fELF\x01":
-        got = elf_program(data)
+        loads, names = elf_program(data)
     elif data[:2] == b"MZ":
-        got = windows_program(data, path)
+        loads, names = windows_program(data, path)
     else:
         raise Unusable("%s is no 32-bit program" % path)
     # the compiler's own constants are no variables: nothing keeps the address of one
-    names = {a: n for a, n in got[1].items() if not n.startswith(("__xmm@", "__real@", "__ymm@"))}
+    names = {a: n for a, n in names.items() if not n.startswith(("__xmm@", "__real@", "__ymm@"))}
     if not names:
         raise Unusable("%s names none of its functions" % path)
-    return got[0], names
+    return loads, names
 
 
 def plain(name):
@@ -159,28 +182,37 @@ def saved(path):
 
 
 def tables(state, base):
-    """[(start, end, name, a record's bytes)] of the state's tables, by the heads they have in it"""
+    """Find the tables in the saved state by their header signatures.
+    Return a list of (start, end, name, record size). The bounds are byte
+    offsets from the start of the state. The end is just past the last byte.
+    Give each header its own entry as a single record. Use base to turn
+    the saved address of the records into an offset. Include the records
+    only if their size is nonzero and their range fits in the state."""
     got = []
     for mark in re.finditer(re.escape(struct.pack("<I", POOL_MARK)), state):
         head = mark.start() - POOL_SIGNATURE_OFFSET
         if head < 0 or head % 4:
             continue
-        most, size = struct.unpack_from("<II", state, head + POOL_MAXIMUM_COUNT_OFFSET)
+        capacity, record_size = struct.unpack_from("<II", state, head + POOL_MAXIMUM_COUNT_OFFSET)
         records = struct.unpack_from("<I", state, head + POOL_DATA_OFFSET)[0] - base
         name = state[head:head + POOL_NAME_CAPACITY].split(b"\0")[0].decode("ascii", "replace")
         got.append((head, head + POOL_HEAD, name + ", its head", POOL_HEAD))
-        if 0 <= records and size and records + most * size <= len(state):
-            got.append((records, records + most * size, name, size))
+        end = records + capacity * record_size
+        if 0 <= records and record_size and end <= len(state):
+            got.append((records, end, name, record_size))
     return got
 
 
 def moved(state, loads, names, moves):
-    """the program as it lay in memory when it wrote the save; MOVES: whether its system may have moved it"""
+    """Return the program's loaded ranges and address-to-name map at the addresses used in the save.
+    The first object's class table gives the displacement. If moves is false,
+    it must be zero. Otherwise it must be a multiple of MOVE_STEP.
+    Raise Unusable if the program lacks the table or the displacement does not fit."""
     here = next((a for a, n in names.items() if n == FIRST_TABLE), None)
     if here is None:
         raise Unusable("the program has no %s: it is not the whole game" % plain(FIRST_TABLE))
     by = struct.unpack_from("<I", state, FIRST)[0] - here
-    if by % MOVED_BY or by and not moves:
+    if by % MOVE_STEP or by and not moves:
         raise Unusable("another program wrote this save, or saved it last")
     return [(start + by, end + by) for start, end in loads], {a + by: n for a, n in names.items()}
 
@@ -189,8 +221,10 @@ def addresses(state, loads, names):
     """{(name, place): how often} of the program's names in the state, and how many other words fall in its loaded ranges:
     numbers, as far as anyone has seen"""
     base = state_base(state)
-    known, found, inside = tables(state, base), collections.Counter(), 0
-    low, high = min(l[0] for l in loads), max(l[1] for l in loads)
+    state_tables = tables(state, base)
+    found, inside = collections.Counter(), 0
+    low = min(start for start, _ in loads)
+    high = max(end for _, end in loads)
     for i, (word,) in enumerate(struct.iter_unpack("<I", state)):
         if not low <= word < high:
             continue
@@ -198,7 +232,7 @@ def addresses(state, loads, names):
             inside += any(start <= word < end for start, end in loads)
             continue
         at = i * 4
-        places = [(end - start, start, name, size) for start, end, name, size in known if start <= at < end]
+        places = [(end - start, start, name, size) for start, end, name, size in state_tables if start <= at < end]
         if places:
             _, start, name, size = min(places)
             place = "%s +0x%x" % (name, (at - start) % size)
@@ -209,7 +243,8 @@ def addresses(state, loads, names):
 
 
 def known_rows(path=KNOWN):
-    """{name: (kind, why)}"""
+    """Map each saved name to its kind and reason.
+    Unlike whole.read_known, skip the heading and leave validation of the kinds to saved_state_test.check_list."""
     rows = {}
     for line in path.read_text().splitlines():
         if line and not line.startswith("#"):

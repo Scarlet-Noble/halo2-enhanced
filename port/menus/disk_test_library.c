@@ -8,14 +8,19 @@
    The library counts operations in the saves folder. It counts opening a file
    for writing, writing bytes, setting the length, reserving space, syncing and
    closing the file. It also counts creating a folder, removing a file or folder
-   and renaming a file. A counted operation can fail or leave the file unchanged.
+   and renaming a file. On a full disk, a write can fail without changing
+   the file or write only the bytes that fit in space already allocated.
    The steps come in the same order in every run of one script on one set of
    saves, so a step has a number.
 
      HALO2_MENUS_DISK       the folder (without it the library does nothing)
-     HALO2_MENUS_DISK_LOG   a file: a line for each step, its number, what it
-                            is, the place in the folder, a size, the answer
-                            and the time in ms
+     HALO2_MENUS_DISK_LOG   a file with one line per step. Each line gives the
+                            step number, operation, path within the folder,
+                            size, status and time in milliseconds. A write
+                            logs the requested size. The status is 0 on
+                            success or an error message on failure.
+                            A stop logs the step number, "stopped", "-",
+                            and zeros for size, status and time
      HALO2_MENUS_DISK_KEEP  a folder: a copy of the saves as they are before
                             each step, in a folder with the step's number. A
                             program ended there leaves just that
@@ -24,9 +29,11 @@
      HALO2_MENUS_DISK_STOP  a step's number: the program is killed before it
 
    A length set to more than a file has takes no room on most of a PC's file
-   systems, so it succeeds on a full disk here too. The room that the runtime
-   then asks for (fallocate) is what fails. Nothing is written outside the
-   folders named. */
+   systems, so it succeeds on a full disk here too. The runtime then asks
+   for room (fallocate). That request fails if the file needs more space
+   than it already has allocated. The library writes its copies
+   and log only to the destinations named above. It passes other writes
+   outside the saves folder through to the C library. */
 
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -45,6 +52,7 @@
 #include <time.h>
 #include <unistd.h>
 
+/* A place is the path relative to the saves folder, with the folder prefix and following slash removed. */
 #define FILES 4096 /* descriptors that can have a place */
 #define PLACE 1024 /* the longest place, as the runtime's paths */
 
@@ -248,8 +256,10 @@ static ssize_t room_for(int file, size_t size, off64_t at)
 	return room < (off64_t)size ? (ssize_t)room : (ssize_t)size;
 }
 
-/* Only write needs the current offset, and only on a full disk. pwrite64
-   uses its supplied offset without moving the file position. */
+/* Write the requested bytes. On a full disk, write only what fits in the
+   space already allocated to the file. Only write needs to look up the
+   current offset, and only on a full disk. pwrite64 uses its supplied
+   offset without moving the file position. */
 ssize_t write(int file, const void *bytes, size_t size)
 {
 	const char *place = written_place(file);

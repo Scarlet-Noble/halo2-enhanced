@@ -1,11 +1,12 @@
-"""One path of a pass: its script's run on the Linux or the Windows program, and its table."""
+"""Run one menu script through the Linux or Windows harness and write its table.
+Start with PathRun.run for a new run or PathRun.table_again to reuse the last run's readings."""
 import os
 import shlex
 import shutil
 import time
 
 from measures.profile import KEPT_FILE, keep_profiles
-from runner import PLAY_OUT
+from runner import PLAY_OUT, run_name
 from runner.commands import PREFERENCES_OPTIONS, last_of, preferences_mode, run_command
 from runner.linux_program import LinuxProgram
 from runner.ready import READY_ROOM, append_lines, ready_copy, ready_steps
@@ -28,13 +29,16 @@ def path_name(path):
 
 
 class PathRun:
-    """PATH's script with its STEPS and the settings OWN of its settings line, as the options ARGS play it. READY is
-    (the clock of its game's copies, {line: second}) with --ready, else None. SAY prints a text whole."""
+    """Run one menu script and write its table. Use run() to play the script or table_again() to rebuild
+    the table from the last run.
+    PATH names the script. STEPS are its steps, OWN holds its settings and ARGS holds the runner's options.
+    With --ready, READY pairs the clock shared by the game copies with a map from line numbers to seconds.
+    Otherwise READY is None. SAY prints a whole block of text at once."""
 
     def __init__(self, args, play, path, steps, own, ready, say):
-        self.args, self.play, self.path, self.steps, self.own, self.say = args, play, path, steps, own, say
+        self.args, self.play, self.steps, self.own, self.say = args, play, steps, own, say
         self.name = path_name(path)
-        self.run_dir = os.path.join(args.winplay_out if args.windows else args.out or PLAY_OUT, "menus-" + self.name)
+        self.run_dir = os.path.join(args.winplay_out if args.windows else args.out or PLAY_OUT, run_name(self.name))
         self.driver, script = None, os.path.abspath(path)
         if ready:
             self.own = dict(own, **{"--seconds": ["%g" % (
@@ -65,10 +69,10 @@ class PathRun:
             settings["draw frames"] = args.draw_frames
 
     def command_words(self):
-        return " ".join(shlex.quote(word) for word in self.command)
+        return shlex.join(self.command)
 
     def run(self, names):
-        """Plays the path and writes its table; the table's data. NAMES are the screens' names."""
+        """Play the path, write its table and return the table data. NAMES gives the screen names."""
         self.say("menus/run.py: %s: %s" % (self.name, self.command_words()))
         since, saves = time.time(), self.settings["saves"]
         if saves:
@@ -98,7 +102,7 @@ class PathRun:
                  else GUARD_STARTS)
         return Watch(program, guard, self.settings["saves"] or os.path.join(self.run_dir, "root"),
                      self.driver, picture, args.pictures and os.path.join(args.pictures, self.name),
-                     args.times, os.path.join(args.menus_out, "offsets")).run(self.command)
+                     args.times, os.path.join(self.run_dir, "offsets")).run(self.command)
 
     def watch_linux(self):
         """The run on the Linux program: what the watch read."""
@@ -115,7 +119,7 @@ class PathRun:
         return watched
 
     def watch_windows(self):
-        """The same on the Windows program, which has port/play's kept cache for as long as it runs."""
+        """The same on the Windows program. If the settings name a kept cache, the runner locks it for the run."""
         program = WindowsProgram(self.settings["tag"], self.name, self.args.winplay_out, self.args.port_out)
         held = None
         if "cache folder" in self.settings:

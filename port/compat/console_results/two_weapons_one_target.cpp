@@ -1,18 +1,20 @@
 // Check the target sent when the player fires both weapons together.
 // With mouse aim, a tracking shot may keep its marker while the other
-// shot gets no aim assistance. With a gamepad, both scores travel.
+// shot gets no aim assistance. With a gamepad, the aim strengths of both
+// hands travel unless both round to zero. The messages below call an aim strength a score.
 
-#include "../../../src/simulation_control_packets.cpp"
-#include "../../../src/simulation_player_control_encoding.cpp"
-#include "../../../src/simulation_entity_identifier.cpp"
-#include "../../../src/simulation_event_dispatch_and_controls.cpp"
-#include "../../../src/bitstream_reading_and_writing.cpp"
+#include "../../../src/network/simulation/simulation_control_packets.cpp"
+#include "../../../src/network/simulation/simulation_player_control_encoding.cpp"
+#include "../../../src/network/simulation/simulation_entity_identifier.cpp"
+#include "../../../src/network/simulation/simulation_event_dispatch_and_controls.cpp"
+#include "../../../src/base/bitstream_reading_and_writing.cpp"
 #include "check.h"
 
 s_record_pool *g_object_headers;
 s_tag_instance *g_tag_instances;
 s_simulation_world *g_simulation_shared_game;
-bool port_mouse_aims(long player_index) { return player_index == 0; }
+enum { mouse_player = 0, gamepad_player = 1 };
+bool port_mouse_aims(long player_index) { return player_index == mouse_player; }
 s_object *object_try_get(long index, dword) { return (s_object *)control_object_as_unit(index); }
 
 /* Keep the simulated entity indices distinct from the object indices. */
@@ -23,14 +25,14 @@ long simulation_entity_get_object(long index) { return index - entity_index_offs
 void bitstream_write_flag(s_bitstream *stream, bool value) { stream_write_bit(stream, value); }
 
 /* Send the aim through a bitstream and resolve the received entity back to an object. */
-static s_object_aim_target port_send_aim(s_aim_target_result const *aim)
+static s_object_aim_target port_send_aim(s_entity_aim_target const *aim)
 {
 	dword bits[4] = {};
 	s_bitstream stream = {};
 	stream_set_buffer(&stream, bits, sizeof(bits));
 	simulation_write_aim_target(aim, &stream);
 	stream.bit_position = 0;
-	s_aim_target_result received;
+	s_entity_aim_target received;
 	port_check(simulation_read_aim_target(&stream, &received), "read the shot target");
 	s_object_aim_target target = {};
 	target.target_object_index = NONE;
@@ -47,12 +49,15 @@ static void port_test(void)
 	static s_weapon_definition definitions[k_unit_hand_count];
 	static s_weapon_trigger_definition trigger;
 	static s_weapon_barrel_definition barrels[k_unit_hand_count];
-	static long world[3]; /* The shared world state follows two pointers. */
+	/* The role follows two pointers. Only clients look up a received entity, so _world_unused
+	   makes simulation_aim_target_to_entity look up the entity the object owns. */
+	static long world[] = { 0, 0, _world_unused };
 	g_simulation_shared_game = (s_simulation_world *)world;
 	g_tag_instances = tags;
 	g_object_headers = &objects;
 	objects.data = (byte *)headers;
 	headers[0].object = units;
+	units[0].controlling_player = mouse_player;
 	trigger.replication_mode = _replicate_fire_request;
 	for (long hand = 0; hand < k_unit_hand_count; ++hand)
 	{
@@ -79,17 +84,20 @@ static void port_test(void)
 		barrels[hand].flags_low = k_barrel_track_aim;
 		simulation_control_read_weapon_triggers(0, &aim, &packet);
 		s_object_aim_target target = port_send_aim(&packet.aim_target);
-		port_check(target.target_object_index == 2 && target.target_marker_index == 3 && target.primary_aim_strength > 0.0f,
+		port_check(target.target_object_index == aim.target_object_index &&
+			target.target_marker_index == aim.target_marker_index && target.primary_aim_strength > 0.0f,
 			"either hand can track the same marker");
 		port_check(target.aim_flags & k_aim_tracking_only, "the other hand gets no help");
 		barrels[hand].flags_low = 0;
 	}
-	units[0].controlling_player = 1;
+	units[0].controlling_player = gamepad_player;
 	simulation_control_read_weapon_triggers(0, &aim, &packet);
 	s_object_aim_target target = port_send_aim(&packet.aim_target);
 	port_check(!target.aim_flags && target.primary_aim_strength == 1.0f && target.secondary_aim_strength == 1.0f,
 		"a gamepad keeps both scores");
-	aim.primary_aim_strength = aim.secondary_aim_strength = 0.01f;
+	/* At k_aim_strength_scale, 0.01 becomes 0.15, below the half step in aim_target_is_sent. */
+	real const strength_below_half_step = 0.01f;
+	aim.primary_aim_strength = aim.secondary_aim_strength = strength_below_half_step;
 	simulation_control_read_weapon_triggers(0, &aim, &packet);
 	port_check(port_send_aim(&packet.aim_target).target_object_index == NONE, "a score that rounds to zero gives no lock");
 }

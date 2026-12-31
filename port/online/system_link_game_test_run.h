@@ -91,8 +91,10 @@ extern bool g_main_loop_suspended;
 extern bool g_network_subsystems_running;
 extern c_packet_link *g_network_packet_transport;
 
-/* how many machines the session has (PORT_TEST_MEMBERS, 2 by default: the
-   host and one client) */
+/* How many machines this copy expects in the session now. It begins as
+   PORT_TEST_MEMBERS (2 by default: the host and one client) and changes during a
+   run: the other copies count a late client only once it may come, and a machine
+   that vanished counts no longer (system_link_game_test_end.h) */
 static long members_expected = 2;
 
 /* whether this copy is the host, by the name its lines begin with: "(host) ",
@@ -134,24 +136,27 @@ static void start_up(void)
 	step("start-up done");
 }
 
-static bool streams_made;	/* the main menu's map is loaded, whose memory stage makes them */
+static bool streams_made;	/* the main menu's map has loaded at least once.
+   Its load makes the network's message streams, which look_at_streams
+   checks (system_link_test_streams.h) */
 
 void main_time_wait_for_vblank(void);
-extern s_connection_counter g_main_time_last_frame_vblank_count;
+extern s_vertical_blank_count g_main_time_last_frame_target_vblank;
 
-/* The end of a frame: waits for the vertical blank that the frame asked for,
-   as render_draw_and_present_frame 0x223240 does in the game.
-   g_main_time_last_frame_vblank_count holds that blank's number
-   (main_time_advance_frame 0x12b0e0), and the port's graphics device counts
-   the blanks in g_vertical_blank_counts.current. The game's own wait
-   (main_time_wait_for_vblank 0x12b2e0) spins, so this sleeps until the next
-   blank is the one. When the count stands still it gives up after 100 ms */
+/* Paces the frame as render_draw_and_present_frame 0x223240 does in the game.
+   main_time_advance_frame 0x12b0e0 sets the target blank number in
+   g_main_time_last_frame_target_vblank. The port's graphics device counts
+   blanks in g_vertical_blank_counts.current.
+   The original main_time_wait_for_vblank 0x12b2e0 spins. The port's
+   replacement sleeps. This test polls until the count is within one blank
+   of the target or has passed it, then calls main_time_wait_for_vblank.
+   It gives up after 50 sleeps of 2 ms if the count never gets that far. */
 static void pace(void)
 {
 	for (int i = 0; i < 50; i++)
 	{
 		__int64 now = *(__int64 volatile *)&g_vertical_blank_counts.current;
-		__int64 asked = *(__int64 volatile *)&g_main_time_last_frame_vblank_count;
+		__int64 asked = *(__int64 volatile *)&g_main_time_last_frame_target_vblank;
 		if (now >= asked - 1)
 		{
 			main_time_wait_for_vblank();
@@ -171,7 +176,7 @@ static void process_main_loop_requests(void)
 	}
 	if (g_main_map_state != _main_map_caches_active && g_main_map_state != _main_map_texture_cache_only &&
 		!g_main_map_change_pending)
-		main_menu_request(0);	/* for no special reason */
+		main_menu_request(0);	/* 0 is _menu_open_reason_none */
 	main_perform_pending_map_change();
 	if (streams_made)
 		look_at_streams();	/* right after a map's load may have built them anew */
@@ -269,13 +274,19 @@ static void frame(void)
 		advance_network_and_game();
 }
 
+/* Returns the game's clock, 30 ticks a second, or -1 before there is one. */
+static long game_ticks(void)
+{
+	return g_game_time_globals ? g_game_time_globals->game_time : -1;
+}
+
 /* one line on the game's state: its options, whether a map change is pending,
    and the state the session manager is in */
 static void status(const char *label)
 {
 	s_current_game *options = g_current_game;
 	printf("%s%s: options %s state %ld loaded %d name '%.40s'; change pending %d; session owner state %ld\n",
-		who, label, options ? "set" : "null", options ? options->game_type : -1L,
+		who, label, options ? "set" : "null", options ? options->game_mode : -1L,
 		options ? (int)options->is_running : -1, options ? options->map_path : "",
 		(int)g_main_map_change_pending, g_session_lifecycle_state.initialized ? g_session_lifecycle_state.state : -1L);
 	fflush(NULL);
@@ -283,8 +294,10 @@ static void status(const char *label)
 
 static unsigned int last_status;	/* when frames last told the state */
 
-/* frames at the game's own pace for so many milliseconds, or until done says
-   that it is enough: whether it does. Every two seconds a line of status */
+/* Runs frames at the game's pace for up to milliseconds and reports status
+   every two seconds. Returns true as soon as done returns true.
+   Checks done once more when time runs out. Returns false if done never
+   returns true or if the caller passes NULL. */
 static bool frames(unsigned int milliseconds, bool (*done)(void))
 {
 	unsigned int start = port_link_test_milliseconds();
@@ -314,8 +327,9 @@ static bool map_is_loaded(void)
 	return g_current_game && g_current_game->is_running && !menu_is_loaded();
 }
 
-/* the game's own way in: the main menu first; false if it is not loaded
-   within 30 s */
+/* Runs frames until the main menu's map is loaded. The game itself
+   begins there too. After 30 s it starts no more frames. Returns false
+   if the map is still not loaded at the final check. */
 static bool main_menu_first(void)
 {
 	step("main menu: frames until it is loaded (30 s at most)");
@@ -387,10 +401,12 @@ static bool late_asked;
    The clock is the one that all copies share (port_link_test_shared_milliseconds) */
 static bool samples_by_clock;
 
-/* Returns the file name with the game number appended, such as "-2" for
-   the second game. For the first game it returns name itself. Otherwise
-   the result stays valid until the fourth subsequent call that appends
-   a game number. */
+/* Returns the file name for this game. For the first game it returns
+   name itself, which stays valid as long as the caller's string does.
+   For later games it appends the game number, such as "-2" for the
+   second game, to the first 48 characters of name or the whole name
+   if shorter. This copy stays valid until the fourth subsequent call
+   that appends a game number. */
 static const char *numbered(const char *name)
 {
 	static char buffer[4][64];
@@ -427,7 +443,8 @@ static void tell(const char *directory, const char *name)
 	}
 }
 
-/* the session this copy is in, or NULL before the session manager's start */
+/* the party session object, or NULL before the session manager's start.
+   The object's state can be _network_session_state_none. */
 static c_network_game_session *session(void)
 {
 	return g_session_lifecycle_state.initialized ? (c_network_game_session *)g_session_lifecycle_state.party_session : NULL;

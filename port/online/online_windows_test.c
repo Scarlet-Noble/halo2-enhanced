@@ -83,7 +83,7 @@ typedef int (__stdcall *send_call)(test_socket s, const char *buffer, int length
 typedef int (__stdcall *control_call)(test_socket s, unsigned long code, void *in, unsigned long in_size,
 	void *out, unsigned long out_size, unsigned long *returned, void *overlapped, void *routine);
 typedef int (__stdcall *address_call)(test_socket s, const void *address, int length);
-typedef int (__stdcall *own_call)(test_socket s, void *address, int *length);
+typedef int (__stdcall *own_address_call)(test_socket s, void *address, int *length);
 typedef int (__stdcall *option_call)(test_socket s, int level, int name, const char *value, int length);
 typedef test_socket (__stdcall *socket_call)(int family, int type, int protocol);
 typedef int (__stdcall *close_call)(test_socket s);
@@ -94,13 +94,14 @@ static receive_from_call real_receive_from;
 static send_call real_send;
 static control_call real_control;
 static address_call real_connect, real_bind;
-static own_call real_own;
+static own_address_call real_own_address;
 static option_call real_option;
 static socket_call real_socket;
 static close_call real_close;
 
 /* The stand-ins count all datagram calls. During injection every third
    call across all threads gets a notice before any queued failure. */
+enum { NOTICE_INTERVAL = 3 };
 static int fail_sends, fail_reads, fail_with;
 static int sends, reads;
 static int inject_notices, calls_during_injection;
@@ -121,14 +122,16 @@ static int __stdcall fake_error(void)
 	return detail ? detail : own;
 }
 
-/* a notice for this call, when several threads are at it */
+/* Returns true when this call gets a simulated notice and sets the
+   calling thread's error to that notice. While injection is on, every
+   third call across all threads gets one. The two notices alternate. */
 static int notice(void)
 {
 	int turn;
 	if (!inject_notices)
 		return 0;
 	turn = __atomic_add_fetch(&calls_during_injection, 1, __ATOMIC_RELAXED);
-	if (turn % 3)
+	if (turn % NOTICE_INTERVAL)
 		return 0;
 	set_error(turn % 2 ? NOTICE_NOT_DELIVERED : NOTICE_PASSED_ON);
 	return 1;
@@ -174,14 +177,15 @@ static int __stdcall fake_send(test_socket s, const char *buffer, int length, in
 	return -1;
 }
 
-/* the control calls: the two notices asked off, and a PC's adapters */
+/* the codes of the control calls: two turn the notices off, and one asks for
+   the PC's adapters */
 #define TELL_NOT_DELIVERED 0x9800000cu
 #define TELL_PASSED_ON 0x9800000fu
 #define INTERFACES 0x4004747fu
 
 /* an adapter's flags */
 #define UP 0x3				/* up, with a broadcast address */
-#define UP_TUNNEL 0x11		/* up, and one far end in its place */
+#define UP_TUNNEL 0x11		/* up, with multicast and no broadcast address */
 #define LOOPBACK 0x4
 
 /* an entry of the library's list of adapters: the flags, then the adapter's own
@@ -190,7 +194,8 @@ static int __stdcall fake_send(test_socket s, const char *buffer, int length, in
 #define ENTRY_OWN 4
 #define ENTRY_BROADCAST 28
 #define ENTRY_MASK 52
-#define ADDRESS_BYTES 4		/* where an address's own bytes are, behind its family and port */
+#define IPV4_SOCKET_ADDRESS_BYTES 16
+#define ADDRESS_OFFSET 4		/* The IPv4 address follows the family and port. */
 
 struct adapter
 {
@@ -198,6 +203,8 @@ struct adapter
 	unsigned char own[4], mask[4];
 };
 
+/* how often each notice was turned off: [0] a datagram not delivered,
+   [1] one passed on too often */
 static int asked_off[2];
 static const struct adapter *adapters;
 static int adapter_count;
@@ -231,11 +238,11 @@ static int __stdcall fake_control(test_socket s, unsigned long code, void *in, u
 		{
 			memcpy(entry, &adapters[i].flags, 4);
 			memcpy(entry + ENTRY_OWN, &family, 2);
-			memcpy(entry + ENTRY_OWN + ADDRESS_BYTES, adapters[i].own, 4);
+			memcpy(entry + ENTRY_OWN + ADDRESS_OFFSET, adapters[i].own, 4);
 			memcpy(entry + ENTRY_BROADCAST, &family, 2);
-			memset(entry + ENTRY_BROADCAST + ADDRESS_BYTES, 0xff, 4);
+			memset(entry + ENTRY_BROADCAST + ADDRESS_OFFSET, 0xff, 4);
 			memcpy(entry + ENTRY_MASK, &family, 2);
-			memcpy(entry + ENTRY_MASK + ADDRESS_BYTES, adapters[i].mask, 4);
+			memcpy(entry + ENTRY_MASK + ADDRESS_OFFSET, adapters[i].mask, 4);
 		}
 		*returned = (unsigned long)adapter_count * ENTRY_SIZE;
 		return 0;
@@ -266,16 +273,17 @@ static int __stdcall fake_close(test_socket s)
 	return real_close(s);
 }
 
-/* the last address that was asked for the way there; and the address the
-   system sends from to member, which a private network joins one by one */
-static unsigned char asked[4];
-static const unsigned char member[4] = { 198, 51, 100, 212 }, *member_way;
+/* fake_connect remembers the destination so fake_own can return the
+   source address of a route that serves just one peer on a private network. */
+static unsigned char last_destination[4];
+static const unsigned char private_peer[4] = { 198, 51, 100, 212 };
+static const unsigned char *private_peer_source;
 
 static int __stdcall fake_connect(test_socket s, const void *address, int length)
 {
 	(void)s;
 	(void)length;
-	memcpy(asked, (const char *)address + ADDRESS_BYTES, 4);
+	memcpy(last_destination, (const char *)address + ADDRESS_OFFSET, sizeof(last_destination));
 	set_error(0);
 	if (way_out)
 		return 0;
@@ -283,15 +291,19 @@ static int __stdcall fake_connect(test_socket s, const void *address, int length
 	return -1;
 }
 
+/* Stand in for getsockname and return the local address chosen for the last destination. */
 static int __stdcall fake_own(test_socket s, void *address, int *length)
 {
 	const unsigned short family = IPV4;
 	(void)s;
 	set_error(0);
-	memset(address, 0, 16);
+	memset(address, 0, IPV4_SOCKET_ADDRESS_BYTES);
 	memcpy(address, &family, 2);
-	memcpy((char *)address + ADDRESS_BYTES, member_way && !memcmp(asked, member, 4) ? member_way : way_out, 4);
-	*length = 16;
+	const unsigned char *source = way_out;
+	if (private_peer_source && !memcmp(last_destination, private_peer, sizeof(private_peer)))
+		source = private_peer_source;
+	memcpy((char *)address + ADDRESS_OFFSET, source, sizeof(last_destination));
+	*length = IPV4_SOCKET_ADDRESS_BYTES;
 	return 0;
 }
 
@@ -379,16 +391,17 @@ static void stand_in(const char *name, void *call, void *was)
    address. Returns -1 if all 200 attempts to bind fail. */
 static int bound_socket(struct port_net_address *address)
 {
+	enum { first_port = 21000, port_count = 20000, process_stride = 131, attempt_stride = 7, bind_attempts = 200 };
 	static unsigned int turn;
 	int tries, s = port_net_socket(PORT_NET_FAMILY_IPV4, PORT_NET_DATAGRAM);
 	memset(address, 0, sizeof(*address));
 	address->family = PORT_NET_FAMILY_IPV4;
 	address->address[0] = 127;
 	address->address[3] = 1;
-	for (tries = 0; tries < 200; tries++)
+	for (tries = 0; tries < bind_attempts; tries++)
 	{
-		unsigned int port = 21000 + ((unsigned int)port_net_host_process() * 131u +
-			__atomic_add_fetch(&turn, 1, __ATOMIC_RELAXED) * 7u) % 20000;
+		unsigned int port = first_port + ((unsigned int)port_net_host_process() * process_stride +
+			__atomic_add_fetch(&turn, 1, __ATOMIC_RELAXED) * attempt_stride) % port_count;
 		address->port[0] = (unsigned char)(port >> 8);
 		address->port[1] = (unsigned char)port;
 		if (!port_net_bind(s, address))
@@ -459,24 +472,29 @@ static int would_wait(int result)
 	return result == -1 && port_net_last_reason() == PORT_NET_ERROR_WOULD_BLOCK && port_net_last_detail() == WOULD_WAIT;
 }
 
+/* A nonblocking call must stop before this bound. A blocking read must pass that many notices. */
+enum { NOTICE_BURST = 3, NOTICE_FLOOD = 1000000, NONBLOCKING_RETRY_BOUND = 200 };
+
 /* a notice in place of a send's own answer */
 static void test_notices_at_a_send(const struct pair *pair)
 {
+	const char *text = "still sent";
 	int i, result;
 	for (i = 0; i < 2; i++)
 	{
 		fail_with = i ? NOTICE_PASSED_ON : NOTICE_NOT_DELIVERED;
-		fail_sends = 3;
+		fail_sends = NOTICE_BURST;
 		sends = 0;
-		result = send_there(pair, "still sent");
-		check(result == 10 && sends == 4, i ? "a send that got the notice of a datagram passed on too often is made again"
+		result = send_there(pair, text);
+		check(result == (int)strlen(text) && sends == NOTICE_BURST + 1,
+			i ? "a send that got the notice of a datagram passed on too often is made again"
 			: "a send that got the notice of a datagram not delivered is made again");
-		check(arrives(pair, "still sent"), "and its datagram arrives, once");
+		check(arrives(pair, text), "and its datagram arrives, once");
 	}
 	fail_with = NOTICE_NOT_DELIVERED;
-	fail_sends = 1000000;
+	fail_sends = NOTICE_FLOOD;
 	sends = 0;
-	check(would_wait(send_there(pair, "never")) && sends > 1 && sends < 200,
+	check(would_wait(send_there(pair, "never")) && sends > 1 && sends < NONBLOCKING_RETRY_BOUND,
 		"a send that gets nothing but notices gives up in the end, as one that would wait");
 	fail_sends = 0;
 }
@@ -486,9 +504,10 @@ static void test_notices_at_a_read(const struct pair *pair)
 	int i;
 	fail_with = NOTICE_PASSED_ON;
 	send_there(pair, "after notices");
-	fail_reads = 3;
+	fail_reads = NOTICE_BURST;
 	reads = 0;
-	check(arrives(pair, "after notices") && reads >= 4, "a read passes over the notices of datagrams passed on too often");
+	check(arrives(pair, "after notices") && reads >= NOTICE_BURST + 1,
+		"a read passes over the notices of datagrams passed on too often");
 	for (i = 0; i < 2; i++)
 	{
 		/* anyone can cause them, so a flood of them is no failure of the
@@ -496,19 +515,20 @@ static void test_notices_at_a_read(const struct pair *pair)
 		fail_with = i ? NOTICE_PASSED_ON : NOTICE_NOT_DELIVERED;
 		send_there(pair, "after a flood");
 		pause_ms(20);
-		fail_reads = 1000000;
+		fail_reads = NOTICE_FLOOD;
 		reads = 0;
-		check(would_wait(receive_now(pair->b)) && reads > 1 && reads < 200,
-			i ? "a flood of notices of datagrams passed on too often: nothing is there now"
-			: "a flood of notices of datagrams not delivered: nothing is there now");
+		check(would_wait(receive_now(pair->b)) && reads > 1 && reads < NONBLOCKING_RETRY_BOUND,
+			i ? "the read reports 'would block' after repeated notices that a datagram was forwarded too many times"
+			: "the read reports 'would block' after repeated notices that a datagram was not delivered");
 		fail_reads = 0;
-		check(arrives(pair, "after a flood"), "and the datagram behind it is read after it");
+		check(arrives(pair, "after a flood"), "The next datagram is read after the flood.");
 	}
 	port_net_set_nonblocking(pair->b, 0);
 	send_there(pair, "waited for");
-	fail_reads = 200;
+	fail_reads = NONBLOCKING_RETRY_BOUND;
 	reads = 0;
-	check(arrives(pair, "waited for") && reads == 201, "a socket that waits reads on through any number of them");
+	check(arrives(pair, "waited for") && reads == NONBLOCKING_RETRY_BOUND + 1,
+		"a blocking read continues past the nonblocking retry bound");
 	fail_reads = 0;
 	port_net_set_nonblocking(pair->b, 1);
 }
@@ -548,6 +568,7 @@ static void test_failures_of_a_send(const struct pair *pair, int stream)
 
 static void test_sockets(void)
 {
+	const int untracked_socket = 0x7ffffff0;
 	struct pair pair;
 	struct port_net_address here;
 	int stream;
@@ -567,7 +588,7 @@ static void test_sockets(void)
 	test_failures_of_a_send(&pair, stream);
 
 	port_net_set_nonblocking(pair.a, 0);
-	check(port_net_host_is_nonblocking(pair.a) == 0 && port_net_host_is_nonblocking(0x7ffffff0) == 1,
+	check(port_net_host_is_nonblocking(pair.a) == 0 && port_net_host_is_nonblocking(untracked_socket) == 1,
 		"a socket that is not known is not waited on, as on a POSIX host");
 	port_net_close(pair.a);
 	port_net_close(pair.b);
@@ -592,14 +613,15 @@ static void restore_socket_calls(void)
    sockets block. It has room for 256 sockets. */
 static void test_many_sockets(void)
 {
-	static int many[400];
+	enum { tracking_limit = 256, socket_attempts = 400 };
+	static int many[socket_attempts];
 	int count = 0, last, i;
 	install_socket_stand_ins();
 	sockets_left = 1000;
 	sockets_open = 0;
-	while (count < 400 && (many[count] = port_net_socket(PORT_NET_FAMILY_IPV4, PORT_NET_DATAGRAM)) >= 0)
+	while (count < socket_attempts && (many[count] = port_net_socket(PORT_NET_FAMILY_IPV4, PORT_NET_DATAGRAM)) >= 0)
 		count++;
-	check(count == 256 && port_net_last_reason() == PORT_NET_ERROR_OTHER && port_net_last_detail() == NO_MORE_SOCKETS,
+	check(count == tracking_limit && port_net_last_reason() == PORT_NET_ERROR_OTHER && port_net_last_detail() == NO_MORE_SOCKETS,
 		"256 sockets at once, and one more is refused as by a system that has no more");
 	check(sockets_open == count, "and that one is closed again");
 	last = count ? many[count - 1] : -1;
@@ -668,7 +690,7 @@ static void test_threads(void)
 	for (i = 0; i < THREADS; i++)
 		wrong += thread_wrong[i];
 	printf("note: %d calls among %d threads, %d given a notice, %d wrong\n",
-		calls_during_injection, started, calls_during_injection / 3, wrong);
+		calls_during_injection, started, calls_during_injection / NOTICE_INTERVAL, wrong);
 	check(started == THREADS && calls_during_injection > 1000 && !wrong,
 		"six threads with sockets of their own, every third call given a notice: every datagram arrives, once and whole");
 }
@@ -726,7 +748,8 @@ static const struct adapter pc[] = {
 	{ UP, { 192, 168, 1, 50 }, { 255, 255, 255, 0 } },   /* the player's */
 	{ UP | LOOPBACK, { 127, 0, 0, 1 }, { 255, 0, 0, 0 } },
 };
-static const unsigned char player[4] = { 192, 168, 1, 50 }, tunnel[4] = { 10, 8, 0, 2 };
+static const unsigned char player[4] = { 192, 168, 1, 50 };
+static const unsigned char unlisted_address[4] = { 10, 8, 0, 2 };
 
 static void give_adapters(const struct adapter *list, int count, const unsigned char *way)
 {
@@ -735,7 +758,8 @@ static void give_adapters(const struct adapter *list, int count, const unsigned 
 	way_out = way;
 }
 
-/* the address the port takes among the adapters there are now: 0 with it, or -1 */
+/* Asks the port to choose an address from the current adapters.
+   Returns 0 and stores the choice in address, or -1 if no address qualifies. */
 static int best_address(unsigned char *address)
 {
 	struct port_net_card_list list;
@@ -743,7 +767,7 @@ static int best_address(unsigned char *address)
 	return port_net_best_address(&list, address);
 }
 
-/* whether one of them holds an address */
+/* Returns true if the current list of network adapters includes address. */
 static int holds_address(const unsigned char *address)
 {
 	struct port_net_card_list list;
@@ -752,7 +776,8 @@ static int holds_address(const unsigned char *address)
 }
 
 /* Returns true if the port gives the address the requested classification
-   within a minute. The port checks the adapters on its own thread. */
+   within a minute. The calling thread checks the adapters the first time.
+   A worker handles later checks if it starts. */
 static int place_becomes(const unsigned char *address, int place)
 {
 	unsigned int start = port_net_milliseconds();
@@ -782,7 +807,7 @@ static void test_choice_of_address(void)
 		!memcmp(cards[2].broadcast, everybody, 4), "and its broadcast address");
 	give_adapters(pc, 4, NULL);
 	check(!best_address(address) && address[0] == 172, "with no way out, the first that was given its address");
-	give_adapters(pc, 4, tunnel);
+	give_adapters(pc, 4, unlisted_address);
 	check(!best_address(address) && address[0] == 172, "a way out that is not in the list changes nothing");
 	give_adapters(pc, 1, NULL);
 	check(!best_address(address) && address[0] == 169,
@@ -805,13 +830,13 @@ static void test_tunnel(void)
 	check(!best_address(address) && !memcmp(address, own, 4),
 		"a tunnel that cannot broadcast is not taken, though it is the way out: no search for games would get through");
 	check(holds_address(through) && holds_address(own), "an address is held while an adapter that is up has it");
-	check(place_becomes(through, PORT_NET_PLACE_OWN) && port_net_place(member) == PORT_NET_PLACE_FAR,
+	check(place_becomes(through, PORT_NET_PLACE_OWN) && port_net_place(private_peer) == PORT_NET_PLACE_FAR,
 		"through a way that takes everything, everybody is far");
 	give_adapters(private_network, 2, own);
-	member_way = through;
-	check(place_becomes(member, PORT_NET_PLACE_NEAR) && port_net_place(tunnel) == PORT_NET_PLACE_FAR,
+	private_peer_source = through;
+	check(place_becomes(private_peer, PORT_NET_PLACE_NEAR) && port_net_place(unlisted_address) == PORT_NET_PLACE_FAR,
 		"a PC that the system has a way of its own to is near, and any other far one is not");
-	member_way = NULL;
+	private_peer_source = NULL;
 	give_adapters(private_network, 1, through);
 	check(!holds_address(own), "and not once it has gone");
 	check(!best_address(address) && !memcmp(address, through, 4), "a tunnel is taken when there is no other");
@@ -841,14 +866,15 @@ static void test_scan_that_fails(void)
 static void test_adapters(void)
 {
 	stand_in("connect", (void *)fake_connect, &real_connect);
-	stand_in("getsockname", (void *)fake_own, &real_own);
+	stand_in("getsockname", (void *)fake_own, &real_own_address);
 	test_choice_of_address();
 	test_scan_that_fails();
-	/* (the last one: the port's own thread asks in it, and after it) */
+	/* Keep this test last. It calls port_net_place, which has the port's own
+	   thread ask for the adapters. That thread can still ask after the test. */
 	test_tunnel();
 	adapters = NULL;
 	stand_in("connect", (void *)real_connect, NULL);
-	stand_in("getsockname", (void *)real_own, NULL);
+	stand_in("getsockname", (void *)real_own_address, NULL);
 }
 
 /* ---- the headset ---- */
@@ -856,11 +882,14 @@ static void test_adapters(void)
 #define BLOCK PORT_VOICE_CODEC_SAMPLES
 #define SPOKEN "windows-test-spoken.wav"
 #define HEARD "windows-test-heard.raw"
+enum { SPOKEN_SAMPLE = 1000, PLAYED_SAMPLE = 2000 };
 
-/* a sound file of a steady 1000, after 44 bytes the stand-in passes over:
-   whether it could be made */
+/* Writes the test microphone's input file. Every sample is SPOKEN_SAMPLE.
+   The microphone stand-in skips the first 44 bytes.
+   Returns true if the file opens and closes successfully. */
 static int write_spoken(void)
 {
+	enum { spoken_blocks = 500 };    /* ten seconds at 20 ms per block */
 	static const unsigned char header[44];
 	short samples[BLOCK];
 	int i;
@@ -868,15 +897,18 @@ static int write_spoken(void)
 	if (!file)
 		return 0;
 	for (i = 0; i < BLOCK; i++)
-		samples[i] = 1000;
+		samples[i] = SPOKEN_SAMPLE;
 	fwrite(header, 1, sizeof(header), file);
-	for (i = 0; i < 500; i++)
+	for (i = 0; i < spoken_blocks; i++)
 		fwrite(samples, 1, sizeof(samples), file);
 	return !fclose(file);
 }
 
-/* the blocks read until one is as wanted (1000 from the device, or not);
-   -1 when a read fails, or none is after the time given */
+/* Reads blocks until one comes from the device or, with from_device 0,
+   until one does not. A block from the device begins with SPOKEN_SAMPLE.
+   Returns how many blocks it read, or -1 if a read fails or the time
+   limit expires before the next read starts. A read already in progress
+   can still return a matching block after the limit. */
 static int read_until(struct port_voice_device *device, int from_device, unsigned int milliseconds)
 {
 	unsigned int start = port_net_milliseconds();
@@ -887,37 +919,39 @@ static int read_until(struct port_voice_device *device, int from_device, unsigne
 		if (port_voice_device_read(device, samples, BLOCK))
 			return -1;
 		blocks++;
-		if ((samples[0] == 1000) == from_device)
+		if ((samples[0] == SPOKEN_SAMPLE) == from_device)
 			return blocks;
 	}
 	return -1;
 }
 
-/* count blocks read with no device: milliseconds they took, or -1 when a
-   read fails or a block is not a quiet room's */
+/* Reads count blocks with no device and returns the elapsed milliseconds.
+   Returns -1 if a read fails or a sample falls outside the quiet-room limits. */
 static int read_quiet(struct port_voice_device *device, int count)
 {
 	unsigned int start = port_net_milliseconds();
 	short samples[BLOCK];
 	int i, k;
+	enum { QUIET_SAMPLE_LIMIT = 40 };
 	for (i = 0; i < count; i++)
 	{
 		if (port_voice_device_read(device, samples, BLOCK))
 			return -1;
 		for (k = 0; k < BLOCK; k++)
-			if (!samples[k] || samples[k] > 40 || samples[k] < -40)
+			if (!samples[k] || samples[k] > QUIET_SAMPLE_LIMIT || samples[k] < -QUIET_SAMPLE_LIMIT)
 				return -1;
 	}
 	return (int)(port_net_milliseconds() - start);
 }
 
+/* Write count blocks to the earpiece and return elapsed milliseconds, or -1 on failure. */
 static int write_blocks(struct port_voice_device *device, int count)
 {
 	unsigned int start = port_net_milliseconds();
 	short samples[BLOCK];
 	int i;
 	for (i = 0; i < BLOCK; i++)
-		samples[i] = 2000;
+		samples[i] = PLAYED_SAMPLE;
 	for (i = 0; i < count; i++)
 		if (port_voice_device_write(device, samples, BLOCK))
 			return -1;
@@ -937,10 +971,20 @@ static long heard_bytes(void)
 	return bytes;
 }
 
+/* Playback succeeds if the writes succeeded and the device recorded more
+   than 20 blocks. Keep the comparison signed so a failed size check fails too. */
+static int playback_heard(int elapsed_ms)
+{
+	enum { block_threshold = 20 };
+	const long bytes = block_threshold * BLOCK * sizeof(short);
+	return elapsed_ms >= 0 && heard_bytes() > bytes;
+}
+
 static void test_headset(void)
 {
 	/* With no device, 30 blocks of 20 ms should still take about 600 ms. */
 	enum { timed_blocks = 30, min_elapsed_ms = 450, max_elapsed_ms = 3000 };
+	enum { close_limit_ms = 4000, recovery_limit_ms = 6000 };
 	struct port_voice_device *device;
 	unsigned int start;
 	int took;
@@ -964,9 +1008,9 @@ static void test_headset(void)
 
 	/* one that hangs */
 	_putenv("PORT_TEST_WAVE_GONE=stuck");
-	check(device && read_until(device, 0, 6000) > 0, "a microphone that hangs is let go, and the reads go on");
+	check(device && read_until(device, 0, recovery_limit_ms) > 0, "a microphone that hangs is let go, and the reads go on");
 	_putenv("PORT_TEST_WAVE_GONE=");
-	check(device && read_until(device, 1, 6000) > 0, "and one that works is found after it");
+	check(device && read_until(device, 1, recovery_limit_ms) > 0, "and one that works is found after it");
 	check(device && read_until(device, 1, 1000) == 1, "whose blocks the first one's late end does not touch");
 	_putenv("PORT_TEST_WAVE_GONE=stuck");
 	start = port_net_milliseconds();
@@ -974,7 +1018,7 @@ static void test_headset(void)
 		port_voice_device_close(device);
 	took = (int)(port_net_milliseconds() - start);
 	/* Once one outstanding block times out, close stops waiting for the rest. */
-	check(device && took < 4000, "a device that hangs holds up its close for one patience, not one a block");
+	check(device && took < close_limit_ms, "a device that hangs holds up its close for one patience, not one a block");
 	_putenv("PORT_TEST_WAVE_GONE=");
 
 	/* an earpiece plugged in after the start */
@@ -986,27 +1030,30 @@ static void test_headset(void)
 	check(took >= min_elapsed_ms && took < max_elapsed_ms && heard_bytes() == -1, "whose blocks take their time and go nowhere");
 	_putenv("PORT_TEST_WAVE_GONE=");
 	took = device ? write_blocks(device, 150) : -1;
-	check(took >= 0 && heard_bytes() > 20 * BLOCK * 2, "and are heard once something is plugged in");
+	check(playback_heard(took), "and are heard once something is plugged in");
 	_putenv("PORT_TEST_WAVE_GONE=stuck");
 	took = device ? write_blocks(device, 20) : -1;
-	check(took >= 0 && took < 6000, "one that hangs is let go");
+	check(took >= 0 && took < recovery_limit_ms, "one that hangs is let go");
 	_putenv("PORT_TEST_WAVE_GONE=");
 	remove(HEARD);
 	took = device ? write_blocks(device, 200) : -1;
-	check(took >= 0 && heard_bytes() > 20 * BLOCK * 2, "and the next one is heard");
+	check(playback_heard(took), "and the next one is heard");
 	if (device)
 		port_voice_device_close(device);
-	remove(SPOKEN);
 	remove(HEARD);
 }
 
 /* the microphone and the earpiece on threads of their own, as the port
-   runs them, while the devices go and come back */
+   runs them, while the devices go and come back. The two counts have the
+   earpiece's blocks at [0] and the microphone's at [1]. blocks_failed is -1
+   for a device that did not open. */
 static int ending, blocks_done[2], blocks_failed[2];
+static int microphone_starts;
 
 static void *headset_thread(void *argument)
 {
 	const int record = argument != NULL;
+	int speaking = 0;
 	struct port_voice_device *device = port_voice_device_open(record, "test");
 	short samples[BLOCK];
 	memset(samples, 1, sizeof(samples));
@@ -1015,7 +1062,16 @@ static void *headset_thread(void *argument)
 		if (record ? port_voice_device_read(device, samples, BLOCK) : port_voice_device_write(device, samples, BLOCK))
 			blocks_failed[record]++;
 		else
+		{
 			blocks_done[record]++;
+			if (record)
+			{
+				/* Only the stand-in microphone gives this sample. Quiet-room reads also succeed. */
+				int spoken = samples[0] == SPOKEN_SAMPLE;
+				microphone_starts += spoken && !speaking;
+				speaking = spoken;
+			}
+		}
 	}
 	if (device)
 		port_voice_device_close(device);
@@ -1026,6 +1082,7 @@ static void *headset_thread(void *argument)
 
 static void test_headset_threads(void)
 {
+	enum { change_interval_ms = 900, thread_block_threshold = 50 };
 	static const char *const gone[] = { "refuse", "", "stuck", "", "refuse", "stuck", "" };
 	pthread_t threads[2];
 	int i, started = 0;
@@ -1036,17 +1093,20 @@ static void test_headset_threads(void)
 	for (i = 0; i < (int)(sizeof(gone) / sizeof(gone[0])); i++)
 	{
 		char setting[64];
-		pause_ms(900);
+		pause_ms(change_interval_ms);
 		snprintf(setting, sizeof(setting), "PORT_TEST_WAVE_GONE=%s", gone[i]);
 		_putenv(setting);
 	}
-	pause_ms(900);
+	/* Allow both devices a full two-second retry interval after the last loss. */
+	pause_ms(3 * change_interval_ms);
 	__atomic_store_n(&ending, 1, __ATOMIC_RELEASE);
 	for (i = 0; i < started; i++)
 		pthread_join(threads[i], NULL);
 	printf("note: %d blocks played, %d recorded; %d and %d failed\n", blocks_done[0], blocks_done[1], blocks_failed[0],
 		blocks_failed[1]);
-	check(started == 2 && !blocks_failed[0] && !blocks_failed[1] && blocks_done[0] > 50 && blocks_done[1] > 50,
+	check(microphone_starts >= 2, "the microphone gives its samples before and after a loss");
+	check(started == 2 && !blocks_failed[0] && !blocks_failed[1] &&
+		blocks_done[0] > thread_block_threshold && blocks_done[1] > thread_block_threshold,
 		"both on their own threads while the devices go, hang and come back: no block fails");
 }
 
@@ -1064,6 +1124,8 @@ int main(void)
 	test_adapters();
 	test_headset();
 	test_headset_threads();
+	remove(SPOKEN);
+	remove(HEARD);
 	printf("on a real PC: %d checks passed, %d failed\n", passes, failures);
 	return failures != 0;
 }

@@ -63,6 +63,10 @@ union port_library_event
 	uint8_t bytes[56];
 };
 
+/* Display and window events put their subtype at the same offset. When a display
+   goes away, port_library_display_went reads that subtype through window.what. */
+#define PORT_LIBRARY_DISPLAY_EVENT 0x150u /* SDL_DISPLAYEVENT */
+
 /* a rectangle on the desktop, or in the window's inside (SDL_Rect) */
 struct port_library_rect
 {
@@ -82,8 +86,8 @@ struct port_library_renderer_info;
 
 /* a window's state, as the library's flags have it */
 #define PORT_LIBRARY_HIDDEN 0x8u        /* SDL_WINDOW_HIDDEN */
-#define PORT_LIBRARY_MINIMISED 0x40u    /* SDL_WINDOW_MINIMIZED */
-#define PORT_LIBRARY_MAXIMISED 0x80u    /* SDL_WINDOW_MAXIMIZED */
+#define PORT_LIBRARY_MINIMIZED 0x40u    /* SDL_WINDOW_MINIMIZED */
+#define PORT_LIBRARY_MAXIMIZED 0x80u    /* SDL_WINDOW_MAXIMIZED */
 #define PORT_LIBRARY_INPUT_FOCUS 0x200u /* SDL_WINDOW_INPUT_FOCUS */
 
 /* ---- the library's calls (window_library_calls.c) ---- */
@@ -124,6 +128,9 @@ struct port_library_calls
 	int (*next_event)(union port_library_event *event);
 	int (*relative_mouse)(int on);
 	uint32_t (*mouse_place)(int *x, int *y); /* optional: the pointer's place in the window; gives the buttons held */
+	/* optional, both: the pointer put at a place in the window, and the waiting events of one kind dropped */
+	void (*put_pointer)(void *window, int x, int y);
+	void (*forget_events)(uint32_t kind);
 	void (*stop_text)(void);                 /* optional */
 	/* optional, all three: whether the library lets the display go to its rest, and the calls that let it and do not */
 	int (*saver_allowed)(void);
@@ -149,7 +156,7 @@ struct port_library_calls
 	void (*destroy_texture)(void *texture);
 	int (*update_texture)(void *texture, const struct port_library_rect *rect, const void *pixels, int pitch);
 	int (*texture_blend)(void *texture, int mode);
-	int (*draw_colour)(void *renderer, uint8_t red, uint8_t green, uint8_t blue, uint8_t alpha);
+	int (*draw_color)(void *renderer, uint8_t red, uint8_t green, uint8_t blue, uint8_t alpha);
 	int (*viewport)(void *renderer, const struct port_library_rect *rect);
 	int (*clear)(void *renderer);
 	int (*copy)(void *renderer, void *texture, const struct port_library_rect *from, const struct port_library_rect *to);
@@ -170,7 +177,7 @@ extern struct port_library_calls port_library;
 /* the library loaded and its calls taken in: 1, or 0 with WHY it cannot be used (nothing left loaded) */
 int port_library_take_calls(char *why, size_t room);
 void port_library_leave_calls(void);
-/* the calls of its 2-D renderer: 1, or 0 when it lacks one */
+/* the calls of its 2-D renderer: 1, or 0 when it lacks a required one */
 int port_library_take_renderer(void);
 /* the loaded file's name, without its folders */
 const char *port_library_file_name(void);
@@ -180,6 +187,14 @@ const char *port_library_file_name(void);
 extern void *port_library_window; /* NULL until it is there */
 /* whether the window is a Wayland desktop's own, not one of the X server inside it */
 int port_library_on_wayland(void);
+/* whether it is one of the X server that runs inside a Wayland desktop */
+int port_library_on_xwayland(void);
+/* Moves the captured pointer to (x, y) in the window and releases the mouse.
+   Returns 1 if the release succeeds. Returns 0 if the mouse is free, a required
+   call is missing or the release fails. */
+int port_library_let_go_at(int x, int y);
+/* takes the mouse again after that */
+void port_library_hold_again(void);
 
 /* ---- a frame in it (window_library_draw.c) ---- */
 
@@ -193,7 +208,7 @@ int port_library_card_draws(void);
 int port_library_show(const unsigned char *pixels, unsigned width, unsigned height, unsigned pitch,
 	struct port_window_picture *picture);
 /* the wait for the display's refresh, where the player asked for one: off for a while, and on again */
-void port_library_refresh_wait(int on);
+void port_library_switch_refresh_wait(int on);
 /* the graphics device was lost, and the textures with it */
 void port_library_device_lost(void);
 
@@ -208,11 +223,18 @@ void port_library_resize(unsigned width, unsigned height);
 void port_library_size(unsigned *width, unsigned *height);
 /* Switches full screen on or off. Returns 1 if SDL accepts the change.
    Full screen uses the whole display in the desktop's own mode.
-   Turning it off restores the window's previous size and position. */
+   On the way back, SDL restores the window. If the window was not maximized
+   and SDL provides position controls, the port checks its position once
+   its old size returns. It corrects small shifts and leaves larger moves
+   to the desktop. */
 int port_library_fullscreen(int on);
+/* 1 while the window is full screen. On a Wayland desktop SDL also knows of a switch that the desktop made; on X11 SDL 2
+   knows of its own switches alone. */
+int port_library_is_full(void);
 /* before the events: what the way back from full screen still needs */
 void port_library_place_turn(void);
-/* the guard against a display that goes away: before the library's start, and after it */
+/* Sets up the guard against a display that goes away, before and after the library starts.
+   App builds skip both steps. */
 void port_library_keep_displays(void);
 void port_library_watch_displays(void);
 

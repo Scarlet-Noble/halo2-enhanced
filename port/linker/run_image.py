@@ -11,9 +11,9 @@ import threading
 import time
 
 from .common import environment, find_tool
-from .progress import ProgressReader
+from .progress import ProgressReader, child_ids
 from .run_endings import TIME_GRACE, TIME_SIGNAL
-from .run_files import TRACE_CALLS
+from .run_files import TRACE_CALLS, TRACE_STRING_BYTES
 from .run_threads import SNAPSHOT_TRIES, read_maps, stop_and_snapshot, thread_census, thread_snapshot
 from .streams import stream_readers
 from .tag_folder import HELD
@@ -71,8 +71,8 @@ def release_interrupt(held):
 
 def ends_with_link(env, first):
     """Return a Popen preexec_fn that requests TIME_SIGNAL when link.py dies, then calls first if supplied.
-    Return first unchanged if prctl is unavailable or the game has a window. Closing the terminal already
-    signals a windowed game, and a second signal could interrupt its save."""
+    Return first unchanged if prctl is unavailable or HALO2_PORT_WINDOW is nonempty and differs from "0".
+    Closing the terminal already signals a windowed game, and a second signal could interrupt its save."""
     if env.get("HALO2_PORT_WINDOW", "0") not in ("", "0"):
         return first
     try:
@@ -95,7 +95,8 @@ def started_image(cmd, cwd, env, first=None):
     """Start the child and return its Popen object.
     On the main thread, ignore Ctrl+C so the child inherits that setting, then restore the parent's handler.
     Other threads leave the handler unchanged. ends_with_link arranges what happens if link.py dies.
-    first runs in the child before the program starts."""
+    first runs in the child before the program starts. The child inherits the lock on the tag's folder (HELD),
+    so the folder can stay locked after link.py exits."""
     held = hold_interrupt()
     env = dict(environment(), **(env or {}))
     try:
@@ -107,7 +108,9 @@ def started_image(cmd, cwd, env, first=None):
 
 
 def stack_limiter(limit):
-    """What sets a program's own stack limit, in bytes, before it starts; None for link.py's."""
+    """Return a function that sets the child's soft stack limit before the program starts.
+    The limit is in bytes and cannot exceed the hard limit. If limit is None, return None
+    so the child inherits link.py's stack limit."""
     if limit is None:
         return None
     hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
@@ -118,8 +121,7 @@ def stack_limiter(limit):
 def run_children(pid):
     """The processes pid started (its main thread's children)."""
     try:
-        with open("/proc/%d/task/%d/children" % (pid, pid)) as children:
-            return [int(k) for k in children.read().split()]
+        return [int(child) for child in child_ids(pid)]
     except (OSError, ValueError):
         return []
 
@@ -134,7 +136,10 @@ class Run(object):
     After go(), out and err hold the streams and stamps holds (seconds, line) pairs for selected stderr lines.
     progress holds counter readings and maps holds the last memory map.
 
-    status holds the program's own exit status. If the time limit or Ctrl+C stops the run, status stays None.
+    status holds the program's own exit status if it exits during the first wait.
+    If the program fails to start, status stays None, err holds the error and ended stays empty.
+    began, the time of the start by time.monotonic(), is then not set.
+    If the time limit or Ctrl+C stops the run, status also stays None.
     threads and census describe the threads before the signal. ended records the subsequent status, seconds
     after the signal and whether the program was killed. Its interrupted entry gives the time of Ctrl+C from the start.
     Its again entry records whether Ctrl+C cut short the wait for exit."""
@@ -146,16 +151,18 @@ class Run(object):
         self.stack_limit, self.table, self.notes, self.early = stack_limit, table, notes, early
         if trace:
             self.command = [find_tool("strace") or "strace", "-f", "-qq", "-e", "trace=" + ",".join(TRACE_CALLS),
-                            "-e", "signal=none", "-s", "4096", "-o", str(trace)] + self.command
+                            "-e", "signal=none", "-s", str(TRACE_STRING_BYTES), "-o", str(trace)] + self.command
         self.status, self.out, self.err = None, "", ""
         self.stamps, self.progress, self.maps, self.threads, self.census, self.ended = [], [], [], [], {}, {}
         self.pressed = []           # the times of the Ctrl+C that ended the last wait
 
     def go(self):
-        """Runs the program to its end or to the time limit, where it gets TIME_SIGNAL: its handler reports where it was,
-        port/link/time_limit.c ends it through exit, and it is killed if it is still going TIME_GRACE seconds later. Ctrl+C
-        ends it the same way. One that comes at the moment the program ends by itself changes nothing here: it is left in the
-        caller's notes, or raised once the end is collected. However go() is left, no program stays behind."""
+        """Runs the program to its end or to the time limit, where it gets TIME_SIGNAL. Its handler reports where it was
+        and asks port/link/time_limit.c to end it through exit. If the request fails or that file is absent, the handler
+        ends it directly. The program is killed if it is still going TIME_GRACE seconds after the signal. Ctrl+C
+        ends it the same way. If the wait collects the program's own exit first, a simultaneous Ctrl+C stays in the
+        caller's notes or is raised once the end is collected. If the wait collects Ctrl+C first, ended records it.
+        On leaving go(), if the process is still running, try to kill it and wait up to CLEANUP_WAIT_SECONDS."""
         own = self.notes is None
         if own:
             self.notes = InterruptNotes()
@@ -182,7 +189,9 @@ class Run(object):
                     raise KeyboardInterrupt
 
     def watch_to_the_end(self):
-        """The run from its start to its end: its streams, counters and samples read beside the wait."""
+        """Collect the program's output, counters and samples while waiting for it to finish.
+        The stream readers start before the optional begin call to the module named by --sample-module.
+        The counter reader starts next. The optional end call comes after the run."""
         self.began = self.early.t0 if self.early is not None else time.monotonic()
         self.streams = self.early.streams if self.early is not None else stream_readers(self.proc, self.began)
         module = self.sampler is not None and self.sampler.module
@@ -249,14 +258,14 @@ class Run(object):
                 pass
         finally:
             release_interrupt(held)
-        signalled = time.monotonic()
+        signaled = time.monotonic()
         if self.wait(TIME_GRACE):
-            self.ended.update(status=self.proc.returncode, seconds=time.monotonic() - signalled, killed=False)
+            self.ended.update(status=self.proc.returncode, seconds=time.monotonic() - signaled, killed=False)
             return
         again = bool(self.pressed)
         self.kill()
         self.wait(None)
-        self.ended.update(status=None, seconds=time.monotonic() - signalled, killed=True, again=again)
+        self.ended.update(status=None, seconds=time.monotonic() - signaled, killed=True, again=again)
 
     def read_threads(self, pid):
         """Record the threads before sending the signal. Retry up to SNAPSHOT_TRIES readings while the main

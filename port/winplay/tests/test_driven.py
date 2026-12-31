@@ -1,8 +1,11 @@
 """Test how driven.py connects to the driver in port/play and records the running program's memory and handle use."""
 
+import inspect
 import os
+import re
 import subprocess
 import sys
+from types import SimpleNamespace
 from unittest import mock
 
 from winplay import driven as d
@@ -13,8 +16,9 @@ from winplay.tests.support import Skip, check, scratch_folder
 
 @check
 def driven_pieces():
-    """port/play's driver has what the bridge uses of it, its script is cut as port/play's own runs cut it, every rule of
-    driver_rules/ reaches the copy of the driver that plays, and the view holds the newest reading only."""
+    """Check that driven.py can use the driver from port/play and splits its script as port/play does.
+    Check that every rule in driver_rules/ reaches the driver that plays. The view exposes the latest
+    readings while the sampler keeps two samples."""
     if not os.path.isfile(d.DRIVER):
         raise Skip("port/play/drive.py is not there")
     driver = load_script("winplay_driven_driver", d.DRIVER)
@@ -50,7 +54,7 @@ def driven_pieces():
                 return ()
 
         view = d.View(Sampler(), ["--script", followed, "--log", log, "--held", held] + [
-            w for o in opts for w in ("--opt", o)], folder)
+            w for o in opts for w in ("--opt", o)])
         d.with_our_rules(driver)
         driver.begin(view)
         made = driver.BESIDE[0].get()
@@ -59,6 +63,9 @@ def driven_pieces():
         for rule in d.RULES:
             hides = [n for n in vars(rule) if n[:2] != "__" and hasattr(driver.Driver, n) and n not in rule.USES]
             assert not hides, "%s stands before what it does not name: %s" % (rule.__name__, hides)
+            for changed in re.findall(r"self\.o = dict\((.*)\)", inspect.getsource(rule)):
+                unknown = set(re.findall(r"(\w+)=", changed)) - set(made.o)
+                assert not unknown, "%s sets what is no option of the driver: %s" % (rule.__name__, unknown)
         assert made.parts.watches.WATCHES is type(made).sample.__globals__["watches"].WATCHES, "another copy's modules"
         assert driver.WATCHES.count("g_tag_instances") == 1, "arms.py cannot find a weapon's definition"
         driver.end(view)
@@ -68,7 +75,7 @@ def driven_pieces():
         for i in range(50):
             view.take(None, i / 10.0, 7, ["a line"] if i == 49 else [])
         assert view.reads == {"a": 4.9, "b": None} and view.scripts == (147, []) and view.pid == 7, view.reads
-        assert view.errors == ["a line"] and view.number == 50 and len(view.sampler.samples) == 2, view.number
+        assert view.errors == ["a line"] and view.tick == 147 and len(view.sampler.samples) == 2, view.tick
     return "%d watches, %d lines held" % (len(driver.WATCHES), len(lines))
 
 
@@ -95,13 +102,49 @@ def driven_record():
 
 
 @check
+def driven_harm():
+    """Check that a run's account says for how many ticks nothing could hurt the unit. Scenes, times without a unit
+    and the jump of the game's clock at a set back do not count."""
+    class Watches:
+        UNIT, SCENE = "unit->", "scene"
+
+    hurt, unhurt = 0x0002, 0x0082
+    for looks, words in (
+            ([(100, hurt, 0), (104, hurt, 0), (110, hurt, 0)], "could be hurt in all of its 10 ticks"),
+            ([(100, unhurt, 0), (104, unhurt, 0), (110, hurt, 0)], "in 4 of its 10 ticks"),
+            ([(100, unhurt, 1), (104, unhurt, 1), (106, hurt, 0), (108, hurt, 0)], "could be hurt in all of its 2 ticks"),
+            ([(100, hurt, 0), (104, None, 0), (108, unhurt, 0), (9000, unhurt, 0), (200, unhurt, 0), (203, unhurt, 0)],
+             "in 3 of its 3 ticks"),
+            ([(None, hurt, 0), (5, hurt, 0)], "all of its 0 ticks")):
+        harm = d.Harm(Watches)
+        for tick, flags, scene in looks:
+            harm.look({"unit->" + d.DAMAGE_FLAGS: flags, "scene": scene}, tick)
+        assert words in harm.words(), (looks, harm.words())
+
+
+@check
+def driven_stops():
+    """Check that a run's account names a crash and a stop at a missing function, and that the command's status goes by it."""
+    for stop in ("port windows: crash: exception 0xc0000005 at 0x00401263 (image base 0x00400000)",
+                 "port link: missing platform: void example_call(void) [?example_call@@YAXXZ]", None):
+        run = SimpleNamespace(
+            args=SimpleNamespace(name="n", library="msvcrt", tag="t"), took=[], second=3.0, opts=[], ended=None,
+            view=SimpleNamespace(tick=None), harm=d.Harm(SimpleNamespace(UNIT="unit->", SCENE="scene")),
+            record=SimpleNamespace(rows=[]),
+            reader=SimpleNamespace(lines=[(0, "port link: a word of the start")] + ([(1, stop)] if stop else [])))
+        lines, crashed = d.Sitting.account(run, 3)
+        assert crashed == bool(stop) and [text for text in lines if text.startswith("crash: ")] == (
+            ["crash: " + stop] if stop else []), lines
+
+
+@check
 def play_is_only_read():
     """port/play's files are used as they are: loading them leaves nothing behind in port/play, and the scripts the harness
     names are there."""
     cache = os.path.join(ROOT, "port", "play", "__pycache__")
     before = sorted(os.listdir(cache)) if os.path.isdir(cache) else None
     play = paths.load_play()
-    for name in ("read_script", "find_script", "FrameKeeper", "frame_numbers", "frame_note_number", "MapLetters",
+    for name in ("read_script", "find_script", "FrameKeeper", "picture_counts", "frame_note_number", "MapLetters",
                  "game_path", "file_result", "bmp_pixels", "copy_saves"):
         assert hasattr(play, name), "port/play/run.py has no %s" % name
     assert play.folders.SAVES_DRIVES == drives.SAVES_DRIVES

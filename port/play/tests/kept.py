@@ -1,4 +1,5 @@
-"""What run.py keeps from run to run: the game's cache drives, its preferences there, and the saved games."""
+"""Check what run.py keeps from run to run: the game's cache drives, its preferences there, and the saved games.
+CacheRuns makes the runs on a kept cache, SavesRuns those with kept saved games."""
 import json
 import os
 import subprocess
@@ -42,7 +43,7 @@ class CacheRuns(StandIn):
             f.write(text)
 
     def hold(self, pid):
-        """The cache's lock as the process with that number would have it."""
+        """Take the cache's lock, write pid into it as its holder and return the lock's path."""
         lock = folders.cache_lock(self.folder)
         with open(os.path.join(lock, "pid"), "w") as f:
             f.write("%d\n" % pid)
@@ -85,7 +86,7 @@ def cache_kept_from_run_to_run():
 
 @check
 def cache_cleaned():
-    """--clean deletes the kept drives and leaves the reports."""
+    """--clean deletes the kept drives and leaves the reports. It skips caches another live process holds."""
     r = CacheRuns("cache-clean")
     r.run("one")
     assert folders.clean(r.play) >= 1 and not os.path.exists(os.path.join(r.play, "cache"))
@@ -105,11 +106,11 @@ def cache_locked():
         assert holder in str(e), e
     refused(["--name", "late", "--forget-preferences"] + r.words, holder)
     assert os.path.exists(r.preferences), "a refused run deleted the holder's preferences file"
-    folders.cache_unlock(lock)
+    folders.release_lock(lock)
     gone = subprocess.Popen([sys.executable, "-c", "pass"])
     gone.wait()
     assert r.hold(gone.pid) == folders.cache_lock(r.folder) == lock
-    folders.cache_unlock(lock)
+    folders.release_lock(lock)
     assert not os.path.exists(lock)
 
 
@@ -143,7 +144,8 @@ def preferences_of_any_letter_case():
 @check
 def preferences_frozen():
     """The first run with --freeze-preferences saves the current preferences. Each later run with the option
-    restores that copy before launch. The map copies stay."""
+    restores that copy before launch. The map copies stay.
+    QUICK_LINK writes "y" to the live preferences file on each run. The saved copy stays "first"."""
     r = CacheRuns("cache-freeze")
     r.write("a copy", os.path.join(r.drive_z, "cache001.map"))
     r.write("first")

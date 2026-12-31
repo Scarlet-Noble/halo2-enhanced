@@ -1,29 +1,15 @@
-/* port: a stand-in for the sound device's voice source
-   (port/sound/voice_source.h), for the tests that link this folder's host side
-   without the sound device. It keeps what voice_headset.c asks of the speakers,
-   for online_native_test.cpp to check: the last route, each talker's on or off,
-   and the samples fed to each. It plays nothing, so a talker holds all that it
-   was fed while on, up to the second that the voice source keeps. Host code. */
+/* port: This host code stands in for the sound device's voice source
+   (port/sound/voice_source.h) in tests that link this folder's host side
+   without the sound device. It records what voice_headset.c asks of the
+   speakers so online_native_test.cpp can check the last route, each
+   talker's on or off setting and the sample counts.
+   It stores no audio and plays nothing. It counts all samples fed to
+   each talker while on. sound_voice_held reports at most one second
+   of that count, the amount the voice source can hold. */
 
 #ifdef PORT_ONLINE_NATIVE
 
-#include "online_host.h"
-#include "../platform/game_address.h"
-#include "../sound/voice_source.h"
-
-/* what the native test reads (online_native_test.cpp has the same
-   layout: four bytes for each number and address in both ABIs) */
-struct port_test_speakers
-{
-	unsigned int routes;             /* sound_voice_route calls */
-	unsigned int route_talker;       /* the last one's talker */
-	PORT_ADDRESS(const void *) route_bins;          /* and its bins */
-	unsigned int enables;            /* sound_voice_enable calls */
-	int on[sound_voice_talkers];     /* each talker on (1) or off (0) */
-	unsigned int fed[sound_voice_talkers];    /* samples fed to each talker while on */
-	unsigned int feeds;              /* sound_voice_feed calls */
-	unsigned int last_count;         /* the last feed's samples */
-};
+#include "voice_speakers_test.h"
 
 static const struct port_test_speakers port_test_speakers_initial = {
 	.on = {[sound_voice_mail] = 1, [sound_voice_mail + 1] = 1, [sound_voice_mail + 2] = 1, [sound_voice_mail + 3] = 1}

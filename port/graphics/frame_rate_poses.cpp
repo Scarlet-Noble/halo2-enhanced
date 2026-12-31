@@ -289,7 +289,7 @@ static void note_camera_points(s_noted *noted)
 void port_poses_note(void)
 {
 	long const now = g_game_time_globals->game_time;
-	g_is_noted = port_frame_rate() > 30 && !game_mode_uses_network() && g_object_headers && g_first_person_users;
+	g_is_noted = port_frame_rate() > 30 && !game_simulation_uses_network() && g_object_headers && g_first_person_users;
 	/* in a pause, and after the world was put to another time, there is nothing to go between */
 	if (!g_is_noted || game_time_is_paused() || now != g_drawn_at)
 		g_before->time = NONE;
@@ -368,7 +368,7 @@ static void finish_nodes(s_object_common_datum *object)
 		if (bit_vector_test(model->deferred_node_mask, node))
 		{
 			s_render_model_node const *own = TABLE_ENTRY(s_render_model_node, render_model->nodes, node);
-			matrix4x3_from_orientation(&nodes[node], &turns[node]);
+			matrix4x3_from_rigid_transform(&nodes[node], &turns[node]);
 			matrix4x3_concatenate(&nodes[own->parent_node_index], &nodes[node], &nodes[node]);
 		}
 }
@@ -484,7 +484,6 @@ static void camera_shifts_find(void)
 extern void camera_track_sample(s_unit_definition_camera const *camera, real time, point3f *position, vector3f *direction,
 	bool alternate);
 extern real camera_track_find_pitch_time(s_unit_definition_camera const *camera, real angle, bool alternate);
-enum { _unit_alternate_camera_bit = 17 }; /* unit_cameras.cpp's */
 
 static real camera_track_time(s_unit_definition_camera const *camera, real pitch, bool alternate)
 {

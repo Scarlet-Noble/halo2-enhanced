@@ -9,7 +9,8 @@
    looks, and kept until its time has come: the delay and a random part of
    the jitter, so a datagram can overtake an earlier one. Some are dropped.
    With the same setting the far end's copy does the same with what this
-   one sends, so the way there and back takes twice the delay. With PORT_NET_LAG_ROOM datagrams
+   one sends, so the round trip adds twice the fixed delay plus the jitter
+   from each end. With PORT_NET_LAG_ROOM datagrams
    kept, what comes stays in the host's buffer, and is lost when that is
    full, as on a real link. */
 
@@ -24,6 +25,9 @@
 #include "online_host_system.h"
 
 #define PORT_NET_LAG_ROOM 4096
+#define PORT_NET_LAG_MAX_MS 10000     /* applies separately to delay and jitter */
+#define PORT_NET_LAG_DATAGRAM_BYTES 0x10000  /* read a whole datagram before applying the caller's limit */
+#define PORT_NET_LAG_LOSS_SCALE 1000   /* loss is measured in parts per thousand */
 
 struct port_net_lag_item
 {
@@ -58,7 +62,7 @@ static void port_net_lag_unlock(void)
    A malformed or out-of-range value turns all three off. */
 void port_net_lag_read_settings(void)
 {
-	static const unsigned int most[3] = { 10000, 10000, 1000 };
+	static const unsigned int most[3] = { PORT_NET_LAG_MAX_MS, PORT_NET_LAG_MAX_MS, PORT_NET_LAG_LOSS_SCALE };
 	const char *text = port_setting("PORT_ONLINE_LAG");
 	unsigned int value[3] = { 0, 0, 0 };
 	int i = 0;
@@ -98,15 +102,19 @@ static unsigned int port_net_lag_random(unsigned int range)
 	return port_net_lag_seed % range;
 }
 
-/* everything the host has for a socket is kept, or dropped, until the list is full */
+/* Takes every datagram the host has for a socket. Some are dropped. The rest go
+   into the list, each with the time it is due. It ends when the host has no
+   more, when the list is full or when the socket fails. The calling thread's
+   last failure tells why: WOULD_BLOCK for the first two, the socket's own
+   reason for the third. The caller holds the lock. */
 static void port_net_lag_take(int s, unsigned int now)
 {
-	static unsigned char data[0x10000];
+	static unsigned char data[PORT_NET_LAG_DATAGRAM_BYTES];
 	struct port_net_frame frame;
 	struct port_net_address from;
 	for (;;)
 	{
-		struct port_net_lag_item *item, **at;
+		struct port_net_lag_item *item, *later, **at;
 		int length;
 		if (port_net_lag_kept >= PORT_NET_LAG_ROOM)
 		{
@@ -117,7 +125,7 @@ static void port_net_lag_take(int s, unsigned int now)
 		if (length < 0)
 			return;
 		port_net_lag_seen.read++;
-		if (port_net_lag_loss && port_net_lag_random(1000) < port_net_lag_loss)
+		if (port_net_lag_loss && port_net_lag_random(PORT_NET_LAG_LOSS_SCALE) < port_net_lag_loss)
 		{
 			port_net_lag_seen.dropped++;
 			continue;
@@ -139,9 +147,11 @@ static void port_net_lag_take(int s, unsigned int now)
 		item->next = *at;
 		*at = item;
 		port_net_lag_kept++;
-		for (item = item->next; item && item->s != s; item = item->next)
+		/* Datagrams later in the list arrived earlier. The new datagram
+		   overtakes any of them bound for the same socket. */
+		for (later = item->next; later && later->s != s; later = later->next)
 			;
-		if (item)
+		if (later)
 			port_net_lag_seen.overtaking++;
 	}
 }
@@ -220,8 +230,11 @@ int port_net_lag_read_frame(int s, struct port_net_frame *frame, void *buffer, i
 	}
 }
 
-/* a datagram socket is readable when one of the datagrams kept for it has
-   waited its time */
+/* Waits for the requested sockets and returns the number ready, 0 on
+   timeout or -1 on failure. Each check takes the host's results but
+   replaces the read result for each datagram socket. That socket is
+   readable only when a queued datagram is due. The checks repeat because
+   a datagram can become due without any new activity on the socket. */
 int port_net_lag_wait(int count, const int *sockets, const unsigned char *wanted, unsigned char *ready, int milliseconds)
 {
 	unsigned int start = port_net_milliseconds();

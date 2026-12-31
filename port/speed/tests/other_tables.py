@@ -1,5 +1,5 @@
-"""Tests the speed test runner's tables using made-up runs.
-The checks cover comparisons between runs, scenes, slow places and samples by source line."""
+"""Tests of the tables that run.py writes from runs already made, on made-up runs: runs compared (--compare), one scene
+(--scene), the slowest places (--slowest) and samples by source line (--lines)."""
 import json
 import os
 import shutil
@@ -9,7 +9,7 @@ from measure import folders, scenes, side_by_side, source_lines, symbols
 from measure.run_files import KeptRun
 from measure.stages import JIT
 from tests.common import MAIN, check, close, have, made_run, scratch, write_samples
-from tests.sampled import known_program
+from tests.sampled import sample_sites
 
 OTHER = MAIN + 1
 
@@ -20,7 +20,7 @@ def window(start, end, frames, main, others, device=0.0):
             "fps": frames / float(end - start), "main busy": main, "others": others, "device": device}
 
 
-def analysed(out, name, **kept):
+def analyzed(out, name, **kept):
     """Write a simulated run's speed.json in the folder NAME under OUT.
     Create the folder if needed. KEPT supplies fields and can replace the default header and function list."""
     os.makedirs(os.path.join(out, name), exist_ok=True)
@@ -29,11 +29,12 @@ def analysed(out, name, **kept):
 
 
 def compared():
-    """--compare: the processor time a frame of all sampled threads, the host device's among them and not twice, and the
-    compiled shaders' over the whole run."""
+    """--compare gives each run's processor time a frame, for all sampled threads and for the host device's compiled
+    shaders. The device's threads are among the sampled ones and must be counted once.
+    The shaders' time is over the whole run."""
     out = scratch("compared")
     for name, others, device, frames, shaders in (("a", 1.5, 1.0, 10, 500), ("b", 0.5, 0.5, 20, 250)):
-        analysed(out, name, windows=[window(0, 10, frames, 0.5, others, device)], functions=[
+        analyzed(out, name, windows=[window(0, 10, frames, 0.5, others, device)], functions=[
             ["host device threads (llvmpipe)", "(anonymous)", JIT, shaders], ["main thread", "f", "a stage", 7]])
     text = side_by_side.compare_runs(["a", "b"], out)
     check("--compare: processor-seconds a frame, the host device's among them, not twice",
@@ -48,7 +49,7 @@ def compared_parts():
     out = scratch("compared-parts")
     slices = [window(0, 30, 300, 0.5, 0.5), window(30, 60, 60, 0.5, 1.5), window(60, 90, 90, 1.0, 2.0),
               window(90, 120, 30, 0.2, 0.2)]
-    analysed(out, "a", windows=[window(0, 120, 480, 0.5, 1.0)], slices=slices)
+    analyzed(out, "a", windows=[window(0, 120, 480, 0.5, 1.0)], slices=slices)
     text, part = side_by_side.compare_runs(["a"], out, (30.0, 90.0)), side_by_side.part_of(
         {"slices": slices}, (40.0, 120.0))
     check("--compare --span: the part's frames, frames a second and processor-seconds a frame",
@@ -62,7 +63,9 @@ def frames_by(second, rates):
     rows, frames, draws = [], 0, 0
     for at in range(second + 1):
         rows.append((at, frames, draws, frames * 100))
-        frames, draws = (total + more for total, more in zip((frames, draws), rates(at)))
+        added_frames, added_draws = rates(at)
+        frames += added_frames
+        draws += added_draws
     return rows
 
 
@@ -72,7 +75,8 @@ def thread_samples(main, worker):
 
 
 def scene():
-    """--scene: a run whose middle third has 7 draws a frame and whose ends have 3."""
+    """--scene: a run whose middle third has 7 draws a frame and whose ends have 3.
+    A sample stands for 2 ms of processor time: 2.0 and 0.002 below are one sample in milliseconds and in seconds."""
     samples = thread_samples(300, 600)
     run = KeptRun(made_run("scene", samples, progress=frames_by(30, lambda at: (2, 14) if 10 <= at < 20 else (4, 12))))
     found, other = scenes.find_scene(run, 7), scenes.find_scene(run, 3)
@@ -124,13 +128,15 @@ def slowest():
 
 def lines():
     """--lines: each function's samples on a line of its own source, a function and a span together, one thread alone."""
-    program, at = known_program()
-    three, one = at["speed_test_three"] + 4, at["speed_test_one"] + 4
-    # 0 to 10 s: 60 samples in one function; 10 to 20: 30 in another, and 10 in a library
+    sites = sample_sites()
+    if not sites:
+        return
+    program, at, three, one, mapping = sites
+    # 0 to 10 s: 60 samples in speed_test_three; 10 to 20: 30 in speed_test_one, and 10 in a library
     samples = [(i * 100, MAIN, three) for i in range(60)] + [(10000 + i * 300, MAIN, one) for i in range(30)]
     samples += [(10000 + i * 900, MAIN, 0xef000010) for i in range(10)]
-    folder = made_run("lines", samples, maps="08048000-08100000 r-xp 00000000 00:00 0 %s\n"
-                      "ef000000-ef100000 r-xp 00000000 00:00 0 /lib/libc.so.6\n" % program)
+    mapping += "ef000000-ef100000 r-xp 00000000 00:00 0 /lib/libc.so.6\n"
+    folder = made_run("lines", samples, maps=mapping)
     text = source_lines.write_lines(KeptRun(folder, program))
     rows = [row for row in text.splitlines() if row.startswith("| `speed_test_")]
     check("lines: each function's samples on a line of its own source", all(

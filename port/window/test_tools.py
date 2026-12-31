@@ -11,12 +11,16 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 WINDOW = ROOT / "port" / "window"
 OUT = ROOT / "build" / "port" / "window"
 # the library's video drivers that put nothing on a display
 SAFE_DRIVERS = ("offscreen", "dummy")
+# what the physics library's loader writes when it has no start-up values (port/library/startup.c), as demo.py's tests put it
+# into their made-up logs
+LOADER_LINE = "Physics library start-up values were not found. Set HALO2_PORT_XBE."
 # a library file that is not there
 ABSENT_LIBRARY = "libport-window-absent.so.0"
 # what the runtime's gamepad backend reads its maps and pads from, and the
@@ -31,10 +35,10 @@ CLEARED = ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "SDL_VIDEODRIVER", "S
 TEST_ROOM = "window_test_room.c"
 ROOM_CASES = (("off", "0"), ("bad", "x"), ("campaign", ""), ("stuck", ""), ("shared", ""), ("shared-end", ""),
               ("menu", ""), ("refused", ""), ("driver", ""), ("driver-room", ""), ("driver-gone", ""), ("sleep", ""),
-              # the player's close: in a solo campaign level it waits for the save
+              # the player's close: in a solo campaign level it normally waits for the save
               ("close", ""), ("close-again", ""), ("close-menu", ""), ("close-stuck", ""), ("close-now", ""),
-              ("close-off", "0"), ("close-hung", ""), ("close-hung-long", ""),
-              # and with other machines in the session until they are told
+              ("close-off", "0"), ("close-hung", ""), ("close-hung-long", ""), ("close-disk", ""),
+              # and with other machines in the session while the game tries to tell them
               ("close-others", ""), ("close-lobby", ""), ("close-alone", ""), ("close-deaf", ""), ("others-room", ""),
               # and the level's time, which taps wait for
               ("ticks", ""))
@@ -42,17 +46,19 @@ ROOM_CASES = (("off", "0"), ("bad", "x"), ("campaign", ""), ("stuck", ""), ("sha
 TEST_MAP = "window_test_map.c"
 # the changes mode: a line as a player writes it, with one slip
 CHANGES = "lefttrigger:f, White : V, rightstick:mouseright, blak:b"
+MENU_CHANGES = "a:f, x:shfit"
 
 
 def changes_check(lines, where):
     """Checks the log for the changes mode and returns (PASS or FAIL, where, message).
-    PASS requires exactly one rejected binding, "blak:b", with a list of valid buttons,
-    and a line naming the changed default map with 33 bindings."""
+    Require exactly two rejections, in order. blak:b needs the button list and
+    x:shfit needs both Shift names. The opening line must count 33 play bindings."""
     slips = [line for line in lines if ' is left out: ' in line]
-    ok = len(slips) == 1 and slips[0].startswith('port window: map: "blak:b" is left out: ') and "a, b, x, y, black" in slips[0] and \
-        any('map "default, changed" (33 bindings)' in line for line in lines)
-    return ("PASS" if ok else "FAIL", where, "changes: the log names the part that cannot be used and the buttons there are, and "
-            "the opening line says that the map was changed")
+    ok = (len(slips) == 2 and slips[0].startswith('port window: map: "blak:b" is left out: ')
+          and "a, b, x, y, black" in slips[0] and slips[1].startswith('port window: map: "x:shfit" is left out: ')
+          and "lshift, rshift" in slips[1] and any('map "default, changed" (33 bindings)' in line for line in lines))
+    return ("PASS" if ok else "FAIL", where, "changes: the log explains both the bad play button and the bad menu key "
+            "and counts the play bindings")
 
 
 # the script modes' gamepad script: start held for 60 of the game's reads, after
@@ -75,8 +81,9 @@ def walk_value(part):
 # which that script rounds to the nearest whole number)
 WALK_STICK = "%.6f" % (walk_value(0.5) / 32767.0)
 # the keys mode (docs/scripts_and_counts.md "A scripted keyboard and mouse"): the
-# same steps for the runtime's scripted gamepad (port 0) and for the
-# window's scripted keyboard and mouse (port 1), timed on the game's reads:
+# same steps for the runtime's scripted gamepad and the window's scripted
+# keyboard and mouse, timed on the game's reads. Linux uses ports 0 and 1
+# respectively. Windows runs the key script alone on port 0.
 # (time, the gamepad script's action, the key script's). The key script's
 # words are the default map's keys for the gamepad's: every button, both
 # ends of every stick axis (each move one key down or up), two at once.
@@ -143,8 +150,9 @@ KEYS_TWINS = (
     ("+2r", "down x-button", "down e"),
     ("+2r", "release", "release"),
 )
-# the key script's steps with no twin: the mouse's motion (pixels a second,
-# right and up), the wheel, the map's second keys, a press in seconds
+# the key script's steps with no twin: the mouse's motion (x and y in pixels a
+# second, y down: here to the right and then up), the wheel, the map's second
+# keys, a press in seconds
 KEYS_ALONE = (
     "+6r mouse 500 0", "+10r mouse 0 0", "+4r mouse 0 -250", "+10r mouse 0 0", "+4r wheel up", "+6r wheel down",
     "+6r press enter 2r", "+4r press backspace 2r", "+4r press r 2r", "+4r press c 2r", "+4r press z 2r   # a comment",
@@ -166,7 +174,12 @@ def keys_scripts():
 
 # a read's state as the keys mode writes it (both test programs): its
 # number, the digital buttons, the eight analog buttons, the four stick axes
+# (left x, left y, right x, right y). key_states leaves the number out
 STATE_RE = re.compile(r"^STATE (\d+) ([0-9a-f]{4}) ([0-9a-f]{16}) (-?\d+) (-?\d+) (-?\d+) (-?\d+)$", re.M)
+STATE_BUTTONS = slice(0, 2)
+STATE_LEFT_STICK = slice(2, 4)
+STATE_RIGHT_STICK = slice(4, None)
+STATE_STICKS = slice(2, None)
 
 
 def key_states(text):
@@ -185,12 +198,14 @@ def key_states_differ(ours, theirs):
     if len(ours) != len(theirs):
         return "%d reads against %d" % (len(ours), len(theirs))
     for number, (a, b) in enumerate(zip(ours, theirs), 1):
-        if a[:2] != b[:2]:
+        if a[STATE_BUTTONS] != b[STATE_BUTTONS]:
             return "read %d: buttons %s %s against %s %s" % (number, a[0], a[1], b[0], b[1])
-        # (a stick all the way over is a key's, which comes at its read)
-        near = ours[max(number - 2, 0):number + 1] if max(map(abs, a[4:] + b[4:])) < 32767 else [a]
-        if a[2:4] != b[2:4] or b[4:] not in [state[4:] for state in near]:
-            return "read %d: sticks %s against %s" % (number, a[2:], b[2:])
+        # A key pushes the right stick to its limit and must match on this read.
+        allow_shift = max(map(abs, a[STATE_RIGHT_STICK] + b[STATE_RIGHT_STICK])) < 32767
+        near = ours[max(number - 2, 0):number + 1] if allow_shift else [a]
+        if (a[STATE_LEFT_STICK] != b[STATE_LEFT_STICK] or
+                b[STATE_RIGHT_STICK] not in [state[STATE_RIGHT_STICK] for state in near]):
+            return "read %d: sticks %s against %s" % (number, a[STATE_STICKS], b[STATE_STICKS])
     return None
 
 
@@ -202,12 +217,14 @@ ONLY = []
 ONLY_USED = set()
 PARTS = ("demo", "made-up", "windows-room", "windows-map", "screen")
 # a run another run is held against
-ONLY_NEEDS = {"keys+own": "keys-dummy", "keys": "keys-dummy"}
+ONLY_NEEDS = {"keys+own": "keys-dummy"}
 
 
 def asked_for(name, whole=False):
-    """whether the run NAME was asked for; whole: a part of several runs,
-    wanted too when one of its runs was named"""
+    """Return True if the user selects this run or another selected run needs it.
+    With no selection, every run qualifies. With whole=True, a part also
+    qualifies when the user names one of its runs.
+    Record matching selections in ONLY_USED so test.py can report unknown names."""
     if not ONLY:
         return True
     used = [only for only in ONLY if name == only or name.startswith((only + "-", only + "+")) or
@@ -216,10 +233,38 @@ def asked_for(name, whole=False):
     return bool(used) or any(need == name for only, need in ONLY_NEEDS.items() if only in ONLY)
 
 
-def run(cmd, log, **kw):
-    p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, errors="replace", **kw)
-    log.append("$ " + " ".join(str(c) for c in cmd) + "\n" + p.stdout + p.stderr)
+def run(cmd, log, cwd=ROOT, **kw):
+    """Run a command in the folder CWD and return the finished process. LOG gets the command, its folder where that is not
+    this tree's, and all it printed. The rest goes to subprocess.run."""
+    p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, errors="replace", **kw)
+    log.append("$ " + ("" if cwd == ROOT else "(in %s) " % cwd) + " ".join(str(c) for c in cmd) + "\n" + p.stdout + p.stderr)
     return p
+
+
+def demo_check(what, good):
+    """One of demo.py's checks as demo_test.py's lists have them: (PASS or FAIL, "demo", what was checked)."""
+    return "PASS" if good else "FAIL", "demo", what
+
+
+def new_files_alone(find, name):
+    """Whether FIND(folder, began) gives just those files NAME of a run that were written since BEGAN. The run has one for
+    the Linux program and one for the Windows one, in windows/. Tried with both new, with the first an old one, and with
+    the second gone too."""
+    out = OUT / "demo-new-files"
+    shutil.rmtree(out, ignore_errors=True)
+    (out / "windows").mkdir(parents=True)
+    own, windows = out / name, out / "windows" / name
+    began = time.time()
+    for file in (own, windows):
+        file.write_text("port window: opened\n")
+        os.utime(file, (began + 1, began + 1))
+    both = find(out, began)
+    os.utime(own, (began - 100, began - 100))
+    windows_only = find(out, began)
+    windows.unlink()
+    neither = find(out, began)
+    shutil.rmtree(out)
+    return both == [own, windows] and windows_only == [windows] and neither == []
 
 
 def literal(path, name):
@@ -253,16 +298,21 @@ def windows_cc(probe):
 
 
 def copy_demo(tree):
-    """the demo modules in a made-up tree, leaving out the tests"""
+    """the demo modules in a made-up tree, leaving out the tests, and the tool that knows a disc image"""
     folder = tree / "port" / "window"
     folder.mkdir(parents=True, exist_ok=True)
     for file in WINDOW.glob("demo*.py"):
         if "_test" not in file.name:
             shutil.copy(file, folder / file.name)
+    (tree / "tools").mkdir(exist_ok=True)
+    shutil.copy(ROOT / "tools" / "xiso_extract.py", tree / "tools")
 
 
 def environment(mode, extra):
-    """the run's settings; deletes and recreates the mode's root"""
+    """Returns the environment of one run: the caller's without CLEARED and the window's settings, with a
+    root folder of the run's own, and with extra put over that. A value of None in extra takes the
+    setting out. Deletes and recreates the root folder. An assert stops the test if the run asks for a
+    window on a driver that could reach a display."""
     root = OUT / "root" / mode
     if root.exists():
         shutil.rmtree(root)
@@ -316,27 +366,29 @@ EVENTS_RE = re.compile(r"^port window: the events by part since the last line: a
                        r"asked [\d.]+, found empty [\d.]+, messages handled [\d.]+, the window kept [\d.]+, the "
                        r"gamepad state [\d.]+, the title [\d.]+ ms a frame \(messages \d+ input, \d+ window, \d+ "
                        r"other\); at the reads \((\d+) takings\) ")
-# the frame rate in the window's lines of counts ("N frames shown (R a
-# second over the last K)") and the rate mode's own account of the same
-# frames (window_test_counts.h, mode_rate)
+REFRESH_HANDOVER = "; of the showing, hand-over while the renderer accepts the refresh wait "
+# Read the window's frame rate from "N frames shown (R a second over
+# the last K)". RATE_NOTE_RE in test.py reads the test program's timing
+# for the same frames (window_test_counts.h, mode_rate).
 RATE_RE = re.compile(r"^port window: (\d+) frames shown \(([\d.]+) a second over the last (\d+)\)")
-# the frame's line in the counts ("frame N, T s after the window opened:
-# W x H, L of P pixels not black, checksum C") and the summary mode's own
-# account of each frame (window_test_counts.h, mode_summary)
+# Read the window's line for one frame ("frame N, T s after the window
+# opened: W x H, L of P pixels not black, checksum C"). SUMMARY_NOTE_RE
+# in test.py reads the test program's description of each frame
+# (window_test_counts.h, mode_summary).
 FRAME_RE = re.compile(r"^port window: frame (\d+), ([\d.]+) s after the window opened: (\d+) x (\d+), "
                       r"(\d+) of (\d+) pixels not black, checksum ([0-9a-f]{8})$")
 
 
-def frame_summary(width, height, colours):
+def frame_summary(width, height, colors):
     """a frame's summary as the window's line gives it, worked out here:
-    the pixels whose three colour bytes are not all zero, and the 32-bit
+    the pixels whose three color bytes are not all zero, and the 32-bit
     FNV-1a sum of every pixel's blue, green and red in the order of the
     rows (it starts at 2166136261; each byte is xor-ed in and the sum then
-    multiplied by 16777619). colours(x, y) gives a pixel's three bytes"""
+    multiplied by 16777619). colors(x, y) gives a pixel's three bytes"""
     lit, total = 0, 2166136261
     for y in range(height):
         for x in range(width):
-            pixel = colours(x, y)
+            pixel = colors(x, y)
             lit += 1 if any(pixel) else 0
             for byte in pixel:
                 total = ((total ^ byte) * 16777619) & 0xffffffff
@@ -351,10 +403,10 @@ def frame_lines(lines):
 
 
 # a window asked for
-ON = {"HALO2_PORT_WINDOW": "1"}
+WINDOW_ON = {"HALO2_PORT_WINDOW": "1"}
 
 
-def driver(name):
+def driver_settings(name):
     """the settings of a run that shows nothing, by the library's driver of this name. Draw on the window's
     surface unless the run asks for another way"""
-    return dict(ON, HALO2_PORT_WINDOW_DRIVER=name, SDL_VIDEODRIVER=name, HALO2_PORT_WINDOW_RENDERER="surface")
+    return dict(WINDOW_ON, HALO2_PORT_WINDOW_DRIVER=name, SDL_VIDEODRIVER=name, HALO2_PORT_WINDOW_RENDERER="surface")

@@ -12,6 +12,10 @@ depends on the network, so it fails only for missing or unfinished jump lists.
 
 Each same_ function takes the folder containing the files and the names of
 the copies. It prints its findings and returns True if its checks pass.
+One copy leads the game. It is called the leader or the host here, and
+leader_of finds it. Most checks compare the lists of the other copies, the
+clients, with the leader's list. messages_that_came only prints which kinds
+of messages arrived and gives no verdict.
 LATER is the filename suffix for a later game. full_house_compare_test.py
 tests these functions with made-up lists."""
 import collections
@@ -22,16 +26,29 @@ import re
 import sys
 
 CLOCK_SKEW_MS = 200            # a change may appear this much earlier on another copy
+TEST_MOVE_MS = 2000            # time for a move made by the test to appear on a copy
+SAME_JUMP_MS = 1500            # two copies must see the same jump less than this many milliseconds apart
+JUMP_DISTANCE_ON_FOOT = 1.5    # landing points must be less than this many world units apart
+JUMP_DISTANCE_DRIVING = 6
+ONE_SLIP_MS = 150              # group consecutive jumps by one player up to this far apart
 TICKS_PER_MINUTE = 30 * 60
+SAMPLE_WORD_BYTES = 4          # full_house_test.cpp writes the sample count, then the local player mask
+OWN_MASK_OFFSET = SAMPLE_WORD_BYTES
+STILL_DISTANCE = 0.1           # smaller movements in world units count as standing still
+STILL_NEIGHBORS = 8            # samples to examine on each side
+STILL_ALLOWANCE_MS = 300       # extra time to find samples spanning the full interval
+STILL_GAP_LIMIT_MS = 1000      # gaps this long interrupt the observation
+OBJECTIVE_SAMPLE_TOLERANCE_MS = 600
+WORLD_SAMPLE_TOLERANCE_MS = 1100
 LATE = 1.5                     # a client may be so many seconds behind the host with what it says of the game
-PLACE = 0.5                    # and have a thing that lies still so far from where the host has it, in world units
+PLACE_TOLERANCE = 0.5          # distance from the host's position for a stationary object, in world units
 SANK = 2.0                     # what a crate that came before the one below it is off by, at most
-TURNED = 0.05                  # a machine may be so far from where it has to be, of its whole way
+TURN_TOLERANCE = 0.05          # allowed difference as a fraction of a machine's full range of motion
 BENT = 0.2                     # of the rounds that were aimed beside so many may hit by their own spread
-CHARGES = 2.0                  # an overshield grows for so long on the host, which tells the others of it when it is full (0xd5de0)
+CHARGES = 2.0                  # extra seconds allowed for an overshield to grow on the host (0xd5de0)
 SHOWN = 0.75                   # of the rounds that went, the copies that only look on have to show so many between them
 
-# The object kinds in include/object_kinds.h that full_house_test_world.h records.
+# The object kinds in include/objects/object_kinds.h that full_house_test_world.h records.
 OBJECT_VEHICLE, OBJECT_WEAPON, OBJECT_EQUIPMENT = 1, 2, 3
 OBJECT_SCENERY, OBJECT_MACHINE, OBJECT_CONTROL, OBJECT_CRATE = 6, 7, 8, 11
 WORLD = {OBJECT_VEHICLE: "vehicle", OBJECT_WEAPON: "weapon", OBJECT_EQUIPMENT: "grenade", OBJECT_SCENERY: "scenery",
@@ -45,7 +62,7 @@ BOARD_VEHICLE = 100
 
 BENT_WAYS = ("beside", "scope")            # aimed beside: the game's help with the aim or a round's own spread makes these hit
 UNCOUNTED_WAYS = ("blow", "grenade", "stick", "17")     # a blow, a throw and the sword's stroke are no rounds that another copy could count
-APART = {"beside": 10, "scope": 18, "needles": 10, "charged": 10}   # the two of a meeting are nearer than this, or something came between; else 4
+APART = {"beside": 10, "scope": 18, "needles": 10, "charged": 10}   # a meeting counts only if its two are nearer than this, in world units; 4 for any other way
 
 
 def same_results(exchange, names, players, later=""):
@@ -126,9 +143,13 @@ def objective_notes(path):
 
 
 def wrong_for(host, client, end, late=LATE):
-    """For how long, in seconds, the client said something the host had not
-    said within LATE seconds, and how far behind it was with the changes
-    that both have, each in seconds."""
+    """Return the total time the client disagrees with the host and a list of delays, both in seconds.
+    Allow CLOCK_SKEW_MS for an early client reading and late seconds for a late one.
+    Start counting disagreement late seconds after the first host reading.
+    The late argument defaults to LATE.
+    For each client change after its first reading, find the latest host change to the same value.
+    It can be up to CLOCK_SKEW_MS after the client change or any time before it.
+    Skip unmatched changes and count an early match as zero delay."""
     late, wrong, behind = int(late * 1000), 0, []
     # Allow for clocks ahead of the host at the start and network delay at the end.
     spans = [(at - CLOCK_SKEW_MS, (host[i + 1][0] if i + 1 < len(host) else end) + late, value) for i, (at, value) in enumerate(host)]
@@ -149,11 +170,11 @@ def wrong_for(host, client, end, late=LATE):
 
 
 def lay_wrong_for(host, client, end):
-    """For how long, in seconds, a vehicle lay on its roof on the host and not
-    within LATE seconds of then on the client, or the other way round. Only what
-    the host's kept for a second before and after counts: a client's own physics
-    can have a vehicle over before the host's is, whose word then puts it back
-    on its roof until it is over there too."""
+    """Return for how many seconds the host had a vehicle on its roof, or on its
+    wheels, and the client did not have it so within LATE seconds of then. The
+    first and the last second of each of the host's states do not count. A
+    client's own physics can turn a vehicle over before the host's does. The
+    host's word then puts it back on its roof until it is over there too."""
     late, wrong = int(LATE * 1000), 0
     for (at, value), (until, _) in zip(host, host[1:] + [(end, None)]):
         for now in range(at + 1000, until - 1000, 250):
@@ -183,10 +204,18 @@ def objective_summary(host):
     return says
 
 
+def observation_summary(values):
+    """Sort a nonempty list and return its upper middle, 95th percentile and maximum."""
+    values.sort()
+    count = len(values)
+    return values[count // 2], values[int(count * 0.95)], values[-1]
+
+
 def same_objective(exchange, names, kind, later="", what="-objective"):
-    """Whether the clients' games said of the objective what the host's
-    did; says what happened in it. With what "-rides" the same about who sits
-    in which vehicle (full_house_test_board.h)."""
+    """Return True if every client's game says the same of the objective as the
+    host's, and print what happened in it. KIND is the label to print. WHAT is
+    the filename suffix of the lists. With "-rides" they tell who sits in which
+    vehicle and which vehicles lie on their roofs (full_house_test_board.h)."""
     lists = lists_of(exchange, names, what + later, objective_notes, "  {name} wrote nothing about the objective")
     if lists is None:
         return False
@@ -216,10 +245,9 @@ def same_objective(exchange, names, kind, later="", what="-objective"):
         says.append("a vehicle came to lie on its roof %d times" % sum(v == 1 for key, changes in host.items() if key >= BOARD_VEHICLE for _, v in changes))
     else:
         says.extend(objective_summary(host))
-    behind.sort()
     if behind:
-        says.append("the others behind by %.2f s in the middle, %.2f at 95 of 100, %.2f at most" % (
-            behind[len(behind) // 2], behind[int(len(behind) * 0.95)], behind[-1]))
+        says.append("the others behind by %.2f s in the middle, %.2f at 95 of 100, %.2f at most" %
+                    observation_summary(behind))
     print("  %s: %s\n  the %d copies' games %s about it" % (kind, "; ".join(says), len(names), "agree" if good else "do NOT agree"))
     return good
 
@@ -254,9 +282,11 @@ def lay_still(rows, begin, end):
     for i, row in enumerate(rows):
         if not begin + margin <= row[0] <= end - margin:
             continue
-        near = [r for r in rows[max(0, i - 8):i + 9] if abs(r[0] - row[0]) <= margin + 300]
-        if near[0][0] <= row[0] - margin and near[-1][0] >= row[0] + margin and all(b[0] - a[0] < 1000 for a, b in zip(near, near[1:])) and \
-                all(math.dist(row[1], r[1]) < 0.1 for r in near):
+        neighbors = rows[max(0, i - STILL_NEIGHBORS):i + STILL_NEIGHBORS + 1]
+        near = [r for r in neighbors if abs(r[0] - row[0]) <= margin + STILL_ALLOWANCE_MS]
+        if near[0][0] <= row[0] - margin and near[-1][0] >= row[0] + margin and \
+                all(b[0] - a[0] < STILL_GAP_LIMIT_MS for a, b in zip(near, near[1:])) and \
+                all(math.dist(row[1], r[1]) < STILL_DISTANCE for r in near):
             still.append(row)
     return still
 
@@ -289,23 +319,22 @@ def same_places(exchange, names, later=""):
             its, k, worst = lists[name].get(slot, []), 0, (0.0, 0)
             for at, place, ground in still:
                 k = nearest_sample_index(its, k, at)
-                if not its or abs(its[k][0] - at) > 600:
+                if not its or abs(its[k][0] - at) > OBJECTIVE_SAMPLE_TOLERANCE_MS:
                     print("  %s has no thing %d where it lies on %s at %d" % (name, slot, leader, at))
                     good = False
                     break
                 away_by = math.dist(place, its[k][1])
-                if away_by > PLACE and not ground and math.dist(place[:2], its[k][1][:2]) < 0.1 and its[k][1][2] < place[2]:
+                if away_by > PLACE_TOLERANCE and not ground and math.dist(place[:2], its[k][1][:2]) < 0.1 and its[k][1][2] < place[2]:
                     fell.add((name, slot) + tuple(round(x) for x in place))
                     continue
                 apart.append(away_by)
                 worst = max(worst, (away_by, at))
-            if worst[0] > PLACE:
+            if worst[0] > PLACE_TOLERANCE:
                 good = False
                 print("  %s had thing %d %.2f from where it lay on %s" % (name, slot, worst[0], leader))
-    apart.sort()
     if apart:
         print("  what lay still did so in %d places; on the others %.2f from there in the middle, %.2f at 95 of 100, %.2f at most" % (
-            len(spots), apart[len(apart) // 2], apart[int(len(apart) * 0.95)], apart[-1]))
+            len(spots), *observation_summary(apart)))
     for name, slot, *place in sorted(fell):
         print("  on %s thing %d fell from the edge at %s, where it lay on %s: the game's own" % (name, slot, tuple(place), leader))
     return good
@@ -345,12 +374,15 @@ def had_turned(rows, at, k, wheel):
 
 
 def on_its_way(rows, k, values):
-    """How far the values are from what a machine passes between two looks, the
-    k-th of rows and the next, when it starts or stops between them: nobody
-    saw when. Else None."""
+    """Return how far the values lie outside the way a machine went between two
+    looks, the k-th of rows and the next, or 0 if they lie on it. This is only for
+    a machine that moved between these looks and stood still just before or just
+    after them: it started or stopped, and nobody saw when. Return None for any
+    other."""
     ends = [row[1] for row in rows[max(0, k - 1):k + 3]]
     still = [max(abs(a - b) for a, b in zip(one, two)) < 0.01 for one, two in zip(ends, ends[1:])]
-    if len(still) < 2 or still[min(k, 1)] or not any(still):
+    between = min(k, 1)  # The slice includes one earlier interval unless k is zero.
+    if len(still) < 2 or still[between] or not any(still):
         return None
     return max(max(min(a, b) - v, v - max(a, b), 0) for a, b, v in zip(rows[k][1], rows[k + 1][1], values))
 
@@ -376,13 +408,15 @@ def went_on(host, its, at, place, there, item, ground):
     since = at
     for row in reversed(host):
         if row[0] <= at:
-            if math.dist(row[1], place) >= 0.1:
+            if math.dist(row[1], place) >= STILL_DISTANCE:
                 break
             since = row[0]
-    left = next((row[1] for row in its if since - 1100 <= row[0] <= at + 1100 and place[2] - row[1][2] > PLACE), there)
-    through = place[2] - left[2] > max(2 * math.dist(place[:2], left[:2]), PLACE)
+    earliest = since - WORLD_SAMPLE_TOLERANCE_MS
+    latest = at + WORLD_SAMPLE_TOLERANCE_MS
+    left = next((row[1] for row in its if earliest <= row[0] <= latest and place[2] - row[1][2] > PLACE_TOLERANCE), there)
+    through = place[2] - left[2] > max(2 * math.dist(place[:2], left[:2]), PLACE_TOLERANCE)
     return not (ground and through) and any(
-        since - 1100 <= one[0] <= at and passed_by(one[1], two[1], place) <= PLACE for one, two in zip(its, its[1:]))
+        earliest <= one[0] <= at and passed_by(one[1], two[1], place) <= PLACE_TOLERANCE for one, two in zip(its, its[1:]))
 
 
 class MachineWay:
@@ -395,8 +429,9 @@ class MachineWay:
     def off(self, look, turned):
         """Return the smallest difference between this reading and the leader's machine motion
         from 500 milliseconds before the reading through 100 milliseconds after it.
-        The copies can sample a frame or two apart. Append the difference at the reading's
-        own time to TURNED."""
+        The copies can sample a frame or two apart. When a machine starts or stops, also
+        allow any value between the two readings on the leader. Append the difference
+        at the reading's own time with this allowance to the list the caller passes as turned."""
         host, ways = self.host, []
         for before in range(-100, 501, 50):
             then = look[0] - before
@@ -406,15 +441,19 @@ class MachineWay:
                 self.k += 1
             off = max(turned_by(a, b, self.wheel) for a, b in zip(had_turned(host, then, self.k, self.wheel), look[1]))
             way = on_its_way(host, self.k, look[1])
-            ways.append(off if way is None else min(off, way))
-        turned.append(ways[2])
+            if way is not None:
+                off = min(off, way)
+            ways.append(off)
+            if before == 0:
+                turned.append(off)
         return min(ways)
 
 
 def settled_lower(its, k, away_by, early):
-    """Whether a crate that lies elsewhere on a copy came there before the one below
-    it: not far off, and lying still (or EARLY, the round has just begun)."""
-    return away_by < SANK and (early or max(math.dist(its[k][1], row[1]) for row in its[max(0, k - 3):k + 4]) < 0.1)
+    """Return True if the crate is less than SANK from the leader's position
+    and lies still, or is that close while the round is just starting.
+    This allows for a crate that arrives before the one below it."""
+    return away_by < SANK and (early or max(math.dist(its[k][1], row[1]) for row in its[max(0, k - 3):k + 4]) < STILL_DISTANCE)
 
 
 class WorldComparison:
@@ -440,7 +479,7 @@ class WorldComparison:
         wheel = machine and goes_round(host)
         self.counts[kind] += 1
         distance = max(math.dist(host[0][1], row[1]) for row in host)
-        self.moved[kind] += distance > (0.02 if machine else PLACE)
+        self.moved[kind] += distance > (0.02 if machine else PLACE_TOLERANCE)
         if machine:
             rows = [row for row in host if self.first <= row[0] <= self.last]
         else:
@@ -455,11 +494,11 @@ class WorldComparison:
             way = MachineWay(host, wheel) if machine else None
             for at, place, _, ground in rows:
                 k = nearest_sample_index(its, k, at)
-                if not its or abs(its[k][0] - at) > 1100:
+                if not its or abs(its[k][0] - at) > WORLD_SAMPLE_TOLERANCE_MS:
                     missing += 1
                     continue
                 away_by = way.off(its[k], self.turned) if machine else math.dist(place, its[k][1])
-                if not machine and away_by > PLACE:
+                if not machine and away_by > PLACE_TOLERANCE:
                     if later_crate and math.dist(host[0][1], place) < 0.05 and settled_lower(
                             its, k, away_by, at < host[0][0] + 2 * self.late_ms):
                         max_crate_offset = max(max_crate_offset, away_by)
@@ -469,7 +508,7 @@ class WorldComparison:
                         continue
                 if not machine:
                     self.apart.append(away_by)
-                wrong += away_by > (TURNED if machine else PLACE)
+                wrong += away_by > (TURN_TOLERANCE if machine else PLACE_TOLERANCE)
                 worst = max(worst, away_by)
             if max_crate_offset:
                 self.sank.append((name, number & 0xffffffff, max_crate_offset))
@@ -480,7 +519,8 @@ class WorldComparison:
         return good
 
     def check_extra_objects(self):
-        """Return False if a client saw an object more than twice outside its lifetime on the leader."""
+        """Return False if a client sees an object more than twice outside its lifetime on the leader
+        after allowing LATE seconds at each end. Count only sightings from self.first through self.last."""
         good = True
         for name in self.clients:
             for number, its in sorted(self.lists[name].items()):
@@ -509,17 +549,19 @@ class WorldComparison:
                 "%x on %s, by %.2f" % (number, name, offset) for name, number, offset in self.sank))
         for what, by in (("what lay still did so on the others", self.apart), ("the machines had come as far there", self.turned)):
             if by:
-                by.sort()
                 print("  %s, %.2f apart in the middle, %.2f at 95 of 100, %.2f at most, in %d looks" % (
-                    what, by[len(by) // 2], by[int(len(by) * 0.95)], by[-1], len(by)))
+                    what, *observation_summary(by), len(by)))
         return few
 
 
 def same_world(exchange, names, later=""):
-    """Whether the vehicles, crates, weapons and grenades that lie still on the
-    leader lie there on the others too (the game itself puts one right that is more than 0.2
-    off, 0xa9f70), and the machines are where the leader's were half a second
-    before at the most.
+    """Return True if the copies agree on the map's objects and machine motion within the allowed limits.
+    Compare vehicles, crates, weapons, grenades and scenery where they lie still on the leader.
+    The game itself corrects a position that is more than 0.2 off (0xa9f70).
+    For each machine reading on the leader in the comparison period, find the nearest client reading.
+    Count it as missing if none is within WORLD_SAMPLE_TOLERANCE_MS milliseconds.
+    Otherwise compare it with the leader's motion from 500 milliseconds before the client reading
+    through 100 milliseconds after it.
 
     Two differences are the game's own, and are counted and not wrong. A thing
     that comes to rest on the leader may still spin. A client's is laid to rest
@@ -543,32 +585,39 @@ def same_world(exchange, names, later=""):
     return world.report() and good
 
 
-JUMPS = (0, 0.5, 1.0, 1e9)                         # a player's step in world units, or a vehicle's change of motion in world units a tick
+# These bounds define the three jump sizes that same_jumps counts.
+# A player's step is in world units. A vehicle's change of motion is in world units per tick.
+JUMPS = (0, 0.5, 1.0, 1e9)
+JUMP_VEHICLE_CODES = ("3", "4")  # JUMP_OTHERS_VEHICLE and JUMP_OWN_VEHICLE in full_house_test_jumps.h
 Jump = collections.namedtuple("Jump", "clock player step to drives")
 
 
 def jumps_of(path):
-    """Who jumped on a copy's screen: when, who, how far (0: the test moved it),
-    or how much a vehicle's motion changed, to where, and whether the player drove
-    (full_house_test_jumps.h's 3 and 4); and the ticks it looked at others'
-    players and at its own, and at both kinds of drivers."""
+    """Return a copy's jumps and its four counts of position or motion comparisons.
+    Each jump gives the time, player, distance or change in vehicle motion, destination and whether
+    the player drives (codes 3 and 4 in full_house_test_jumps.h). A zero distance means the test moves
+    the player. The counts cover other players on foot, local players on foot, other drivers and local
+    drivers, in that order. A comparison counts once even if several ticks pass between readings."""
     jumps = []
     with open(path) as f:
         for line in f:
             clock, player, whose, step, *places = line.split()
             if player == "-1":
                 return jumps, [int(n) for n in (whose, step, *places[:2])]
-            jumps.append(Jump(int(clock), int(player), float(step), tuple(map(float, places[3:])), whose in ("3", "4")))
+            jumps.append(Jump(int(clock), int(player), float(step), tuple(map(float, places[3:])), whose in JUMP_VEHICLE_CODES))
     raise OSError("%s has no end" % path)
 
 
 def really_moved(jump, lists, others):
-    """Whether a player jumped not on one screen alone: the test had moved it,
-    or one of the others saw it jump there too."""
-    near = 6 if jump.drives else 1.5
-    return any(one.player == jump.player and not one.step and -CLOCK_SKEW_MS < jump.clock - one.clock < 2000 for jumps, _ in lists.values() for one in jumps) or \
-        any(one.player == jump.player and one.step and one.drives == jump.drives and abs(one.clock - jump.clock) < 1500 and
-            math.dist(one.to, jump.to) < near for name in others for one in lists[name][0])
+    """Return True if the test moved the player or a copy in others saw the same jump.
+    For a remote player, only the player's own copy can confirm the jump."""
+    if any(one.player == jump.player and not one.step and -CLOCK_SKEW_MS < jump.clock - one.clock < TEST_MOVE_MS
+           for jumps, _ in lists.values() for one in jumps):
+        return True
+    near = JUMP_DISTANCE_DRIVING if jump.drives else JUMP_DISTANCE_ON_FOOT
+    return any(one.player == jump.player and one.step and one.drives == jump.drives
+               and abs(one.clock - jump.clock) < SAME_JUMP_MS and math.dist(one.to, jump.to) < near
+               for name in others for one in lists[name][0])
 
 
 def own_players(exchange, names, later):
@@ -576,17 +625,19 @@ def own_players(exchange, names, later):
     own = {}
     for name in names:
         with open(os.path.join(exchange, name + "-samples" + later), "rb") as f:
-            own[name] = int.from_bytes(f.read(8)[4:], sys.byteorder)
+            header = f.read(OWN_MASK_OFFSET + SAMPLE_WORD_BYTES)
+            own[name] = int.from_bytes(header[OWN_MASK_OFFSET:], sys.byteorder)
     return own
 
 
 def same_jumps(exchange, names, later=""):
-    """Who jumps on whose screen, on foot or with a vehicle. One that also
-    jumps where the player is somebody's own (a teleporter, a push, a bump)
-    really moved so, one's own player when it does so on another copy too, and
-    one that the test had moved; the rest is what the network between the
-    copies does. Told, and wrong only when a copy's list is missing or unfinished: how much there
-    may be depends on the network."""
+    """Report jumps on foot and in vehicles that appear to come from network delays.
+    Return False only if a copy's jump list is missing or unfinished.
+    The number of jumps depends on the network.
+
+    Skip moves the test makes. For a local player, skip a jump if any other
+    copy sees the same jump. For a remote player, skip it if the player's
+    own copy sees it too. A teleporter, a push or a bump can cause a real jump."""
     lists = lists_of(exchange, names, "-jumps" + later, jumps_of)
     if not lists:
         return False
@@ -601,11 +652,12 @@ def same_jumps(exchange, names, later=""):
                 if really_moved(jump, lists, [n for n in names if n != name and (whose or own[n] >> jump.player & 1)]):
                     continue
                 # one that stops for a tick and then makes up for it is one, and not three
-                at, place = last.get(jump.player, (-1000, 0))
-                if jump.clock - at > 150:
-                    place = len(seen)
+                at, index = last.get(jump.player, (-1000, 0))
+                if jump.clock - at > ONE_SLIP_MS:
+                    index = len(seen)
                     seen.append(0)
-                seen[place], last[jump.player] = max(seen[place], jump.step), (jump.clock, place)
+                seen[index] = max(seen[index], jump.step)
+                last[jump.player] = jump.clock, index
             minutes = ticks[whose + 2 * drives] / TICKS_PER_MINUTE
             if drives and not minutes:
                 continue
@@ -618,13 +670,13 @@ def same_jumps(exchange, names, later=""):
 
 
 # what a line of a copy's NAME-looks is about (full_house_test_looks.h's LOOK_ numbers)
-LOOKS = ("name, colours, emblem or team", "emblem on the body", "first weapon", "second weapon", "camouflage", "overshield")
+LOOKS = ("name, colors, emblem or team", "emblem on the body", "first weapon", "second weapon", "camouflage", "overshield")
 NAME, EMBLEM, WEAPON, SECOND_WEAPON, CAMOUFLAGE, OVERSHIELD = range(len(LOOKS))
 
 
 def looks_different(player, lists, leader, end):
-    """What of a player looked different on another copy than on the leader for
-    longer than a copy may be late: a line for each."""
+    """Report differences in a player's appearance after allowing for early and late readings.
+    Also report a player whose records are missing on one copy."""
     for name in (n for n in lists if n != leader):
         for kind, words in enumerate(LOOKS):
             key = player * len(LOOKS) + kind
@@ -640,7 +692,7 @@ def looks_different(player, lists, leader, end):
 
 
 def same_looks(exchange, names, later="", finds=False):
-    """Whether every player looks the same on all copies: its name, colours and
+    """Whether every player the host records looks the same on all copies: its name, colors and
     emblem, the weapon in each hand, camouflage and an overshield. FINDS: the
     host put players where second weapons lie, so somebody has to have had one."""
     lists = lists_of(exchange, names, "-looks" + later, objective_notes)
@@ -659,7 +711,7 @@ def same_looks(exchange, names, later="", finds=False):
 
     faces = len({value for player in players for _, value in host.get(player * len(LOOKS) + NAME, [])})
     pairs = times(SECOND_WEAPON, lambda weapon: weapon != -1)
-    print("  %d players with %d names, colours and emblems; a weapon came to a first hand %d times and to a second %d times; "
+    print("  %d players with %d names, colors and emblems; a weapon came to a first hand %d times and to a second %d times; "
           "camouflaged %d times, an overshield %d times: they look %s on all %d copies" % (
               len(players), faces, times(WEAPON, lambda weapon: weapon != -1), pairs, times(CAMOUFLAGE, lambda on: on == 1),
               times(OVERSHIELD, lambda on: on == 1), "NOT the same" if different else "the same", len(lists)))
@@ -691,7 +743,8 @@ def messages_that_came(exchange, names):
     print("  and none about " + ", ".join(words for kind, words in enumerate(MESSAGES) if not came[kind]))
 
 
-WORD_LATE = 4.0                # an announcement may come so many seconds after the host sent it, when datagrams are lost
+# Allow time to send an announcement again if a datagram is lost.
+WORD_LATE = 4.0                # seconds allowed after the host first estimates the announcement's size
 
 
 def words_of(path):
@@ -724,14 +777,25 @@ def same_words(exchange, names, later=""):
         if missing or extra:
             good = False
             print("  %s lacks %d announcements of %s's, and has %d that %s did not send" % (name, missing, leader, extra, leader))
-    behind.sort()
+    delay = ""
+    if behind:
+        middle, _, longest = observation_summary(behind)
+        delay = ", %.2f s later in the middle and %.2f at most" % (middle, longest)
     print("  %d announcements of %d kinds: %s%s" % (
-        len(host), len({word[:2] for _, word in host}), "all copies have them" if good else "the copies do NOT all have them",
-        ", %.2f s later in the middle and %.2f at most" % (behind[len(behind) // 2], behind[-1]) if behind else ""))
+        len(host), len({word[:2] for _, word in host}), "all copies have them" if good else "the copies do NOT all have them", delay))
     return good
 
 
-# a line of a copy's NAME-hits after its number (full_house_test_hits.h)
+MEETING_END_MS = 4000            # HITS_FIRE plus HITS_AFTER in full_house_test_hits.h
+MEETING_END_TOLERANCE_MS = 1000  # copies may disagree on events this close to the end
+
+# The fields of a line of a copy's NAME-hits after its number (full_house_test_hits.h).
+# runs: whether the victim runs. at: the clock when the first shot is due.
+# shot, hurt, dead: the clock when this copy first saw each, or 0.
+# rounds, hurts: how many rounds went, and how many times the victim was hurt.
+# For blows, grenade throws and sword attacks, the shooter's copy counts button presses as rounds.
+# apart: how far apart the two were as it began, or -1 if unknown. sees: whether nothing was between them.
+# mouse, scope: whether this copy's own player was the shooter and used the mouse or requested zoom.
 MEETING = ("shooter", "victim", "runs", "at", "shot", "hurt", "dead", "rounds", "hurts", "apart", "sees", "mouse", "scope")
 
 
@@ -742,9 +806,9 @@ def meetings_of(path):
 
 
 def came_about(on_shooter, on_victim, on_leader, way):
-    """Whether a meeting counts: both copies heard of it in time, the player
-    attacked and used a scope exactly when asked for, and nobody had
-    pushed one of the two away or run between them."""
+    """Whether a meeting counts: both copies hear of it in time, the player
+    attacks and the zoom request matches the plan. At the last look before
+    firing is due, the leader must see the two close enough with a clear line of fire."""
     return on_shooter and on_victim and on_shooter["shot"] and on_leader["sees"] and 0 <= on_leader["apart"] < APART.get(way, 4) and \
         on_shooter["scope"] == (way == "scope")
 
@@ -755,7 +819,10 @@ def saw_the_same(number, name, seen, leader, on_leader):
     after a meeting's time, so what is near that moment may be on one alone."""
     good = True
     for what, words in (("hurt", "a hit"), ("dead", "a death")):
-        if (seen[what] > 0) != (on_leader[what] > 0) and abs((seen[what] or on_leader[what]) - on_leader["at"] - 4000) > 1000:
+        if (seen[what] > 0) == (on_leader[what] > 0):
+            continue
+        elapsed = (seen[what] or on_leader[what]) - on_leader["at"]
+        if abs(elapsed - MEETING_END_MS) > MEETING_END_TOLERANCE_MS:
             good = False
             print("  meeting %d, player %d fires at player %d: %s saw %s, %s none" % (
                 number, on_leader["shooter"], on_leader["victim"], leader if on_leader[what] else name, words, name if on_leader[what] else leader))
@@ -794,8 +861,10 @@ class Fights:
 
     def tell(self, shooter, victim, runs):
         def middle(times):
-            times = sorted(times)
-            return "%d ms (%d at most)" % (times[len(times) // 2], times[-1]) if times else "never"
+            if not times:
+                return "never"
+            typical, _, longest = observation_summary(times.copy())
+            return "%d ms (%d at most)" % (typical, longest)
 
         print("  %s fires at %s, who %s: %d of %d meetings hit, %d killed, %d rounds, the shield fell in %d ticks; from the first shot "
               "to the first hit: it counts after %s, who fired sees it after %s, who is hit after %s; the kill counts after %s, who fired sees it after %s" % (
@@ -806,10 +875,13 @@ class Fights:
 
 
 def shots_beside(kinds):
-    """Return True if at most a fraction BENT of the mouse rounds aimed beside the target hit.
-    The rifle's spread can cause a few hits. Aim assistance can make more than half the rounds
-    hit, but mouse players get no assistance. If nobody tries this with a mouse, report that
-    the run does not test it and return True."""
+    """Return True if the leader records at most BENT damage events per round
+    when mouse players aim beside the target. The test estimates hits by
+    counting each observation in which the victim loses more than 0.015 of shield or health
+    since the last observation, dies, disappears or gets a different unit.
+    The rifle's spread can cause a few hits. Aim assistance can make more than
+    half the rounds hit, but mouse players get no assistance. If nobody tries
+    this with a mouse, report that the run does not test it and return True."""
     missed = [fights for (shooter, _, _), fights in kinds.items() if shooter.endswith("the mouse")]
     rounds, hurts = sum(fights.rounds for fights in missed), sum(fights.hurts for fights in missed)
     if hurts > rounds * BENT:
@@ -821,9 +893,16 @@ def shots_beside(kinds):
 
 
 def same_hits(exchange, names, far, later="", way="start"):
-    """What became of the meetings (full_house_test_hits.h): whether the
-    copies agree about who was hurt and who died, whether enough were hit, how
-    long after the shot each saw it, and whether the others saw the shots."""
+    """Return True if the copies agree on hits and deaths and the attacks pass the accuracy and visibility checks.
+    A meeting is a planned attack by one player on another (full_house_test_hits.h).
+    Skip meetings that fail came_about. Enough stationary targets must take a hit, and observers must
+    show enough rounds. For shots aimed beside the target, also check how often mouse shots hit.
+
+    Report how long each copy takes to see the shot, hit or death. FAR names clients to report separately
+    from the other clients. The reported delays do not decide whether the test passes.
+
+    WAY says what the meetings are fought with. It is a name from WAYS in full_house_test.py, or a weapon's
+    number as text, such as "17" for the sword. "start" is the weapon that the kind of game gives."""
     lists, own = lists_of(exchange, names, "-hits" + later, meetings_of), own_players(exchange, names, later)
     if not lists:
         return False

@@ -2,7 +2,7 @@
 
 import re
 
-from .common import MISSING_FLAG, MISSING_STATUS
+from .common import MISSING_FLAG, MISSING_STATUS, plural
 from .missing_code import asm_string
 from .run_endings import STOP_EXIT
 
@@ -55,7 +55,10 @@ WINDOWS_MISSING_RE = re.compile(r"port link: missing ([\w-]+): (.*) \[(.*)\]\npo
 
 
 def windows_standins_text(functions, globals_):
-    """The Windows run's stand-ins (C, built for the COFF target) for [(mangled, demangled, group)] and [(mangled, bytes)]."""
+    """Return C source for the missing functions and globals in a Windows run.
+    The compiler builds it as a Windows object file (COFF).
+    Each entry in functions gives the linker's name, the readable name and the group.
+    Each entry in globals_ gives the linker's name and the size in bytes."""
     text = [WINDOWS_STANDINS_HEAD.replace("@EXIT@", str(STOP_EXIT))]
     for i, (mangled, plain, group) in enumerate(functions):
         symbol = asm_string(mangled)
@@ -78,12 +81,13 @@ def windows_port_missing(image_name, rows):
 
 
 def windows_missing_line(names, allowed):
-    """The summary's line for the names the port's own files refer to that a Windows image lacks: the step failed (link.py's
-    MISSING_STATUS), or let go on by --allow-missing."""
+    """Return a summary line for missing Windows symbols that files under port/ reference.
+    If allowed is true, --allow-missing lets the step continue. Otherwise the line reports
+    that the Windows run is skipped and link.py exits with MISSING_STATUS."""
     return "%s: %d name%s the port's own files refer to missing from the Windows image (each on a line " \
            "above): %s%s" % (
                "windows link: names missing (%s lets the step go on)" % MISSING_FLAG if allowed else
-               "windows link: failed, names missing", len(names), "" if len(names) == 1 else "s",
+               "windows link: failed, names missing", len(names), plural(len(names)),
                ", ".join(names[:10]) + (", ..." if len(names) > 10 else ""),
                "" if allowed else "; the Windows run is not made and link.py exits with %d (%s lets the step "
                "go on)" % (MISSING_STATUS, MISSING_FLAG))

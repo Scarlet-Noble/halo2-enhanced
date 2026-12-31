@@ -1,11 +1,12 @@
 // Checks that the same location produces identical sound markers even when the buffers start with different contents.
 // The game compares markers byte for byte.
 
-#include "../../../src/sound_play_requests.cpp"
+#include "../../../src/sound/sound_play_requests.cpp"
 #include "check.h"
 
 static void port_test(void)
 {
+	short const node_index = 3;
 	static byte const fill_bytes[] = { 0, 0xff, 0x3f, 0xcd };
 	static point3f const position = { 1.0f, 2.0f, 3.0f };
 	static vector3f const direction = { 0.0f, 0.0f, 1.0f };
@@ -15,7 +16,7 @@ static void port_test(void)
 	{
 		memset(&markers[i], fill_bytes[i], sizeof(markers[i]));
 		markers[i].flags = 0; /* The caller clears the flags before initializing the marker. */
-		sound_marker_initialize(3, &position, &direction, NONE, NONE, &markers[i]);
+		sound_marker_initialize(node_index, &position, &direction, NONE, NONE, &markers[i]);
 	}
 	port_check(sizeof(markers[0]) == 0x28, "a marker is as long as the game's comparison of two");
 	for (int i = 1; i < NUMBEROF(markers); i++)

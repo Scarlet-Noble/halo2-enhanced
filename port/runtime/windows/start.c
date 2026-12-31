@@ -1,6 +1,8 @@
 /* port/runtime/windows/start.c: the program's start on Windows. port_windows_start is the image's entry point: it sets the
-   crash report, makes the C library's arguments and environment, gets the program its fixed places in memory, runs the
-   constructors and main, and ends with main's result. What the two C libraries differ in is in start_msvcrt.c and
+   crash report, makes the C library's arguments and environment, tries to reserve the program's fixed places in memory,
+   runs the constructors and main, and ends with main's result. When a player started the program, the launcher
+   (port/runtime/launch_windows.c) takes over before the fixed places, and this process ends with the launcher's status.
+   What the two C libraries differ in is in start_msvcrt.c and
    start_ucrtbase.c.
 
    The start-up is one object, in parts by subject, in the order in which they build on each other:
@@ -12,8 +14,10 @@
    start_crash.h    the report of a crash
    start_watch.h    a time limit, and the threads on request and as they start
 
-   A console event, a time limit or a crash can end the program while a thread holds a lock of the C library's or of a
-   driver's. So the reports use calls of the system's that take none, and each end has a limit of its own. */
+   A console event, a time limit or a crash can end the program while a thread holds a C library or driver lock.
+   The reports use system calls that avoid those locks where possible. Taking a snapshot of the threads or flushing
+   streams can still block. A separate thread lists the threads after a crash. Each way of ending the program has
+   its own time limit. */
 
 #ifdef _WIN32
 
@@ -113,8 +117,10 @@ void __cdecl port_windows_start(void)
 	SetConsoleCtrlHandler(port_console_event, 1);
 	if (argc > 0 && argv && argv[0])
 	{
-		/* a player's start: the game runs as a process of its own, and this
-		   one ends with it */
+		/* Let the launcher handle a player's start. It normally runs the
+		   game in a separate process and waits for it. It can also reject
+		   a mismatched build before starting the game. Only PORT_LAUNCH_NOT
+		   lets startup continue in this process. */
 		status = port_launch ? port_launch(argc, argv) : PORT_LAUNCH_NOT;
 		if (status != PORT_LAUNCH_NOT)
 			ExitProcess(status);
@@ -137,6 +143,7 @@ void __cdecl port_windows_start(void)
 	for (p = &port_first_initializer + 1; p < &port_last_initializer; p++)
 		if (*p)
 			(*p)();
+	/* Only a run with a time limit says that main begins. port/winplay/faults.py looks for the line. */
 	if (seconds > 0)
 		port_say("port windows: start-up done; calling main\n");
 	status = main(argc, argv, environment);

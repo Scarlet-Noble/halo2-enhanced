@@ -8,7 +8,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { start_us = 300000, headset_frames = 12000 };
+enum { start_us = 300000, headset_frames = 12000, expected_buffer_frames = 4800 };
 static int token, opens, writes, started, channels;
 static enum { headset, refuse_six, wrong_channels, wrong_rate, wrong_format, surround } device;
 static int64_t frames_written;
@@ -37,7 +37,7 @@ OPTION(Direction, aaudio_direction_t, AAUDIO_DIRECTION_OUTPUT)
 OPTION(Usage, aaudio_usage_t, AAUDIO_USAGE_GAME)
 OPTION(Format, aaudio_format_t, AAUDIO_FORMAT_PCM_I16)
 OPTION(SampleRate, int32_t, 48000)
-OPTION(BufferCapacityInFrames, int32_t, 4800)
+OPTION(BufferCapacityInFrames, int32_t, expected_buffer_frames)
 
 void AAudioStreamBuilder_setChannelCount(AAudioStreamBuilder *builder, int32_t value)
 {
@@ -90,7 +90,7 @@ aaudio_result_t AAudioStream_write(AAudioStream *stream, const void *data, int32
 	if (device != headset)
 	{
 		/* Accept one frame per write. The front samples identify the frame.
-		   In stereo the centre sample of 256 adds 181 to each side. */
+		   In stereo the center sample of 256 adds 181 to each side. */
 		const int16_t *samples = data;
 		if (device == surround)
 			assert(channels == 6 && samples[0] == played && samples[1] == -played && samples[2] == 256);
@@ -117,7 +117,7 @@ aaudio_result_t AAudioStream_write(AAudioStream *stream, const void *data, int32
 
 aaudio_result_t AAudioStream_setBufferSizeInFrames(AAudioStream *stream, int32_t frames)
 {
-	assert(stream == STREAM && frames == 4800);
+	assert(stream == STREAM && frames == expected_buffer_frames);
 	return frames;
 }
 

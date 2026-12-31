@@ -33,16 +33,28 @@ def gamepads(folder):
         check(again == SAYS and not list(place.glob("event*")), "the same gamepad put back", again)
 
 
+POLL_SECONDS, MOST_SECONDS = 0.01, 10
+
+
+def wait_until(ready):
+    """Wait until READY() is true, or for ten seconds. Return whether it is true in the end."""
+    end = time.time() + MOST_SECONDS
+    while not ready():
+        if time.time() >= end:
+            return False
+        time.sleep(POLL_SECONDS)
+    return True
+
+
 def plugged_and_pulled(hands, asker, env, place):
     """What the program hears of a gamepad from its coming to its end."""
     hands.do("+0 plug")
-    end = time.time() + 10
-    while time.time() < end and not list(place.glob("event*")):
-        time.sleep(0.01)
+    if not wait_until(lambda: list(place.glob("event*"))):
+        return ["no gamepad came"]
     p = subprocess.Popen([str(asker), str(sorted(place.glob("event*"))[-1])], env=env, stdout=subprocess.PIPE,
                          stderr=subprocess.DEVNULL, text=True)
     lines = [p.stdout.readline().strip()]
-    hands.do("+0 tap a-button", "+%g stick left 0 1" % (pads.TAP + 0.1))
+    hands.do("+0 tap a-button", "+%g stick left 0 1" % (pads.TAP_SECONDS + 0.1))
     # Wait for the final stick event before unplugging. Unread events disappear with the device.
     while lines[-1] not in (FINAL_STICK_EVENT, "ended", ""):
         lines.append(p.stdout.readline().strip())
@@ -53,16 +65,14 @@ def plugged_and_pulled(hands, asker, env, place):
 def held():
     """A game that reads the gamepad later than a tap or a press lasts, as in a long picture: the release waits for it."""
     bad = 0
-    for kind, line in (("tap", "+0 tap dpad-up"), ("press", "+0 press a-button %g" % pads.STEP)):
+    for kind, line in (("tap", "+0 tap dpad-up"), ("press", "+0 press a-button %g" % pads.DIRECTION_TAP_SECONDS)):
         hands, made, read = pads.Pads(), [], threading.Event()
-        hands.make = lambda pad, what, made=made, read=read: made.append((what[0], read.is_set()))
-        hands.read = lambda pad, button, read=read: read.is_set()
+        hands.execute_action = lambda pad, words, made=made, read=read: made.append((words[0], read.is_set()))
+        hands.was_read = lambda pad, button, read=read: read.is_set()
         hands.do(line)
-        time.sleep(pads.STEP + 0.5)
+        time.sleep(pads.DIRECTION_TAP_SECONDS + 0.5)
         read.set()
-        end = time.time() + 10
-        while time.time() < end and len(made) < 2:
-            time.sleep(0.01)
+        wait_until(lambda: len(made) >= 2)
         bad += check(made == [("down", False), ("up", True)], "a %s is held until the game has read it" % kind, made)
     return bad
 
@@ -106,16 +116,19 @@ def windows_library(folder):
         raw = ctypes.create_string_buffer(WINDOWS_STATE.size)
         return WINDOWS_STATE.unpack(raw.raw) if ask(ctypes.c_ulong(number), raw) == 0 else None
 
+    pad = 3
+    pad_index = pad - 1  # Commands count from one, the library from zero.
+    first_invalid_index = 4
     os.environ["STAND_IN_PADS"] = str(folder / "pads")
     try:
-        for pad, words in ((1, ["plug"]), (3, ["plug"]), (3, ["down", "a-button"]), (3, ["down", "right-trigger"]),
-                           (3, ["stick", "left", "-1", "0.5"])):
-            hands.make(pad, words)
-        got = [state(number) for number in range(5)]
-        hands.make(3, ["release"])
-        still = state(2)
-        hands.make(3, ["unplug"])
-        gone = state(2)
+        hands.execute_action(1, ["plug"])
+        for words in (["plug"], ["down", "a-button"], ["down", "right-trigger"], ["stick", "left", "-1", "0.5"]):
+            hands.execute_action(pad, words)
+        got = [state(number) for number in range(first_invalid_index + 1)]
+        hands.execute_action(pad, ["release"])
+        still = state(pad_index)
+        hands.execute_action(pad, ["unplug"])
+        gone = state(pad_index)
     finally:
         del os.environ["STAND_IN_PADS"]
     pressed = ExpectedState(packet=4, buttons=A_BUTTON_MASK, right_trigger=255, left_x=-32767, left_y=16383)

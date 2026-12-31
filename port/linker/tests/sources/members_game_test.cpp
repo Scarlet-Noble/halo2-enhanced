@@ -1,13 +1,16 @@
 /* This is the game's side of check_members (../linux_names.py). It tests how a link
    with Linux names handles these objects and class members:
    - The game builds a function table by hand from __stdcall functions, as
-     src/virtual_memory.cpp does. The port replaces the object (port/link/member_tables.cpp).
+     src/memory/virtual_memory.cpp does. In such a link a member call passes the object as the first
+     argument on the stack, which those functions do not expect. So the port replaces the
+     object (port/link/member_tables.cpp).
    - The port's C code implements a class under Microsoft names, as it does for
      port/library's page allocator. The game has a shorter, weak table of its own
      but calls the later slots in the port's table.
    - The game calls port_test_device::scale and reads the static member count.
      The port defines both under Microsoft names.
-   The bridge must leave port_test_counted's table alone because the two layouts
+   The bridge is the jumps, tables and renames that join the two sides' names. It
+   must leave port_test_counted's table alone because the two layouts
    give its virtual destructor different numbers of slots.
    The program prints six results followed by "same", or "DIFF" if the stack
    pointer moves across the calls it checks. */
@@ -45,7 +48,7 @@ public:
 	virtual long v0() { return 1; }
 	__forceinline port_test_view(long a) : port_test_library(a) {}
 };
-/* the same object as another file of the game sees it, with the slots the port fills */
+/* the same object as this file sees it through port_test_view3, with the slots the port fills */
 class port_test_view3
 {
 public:
@@ -94,12 +97,14 @@ extern "C" int __cdecl port_test_members_main(int argc, char **argv)
 	r[4] = device.scale(3);
 	PORT_TEST_SP(sp[5]);
 	r[5] = port_test_device::count;
+	enum { first_result_at = 19, status_at = 49 };
 	char line[] = "port test: members 0000 0000 0000 0000 0000 0000 same\n";
 	for (int i = 0; i < 6; i++)
 		for (int k = 0; k < 4; k++)
-			line[19 + i * 5 + 3 - k] = "0123456789abcdef"[(r[i] >> (4 * k)) & 15];
+			line[first_result_at + i * 5 + 3 - k] = "0123456789abcdef"[(r[i] >> (4 * k)) & 15];
 	if (sp[0] != sp[1] || sp[2] != sp[3] || sp[4] != sp[5])
-		line[49] = 'D', line[50] = 'I', line[51] = 'F', line[52] = 'F';
+		for (int i = 0; i < 4; i++)
+			line[status_at + i] = "DIFF"[i];
 	write(1, line, sizeof(line) - 1);
 	return 0;
 }

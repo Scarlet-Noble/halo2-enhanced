@@ -6,9 +6,11 @@ import os
 import shutil
 import subprocess
 
+import source_tree
+
 from . import ROOT
 
-SHORT_LINE = 118
+SHORT_LINE = 118                # Maximum characters in a progress or summary line printed with --short.
 SAID_MOST = [None]              # Shared line limit for say(). None prints full lines, 0 silences progress.
 
 
@@ -41,7 +43,7 @@ def load_file(path, name):
 
 
 def from_root(path):
-    """A path as it is written from the tree's root, where every tool is run."""
+    """A path as it is written from the tree's root, where run() starts its tools."""
     return os.path.relpath(path, ROOT)
 
 
@@ -80,17 +82,36 @@ def expand_files(patterns):
 
 
 def stem_of(src):
-    """The name of a source file's object, without its ending."""
-    rel = os.path.relpath(src, "src")
-    if rel.startswith("..") or os.sep in rel:
-        rel = src
-    return os.path.splitext(rel)[0].replace(os.sep, "__")
+    """The name of a source file's object, without its ending: a game file's own name, any other file's path."""
+    name = os.path.basename(src) if source_tree.is_source(src) else src
+    return os.path.splitext(name)[0].replace(os.sep, "__")
 
 
 def run(cmd, **kw):
     """A tool run from the tree's root, its output kept as text."""
     return subprocess.run(cmd, cwd=ROOT, env=environment(), capture_output=True, text=True,
                           errors="replace", **kw)
+
+
+NM_BATCH_SIZE = 200
+
+
+def nm_records(tool, objects, run, step=NM_BATCH_SIZE, flags=()):
+    """Yield (object, record) for each symbol that nm lists.
+    The -A option prefixes each line with the object's path. Read up to
+    step objects per call because starting nm takes longer than reading one object."""
+    by_path = {str(obj): obj for obj in objects}
+    paths = list(by_path)
+    for first in range(0, len(paths), step):
+        for line in run([tool, "-A", *flags, *paths[first:first + step]]).stdout.splitlines():
+            # A path can itself contain colons. GNU nm can omit the space after the separator.
+            end = line.find(":")
+            while end >= 0:
+                path = line[:end]
+                if path in by_path:
+                    yield by_path[path], line[end + 1:]
+                    break
+                end = line.find(":", end + 1)
 
 
 def gnu_ld():
@@ -100,22 +121,27 @@ def gnu_ld():
     return shutil.which("ld.bfd") or (ld if ld and not os.path.realpath(ld).endswith("lld") else None)
 
 
+LLVM_NEWEST, LLVM_OLDEST = 30, 11
+
+
 def find_tool(name):
     """A tool by name, or its newest versioned LLVM name (name-18 and so on)."""
     path = shutil.which(name)
     if path:
         return path
-    for version in range(30, 10, -1):
+    for version in range(LLVM_NEWEST, LLVM_OLDEST - 1, -1):
         path = shutil.which("%s-%d" % (name, version))
         if path:
             return path
     return None
 
 
-# Exit statuses and the options that allow a link to continue. When several failures apply, report.finish and
-# report.end_status give them this priority, highest first: 130 (Ctrl+C), 3, 4, 6, 7, 8.
+# These are the link's exit statuses and the options that allow it to continue after certain failures.
+# --allow-missing permits missing names. A mismatch in doubled.tsv still fails the link.
+# When several failures apply, report.finish and report.end_status give them the following priority,
+# highest first. Ctrl+C (130) comes first, followed by 3, 4, 6, 7 and 8.
 LEFT_OUT_STATUS, LEFT_OUT_FLAG = 3, "--allow-left-out"      # a port file does not compile, so the program would lack it
 MISSING_STATUS, MISSING_FLAG = 4, "--allow-missing"         # missing names or a mismatch in doubled.tsv
 APART_STATUS, APART_FLAG = 6, "--allow-apart"               # a global that lies in another's record could not be put there
 WINDOWS_STATUS = 7                                          # a Windows program was asked for and is not made
-DIFFER_STATUS = 8                                           # both are made, and a network game between them can drift apart
+DIFFER_STATUS = 8                                           # the game objects differ in ways that can cause network drift

@@ -5,16 +5,24 @@
    Start with port_window_library_backend at the end of this file. Its open
    and pump entries lead to port_library_open and port_library_pump.
 
+   Much of the part about the mouse is for Wayland desktops. They can lose the
+   captured pointer, or tell its new place in a way that looks like a motion.
+   port_library_motion_came normally recaptures the mouse on the first motion after a change.
+   On Wayland with SDL 2 built on SDL 3, port_library_take_loose checks for a change
+   in pointer position without a motion event when SDL can report the position.
+   port_library_pointer_displaced starts a wait in which no motion counts.
+
    Only the library's video part is started here: the runtime reads gamepads
-   (on Linux, port/runtime/gamepad_evdev.c). Its handlers for the interrupt and termination
-   signals stay off, so that Ctrl+C keeps its meaning. HALO2_PORT_WINDOW_DRIVER picks
-   the library's video driver; the tests take the dummy and offscreen drivers.
+   (on Linux, port/runtime/gamepad_evdev.c). The library's handlers for the interrupt and
+   termination signals stay off, so that Ctrl+C keeps its meaning. HALO2_PORT_WINDOW_DRIVER suggests
+   a video driver. SDL_VIDEODRIVER takes precedence. The tests take the dummy and offscreen drivers.
 
    On Windows the window_library C files are empty: window_system.c has the window
    there. */
 
 #ifndef _WIN32
 
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,30 +60,38 @@ void *port_library_window;
 /* ---- the opening ---- */
 
 /* whether the library is one made on version 3 (window_library.h): its version's third number is 50 or more */
-static int port_library_made_on_3(void)
+static int port_library_is_layer_over_sdl3(void)
 {
 	struct port_library_version version = {0, 0, 0};
 	port_library.version(&version);
 	return version.patch >= 50;
 }
 
+/* whether the desktop that the program was started on is a Wayland one */
+static int port_library_wayland_desktop(void)
+{
+	const char *display = getenv("WAYLAND_DISPLAY");
+	return display && *display;
+}
+
 /* Checks whether to try Wayland first when the player has chosen no driver and the library is new enough.
-   On a Wayland desktop the library's own choice is the X server, which often leaves the pointer outside the
-   window after full screen. The game then gets no motion or clicks. Wayland itself avoids this. */
+   On a Wayland desktop the library's own choice is the X server. There GNOME can move the held pointer out of a
+   window that moves, and the game gets no motion and no click. Wayland itself avoids this. */
 static int port_library_wants_wayland(void)
 {
 	struct port_library_version version = {0, 0, 0};
-	const char *display = getenv("WAYLAND_DISPLAY"), *asked = getenv("SDL_VIDEODRIVER");
-	if (!display || !*display || (asked && *asked))
+	const char *asked = getenv("SDL_VIDEODRIVER");
+	if (!port_library_wayland_desktop() || (asked && *asked))
 		return 0;
 	port_library.version(&version);
 	return version.major > 2 || (version.major == 2 && version.minor >= 30);
 }
 
-/* Starts the library's video: 1, or 0. A stop forgets every setting, so both are made before
-   each start. The library's handlers of the interrupt and termination signals stay off, as
-   with them the interrupt that ends the run (port_window_end) would only be one more event.
-   And a desktop that shows which programs keep the display awake is given the game's name. */
+/* Starts the library's video: 1, or 0. Makes two of the library's settings before each start,
+   since a stop forgets every setting. The first keeps the library's handlers of the interrupt
+   and termination signals off. With them the interrupt that ends the run (port_window_end)
+   would only be one more event. The second gives the game's name to a desktop that shows
+   which programs keep the display awake. */
 static int port_library_try_start(void)
 {
 	port_library.set("SDL_NO_SIGNAL_HANDLERS", "1");
@@ -83,7 +99,7 @@ static int port_library_try_start(void)
 	return port_library.start(PORT_LIBRARY_VIDEO) == 0;
 }
 
-/* the library's video started, with the driver that was asked for: 1, or 0 */
+/* Starts the library's video. Returns 1 on success or 0 on failure. SDL_VIDEODRIVER can override the request. */
 static int port_library_start_asked(void)
 {
 	const char *driver = port_window_setting("HALO2_PORT_WINDOW_DRIVER");
@@ -186,6 +202,12 @@ int port_library_on_wayland(void)
 	return driver && strcmp(driver, "wayland") == 0;
 }
 
+int port_library_on_xwayland(void)
+{
+	const char *driver = port_library.driver();
+	return driver && strcmp(driver, "x11") == 0 && port_library_wayland_desktop();
+}
+
 static void port_library_describe(char *text, size_t room)
 {
 	struct port_library_version version = {0, 0, 0};
@@ -209,18 +231,19 @@ const char *port_window_library_unseen(void)
 static struct
 {
 	int captured;
-	double moved_at; /* its last motion; 0: none since it was captured, or since the window got another size */
-	int rested;      /* taking it again was tried in this rest of the hand */
+	double moved_at; /* last motion time, or 0 to treat the next motion as the first while captured */
 	/* for port_library_take_loose: the pointer's place at the capture or the last look, whether a motion was told since
 	   then, whether the last try to take the mouse again failed, and when that was */
-	int x, y, told, failed;
+	int x, y, motion_seen, failed;
 	double taken_at;
 } port_library_mouse;
 
-/* whether the library is one made on version 3, on a Wayland desktop: it holds the pointer in its own way */
+/* Returns 1 if the window uses Wayland, the library is built on SDL 3
+   and it can report the pointer's position. This combination needs a
+   different way to detect a loose pointer. */
 static int port_library_wayland_on_3(void)
 {
-	return port_library.mouse_place && port_library_on_wayland() && port_library_made_on_3();
+	return port_library.mouse_place && port_library_on_wayland() && port_library_is_layer_over_sdl3();
 }
 
 static int port_library_capture(int on)
@@ -234,19 +257,20 @@ static int port_library_capture(int on)
 	return done;
 }
 
-/* A Wayland desktop locks the pointer only for a mouse that is there at the capture,
-   and nothing says when it could not, or that a mouse went and came back: the view then
-   stops turning, at the window's edge or at once, and a click goes to another window. So
-   the mouse is taken again
-   - at the first motion after a capture or a new size of the window, and after
-     PORT_LIBRARY_AWAY seconds without one, which a wireless mouse may have slept
-     through;
-   - once in every rest of the hand, PORT_LIBRARY_REST seconds after its last motion.
-   Not at each motion after a short rest: the desktop takes some hundredths of a second
-   for it, and what the hand does meanwhile is lost.
-   With a library made on version 3 port_library_take_loose does it on a Wayland desktop. */
-#define PORT_LIBRARY_AWAY 60.0
-#define PORT_LIBRARY_REST 2.0
+/* port_library_motion_came normally recaptures the mouse on the first motion after
+   capture, a resize or a display change. After a pause in motion, it also
+   recaptures the mouse if it detects an input device change.
+   On Wayland with SDL 2 built on SDL 3 and pointer positions available,
+   port_library_take_loose decides when to recapture it instead.
+
+   A Wayland desktop locks the pointer only for a mouse that is there at the capture. Nothing
+   says when it could not, or that a mouse went and came back. The view then stops turning,
+   at the window's edge or at once, and a click goes to another window.
+
+   The mouse is not taken again at other motions: the desktop takes some hundredths of a
+   second for it, and what the hand does meanwhile is lost. It is never taken while the hand
+   rests: GNOME 46 can crash, with the player's whole session, when the mouse is unplugged
+   just as it is let go and taken. */
 
 /* Releases the mouse and tries to capture it again. Returns 1 if capture succeeds. */
 static int port_library_take_again(void)
@@ -255,20 +279,39 @@ static int port_library_take_again(void)
 	return port_library.relative_mouse(1) == 0;
 }
 
-/* A library made on version 3 holds the pointer of a mouse that is there at the capture. A mouse that is plugged in later
-   stays loose: no motion of it is told, but its place changes. So the mouse is taken again when its place has changed and
-   no motion was told, or the last try failed. It is not taken again at set times: a pointer that is held would be let go
-   for that, and GNOME 46 can crash, with the player's whole session, when the mouse is unplugged just then. */
+int port_library_let_go_at(int x, int y)
+{
+	if (!port_library_mouse.captured || !port_library.put_pointer || !port_library.forget_events)
+		return 0;
+	/* in this order: the X server moves only a hidden pointer, and letting go shows it */
+	port_library.put_pointer(port_library_window, x, y);
+	return port_library.relative_mouse(0) == 0;
+}
+
+void port_library_hold_again(void)
+{
+	port_library.relative_mouse(1);
+	/* the pointer's own way to that place may wait as a motion, which would turn the view */
+	port_library.forget_events(PORT_LIBRARY_MOUSE_MOTION);
+}
+
+/* Tries to capture a loose mouse again when the pointer changes position
+   and either the library reports no motion or the last attempt fails.
+   A library built on SDL 3 holds the pointer of a mouse present at capture.
+   A mouse plugged in later stays loose. Its position changes without a
+   motion event. Recapturing at fixed intervals would release a pointer
+   that the desktop already holds. If the mouse is unplugged just then,
+   GNOME 46 can crash and end the player's whole session. */
 #define PORT_LIBRARY_LOOSE 0.25 /* seconds between two tries */
 static void port_library_take_loose(double now)
 {
 	int x = 0, y = 0, loose;
 	port_library.mouse_place(&x, &y);
-	loose = (!port_library_mouse.told || port_library_mouse.failed) &&
+	loose = (!port_library_mouse.motion_seen || port_library_mouse.failed) &&
 		(x != port_library_mouse.x || y != port_library_mouse.y);
 	port_library_mouse.x = x;
 	port_library_mouse.y = y;
-	port_library_mouse.told = 0;
+	port_library_mouse.motion_seen = 0;
 	if (!loose || !port_library_mouse.captured || now - port_library_mouse.taken_at < PORT_LIBRARY_LOOSE)
 		return;
 	port_library_mouse.taken_at = now;
@@ -276,73 +319,66 @@ static void port_library_take_loose(double now)
 	port_library.mouse_place(&port_library_mouse.x, &port_library_mouse.y);
 }
 
-/* Records mouse motion and returns 1 if it passes this check. On Wayland the
-   first motion after capture or a resize normally fails the check. When a
-   keyboard and mouse reconnect together, as with a switch between two PCs,
-   the library can report the pointer's new position as a motion of hundreds
-   of pixels. The view would jump.
-   If another attempt to capture the mouse fails, this motion passes the
-   check and the next motion triggers another attempt. */
+/* Records mouse motion and returns 1 if the event handler may use it.
+   The handler still discards motion while it waits for the pointer's new
+   position after a window or display change.
+   On Wayland this function normally returns 0 for the first motion after
+   capture, a window change or a mouse connection. The library can report
+   the pointer's new position as a motion of hundreds of pixels. This can
+   happen when a switch between two PCs reconnects a keyboard and mouse
+   together. The view would jump.
+   If another attempt to capture the mouse fails, this function returns 1
+   and tries again on the next motion. */
+#define PORT_LIBRARY_PAUSE 0.1 /* seconds without a motion, before a mouse can have been plugged in */
 static int port_library_motion_came(double now)
 {
-	const int first = port_library_mouse.captured && !port_library_mouse.moved_at;
-	port_library_mouse.told = 1;
-	if (port_library_mouse.captured && now - port_library_mouse.moved_at >= PORT_LIBRARY_AWAY &&
-		!port_library_wayland_on_3() && !port_library_take_again())
-		return 1; /* the next motion asks again */
+	const int changed = now - port_library_mouse.moved_at >= PORT_LIBRARY_PAUSE && port_window_devices_changed("/dev/input");
+	const int first = port_library_mouse.captured && (!port_library_mouse.moved_at || changed);
+	port_library_mouse.motion_seen = 1;
+	if (first && !port_library_wayland_on_3() && !port_library_take_again())
+	{
+		port_library_mouse.moved_at = 0; /* the next motion asks again */
+		return 1;
+	}
 	port_library_mouse.moved_at = now;
-	port_library_mouse.rested = 0;
 	return !first || !port_library_on_wayland();
 }
 
-static void port_library_mouse_turn(double now)
-{
-	if (port_library_wayland_on_3())
-	{
-		port_library_take_loose(now);
-		return;
-	}
-	if (!port_library_mouse.captured || port_library_mouse.rested || !port_library_mouse.moved_at ||
-		now - port_library_mouse.moved_at < PORT_LIBRARY_REST)
-		return;
-	port_library_mouse.rested = 1;
-	if (!port_library_take_again())
-		port_library_mouse.moved_at = 0;
-}
-
-/* A Wayland desktop that gives the window another size tells the place the captured
-   pointer has in it by then, once, with the mouse's next motion. The library makes a
-   motion of that place, some hundred pixels long at a switch to full screen, and the
-   view would leap aside. So after a new size no motion counts until the place has
-   been told: a motion has come PORT_LIBRARY_PLACED seconds later at the earliest, the
-   window handed two frames since the change. What is taken from the queue in one go with it is
-   left out too, since the hand's own motions may come before the place. */
+/* A Wayland desktop that gives the window another size, or moves it as a display comes or
+   goes, tells the place the captured pointer has in it by then, once, with the mouse's next
+   motion. The library makes a motion of that place, some hundred pixels long at a switch to
+   full screen, and the view would leap aside. So after such a change no motion counts until
+   a batch contains motion and ends at least PORT_LIBRARY_PLACED seconds after the change,
+   with two frames handed to the window since the change. What is taken from the queue in
+   one go with it is left out too, since the hand's own motions may come before the place. */
 #define PORT_LIBRARY_PLACED 0.3
+#define PORT_LIBRARY_PLACED_FRAMES 2
 static struct
 {
-	int untold; /* the window has another size, and the pointer's place in it has not been told */
-	double at;  /* when it got that size, and the frames handed to it by then */
-	unsigned long frame;
-	int came;   /* a motion was in the queue this time */
-} port_library_pointer;
+	int place_pending;   /* waiting for the captured pointer's new position */
+	double at;           /* when the window or display changed */
+	unsigned long frame; /* frames handed to the window by then */
+	int came;            /* a motion was in the queue this time */
+} port_library_displaced;
 
-static void port_library_pointer_resized(double now)
+/* Begins that wait: the window has another size, or a display came or went. */
+static void port_library_pointer_displaced(double now)
 {
-	port_library_pointer.untold = port_library_mouse.captured && port_library_on_wayland();
-	port_library_pointer.at = now;
+	port_library_displaced.place_pending = port_library_mouse.captured && port_library_on_wayland();
+	port_library_displaced.at = now;
 	port_library_mouse.moved_at = 0;
-	port_library_pointer.frame = port_window_frames_handed();
+	port_library_displaced.frame = port_window_frames_handed();
 }
 
-/* Ends the wait for the pointer's new position after a resize. Motion can
+/* Ends the wait for the pointer's new position after such a change. Motion can
    count again in the next batch of events if this batch contains motion
    and both the time and frame limits have passed. */
 static void port_library_pointer_turn(double now)
 {
-	if (port_library_pointer.came && now - port_library_pointer.at >= PORT_LIBRARY_PLACED &&
-		port_window_frames_handed() - port_library_pointer.frame >= 2)
-		port_library_pointer.untold = 0;
-	port_library_pointer.came = 0;
+	if (port_library_displaced.came && now - port_library_displaced.at >= PORT_LIBRARY_PLACED &&
+		port_window_frames_handed() - port_library_displaced.frame >= PORT_LIBRARY_PLACED_FRAMES)
+		port_library_displaced.place_pending = 0;
+	port_library_displaced.came = 0;
 }
 
 /* A press within PORT_LIBRARY_RETURN_CLICK milliseconds of the focus coming back is
@@ -381,7 +417,7 @@ static int port_library_has_focus(void)
 
 /* Lets the screen saver run while nobody plays, and keeps it off again afterwards. Otherwise the
    library keeps the display awake while its video is running, so a player who leaves the game
-   minimised could keep the PC from sleeping or locking itself. */
+   minimized could keep the PC from sleeping or locking itself. */
 static void port_library_let_rest(int on)
 {
 	static int resting;
@@ -405,7 +441,7 @@ static void port_library_window_event(int what, uint32_t time, double now)
 	{
 	case PORT_LIBRARY_SIZE_CHANGED:
 	case PORT_LIBRARY_RESIZED:
-		port_library_pointer_resized(now);
+		port_library_pointer_displaced(now);
 		port_window_on_resize();
 		break;
 	case PORT_LIBRARY_EXPOSED:
@@ -414,12 +450,13 @@ static void port_library_window_event(int what, uint32_t time, double now)
 	case PORT_LIBRARY_FOCUS_GAINED:
 	case PORT_LIBRARY_FOCUS_LOST:
 		port_library_focus_came(what == PORT_LIBRARY_FOCUS_GAINED, time);
-		/* a Wayland desktop does not tell that the window was minimised, only that the focus went.
-		   Without the focus no key and no gamepad reaches the game, so nobody plays */
+		/* a Wayland desktop does not tell that the window was minimized, only that the focus went.
+		   Losing focus releases held keys. Once the window has had focus, losing it also
+		   silences the PC's gamepads */
 		if (port_library_on_wayland())
 		{
 			port_library_let_rest(what == PORT_LIBRARY_FOCUS_LOST);
-			port_library_refresh_wait(what == PORT_LIBRARY_FOCUS_GAINED);
+			port_library_switch_refresh_wait(what == PORT_LIBRARY_FOCUS_GAINED);
 		}
 		break;
 	case PORT_LIBRARY_PUT_AWAY:
@@ -432,7 +469,7 @@ static void port_library_window_event(int what, uint32_t time, double now)
 	}
 }
 
-/* what an event is to the counts */
+/* Classifies an event for the counts as input, a window event or other. */
 static int port_library_event_kind(uint32_t kind)
 {
 	switch (kind)
@@ -464,14 +501,17 @@ static void port_library_event_came(const union port_library_event *event, doubl
 	case PORT_LIBRARY_WINDOW_EVENT:
 		port_library_window_event(event->window.what, event->window.time, now);
 		break;
+	case PORT_LIBRARY_DISPLAY_EVENT:
+		port_library_pointer_displaced(now);
+		break;
 	case PORT_LIBRARY_KEY_DOWN:
 	case PORT_LIBRARY_KEY_UP:
 		if (!event->key.repeat && event->key.position >= 0)
 			port_window_on_key((unsigned)event->key.position, event->kind == PORT_LIBRARY_KEY_DOWN);
 		break;
 	case PORT_LIBRARY_MOUSE_MOTION:
-		port_library_pointer.came = 1;
-		if (port_library_motion_came(now) && !port_library_pointer.untold)
+		port_library_displaced.came = 1;
+		if (port_library_motion_came(now) && !port_library_displaced.place_pending)
 			port_window_on_motion(event->motion.dx, event->motion.dy);
 		break;
 	case PORT_LIBRARY_BUTTON_DOWN:
@@ -521,7 +561,8 @@ static void port_library_pump(void)
 	port_library_focus.had = port_library_focus.now;
 	ended = port_window_clock();
 	port_library_pointer_turn(ended);
-	port_library_mouse_turn(ended);
+	if (port_library_wayland_on_3())
+		port_library_take_loose(ended);
 }
 
 /* ---- the rest of the window ---- */
@@ -544,7 +585,9 @@ static int port_library_title(const char *text)
 	return 1;
 }
 
-/* the player's close: the window leaves the display at once. It and its renderer are kept until the program ends */
+/* Tries to hide the window immediately when the player closes it.
+   Returns 1 if the library reports that the window is hidden.
+   The window and its renderer stay alive until the program ends. */
 static int port_library_hide(void)
 {
 	if (!port_library_window || !port_library.hide_window)
@@ -557,6 +600,6 @@ const struct port_window_backend port_window_library_backend = {
 	"window library", port_library_open, port_library_resize, port_library_size, port_library_show, port_library_pump,
 	port_library_capture, port_library_has_focus, port_library_fullscreen, port_library_describe,
 	port_library_window_id, port_library_title, port_library_hide,
-	NULL /* it cannot tell cheaply whether an event waits: asking its queue takes the event */};
+	NULL /* it cannot tell cheaply whether an event waits: asking its queue takes the event */, port_library_is_full};
 
 #endif

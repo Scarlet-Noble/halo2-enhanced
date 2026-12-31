@@ -3,6 +3,7 @@ The tests use made-up readings of the game."""
 
 import re
 from types import SimpleNamespace
+from unittest import mock
 
 import keys
 from person import body, screens
@@ -10,7 +11,7 @@ from person.keyboard import AtTheKeyboard
 from rules import keys as rules
 from rules import presses
 from tests.checks import ROOT, check
-from tests.made_up import Asked, Opening
+from tests.made_up import MadeUpRun, Opening
 
 
 class Read:
@@ -21,6 +22,8 @@ class Read:
         self.tick, self.screen, self.row, self.scores, self.actions = 0, None, None, 0, 0
         self.across, self.up, self.grenade_kind, self.zoom = 90.0, 0.0, 0, -1
         self.place, self.speed, self.light = (0.0, 0.0, 0.0), 0.0, False
+        # right and left are the places in weapons of what the hands hold, -1 for an empty hand. rounds has for each
+        # weapon (reserve rounds, loaded rounds, share of a charge spent).
         self.right, self.left, self.weapons = 0, -1, (7, 8, -1, -1)
         self.grenades, self.rounds, self.target = (2, 2), [(60, 30, 0), (90, 12, 0), None, None], -1
         self.offer, self.seat, self.rides, self.sits, self.ride_place = 0, 0, -1, -1, None
@@ -36,6 +39,7 @@ FREE = dict(offer=body.FREE_SEAT, target=5)
 ON_ITS_BACK = dict(offer=body.TURN_OVER, target=5, watched=5, roof=-0.9)
 OTHER_OFFER = 1
 # Each row gives a name, a rule and the readings before, during and after a successful press.
+# A rule returns None for success or a message explaining the failure.
 # The last tuple gives alternative final readings the rule must reject with a default reading during the press.
 RULES = (
     ("W", rules.goes(1, 0), {}, {}, dict(place=(0, 1, 0)), ({}, dict(place=(0, -1, 0)), dict(place=(1, .2, 0)))),
@@ -100,7 +104,7 @@ def key_rules():
                        rules.slower(full, [Read()], full, .1), "a key's rule: slower than at full speed")
 
 
-def no_work_of_the_press():
+def reject_unrelated_effects():
     """Reject effects that precede the press or require a target the player cannot reach."""
     seated, taken, stands = Read(rides=5, sits=0), Read(weapons=(9, 8, -1, -1)), Read()
     bad = check(all(rules.gets_in(Read(**dict(FREE, **before)), [], seated) for before in (dict(offer=OTHER_OFFER), dict(rides=5)))
@@ -124,7 +128,7 @@ def made(folder):
 
     def said(*words):
         return ["port window: " + form % words]
-    run, lines, seen = Asked(folder), [], []
+    run, lines, seen = MadeUpRun(folder), [], []
     player = AtTheKeyboard(Opening(), run)
     run.lines = lambda: lines
     player.say("+0 press a-button 0.3", "+1 tap w")
@@ -139,14 +143,31 @@ def made(folder):
 
 
 def by_the_pad(folder):
-    """A press on the gamepad is told what the game has read, on whichever port, so that a long picture does not lose it
-    (pads.py)."""
-    game, run, asked = Opening(), Asked(folder), []
+    """Check that a button counts as read even when the game sees it on another port.
+    This lets pads.py delay the release so a slow frame does not lose the press."""
+    game, run, asked = Opening(), MadeUpRun(folder), []
     game.held = lambda port, button: port == 2
-    run.pads = SimpleNamespace(read=None, do=lambda *lines: asked.append((lines, run.pads.read(1, "a-button"))))
+    run.pads = SimpleNamespace(was_read=None, do=lambda *lines: asked.append((lines, run.pads.was_read(1, "a-button"))))
     next(AtTheKeyboard(game, run).watched((), presses.BY_PAD[0][1]))
     return check(asked == [(tuple(presses.BY_PAD[0][1]), True)], "keys.py's player: a gamepad's press waits for the game's read", asked)
 
 
+def watched_at_once(folder):
+    """What the key does in the first second and a half after it is up again is seen too, as the top of a jump is."""
+    player = AtTheKeyboard(Opening(), MadeUpRun(folder))
+    player.now, player.say, player.made = 0, mock.Mock(), lambda line: True
+    top, seen = 0.7, None               # the jump's height, and the readings once the watching is over
+    with mock.patch("person.keyboard.Reading", lambda game: Read(there=True, place=(0, 0, top if 0.5 < player.now < 1 else 0))):
+        steps = player.watched(["+0 press space 0.4"], ())
+        while seen is None:
+            try:
+                next(steps)
+                player.now, player.game.tick = player.now + 0.1, player.game.tick + 3
+            except StopIteration as end:
+                seen = end.value
+    return check(max(reading.place[2] for reading in seen) == top, "keys.py's player: a jump's top right after the key is up",
+                 len(seen))
+
+
 def key_presses(folder):
-    return every_key() + key_rules() + no_work_of_the_press() + made(folder) + by_the_pad(folder)
+    return every_key() + key_rules() + reject_unrelated_effects() + made(folder) + by_the_pad(folder) + watched_at_once(folder)

@@ -1,19 +1,29 @@
-/* port/graphics/graphics_lanes.h: the names a group of pixels is worked with,
-   a pixel a lane, in the form that is being built.
+/* port/graphics/graphics_lanes.h: defines the vector types and operations for
+   a group of four or eight pixels, one pixel to a lane, in the form that is
+   being built.
 
-   What is done to a group is written once, in graphics_raster_lanes.h and
-   graphics_pixel_lanes.h. graphics_raster.c and graphics_wide.c include those
-   once a form, and each begins by including this file, which therefore has no
-   guard:
+   The work on a group is written once, in graphics_raster_lanes.h and
+   graphics_pixel_lanes.h. graphics_raster.c includes the first of them once
+   for each form, and graphics_wide.c the second. Both headers include
+   this file, which therefore has no guard. graphics_plan_levels.c
+   includes it too, for the four-lane form alone. If that file comes
+   first in the same translation unit, graphics_pixel_lanes.h skips
+   the four-lane include. These settings choose the form:
 
      PORT_WIDE_LANES 4                       four pixels, any processor
-     PORT_WIDE_LANES 8                       eight, a processor with AVX2
+     PORT_WIDE_LANES 8                       eight, AVX2, FMA and POPCNT with
+                                             system support for AVX registers
      PORT_WIDE_LANES 8 and PORT_WIDE_HALVES  eight in two registers of four
                                              (graphics_halves.h)
 
    PORT_W(name) names a function or type specific to this form.
    PORT_M(name) selects an _mm_ or _mm256_ operation, or its
-   port_halves_ implementation when PORT_WIDE_HALVES is set. */
+   port_halves_ implementation when PORT_WIDE_HALVES is set.
+
+   port_w_select(take, a, b) selects a where the mask lane is all
+   ones and b where it is zero. Callers must use these two masks.
+   The four-lane form uses every bit of the mask. The eight-lane
+   forms use only the sign bit. */
 
 #undef PORT_W
 #undef PORT_M
@@ -61,7 +71,8 @@ typedef unsigned PORT_W(uvec) __attribute__((vector_size(4 * PORT_WIDE_LANES)));
 /* one number in every lane */
 #define port_w_splat(x) ((wide_vec)PORT_M(set1_ps)(x))
 #define port_w_splati(x) ((wide_ivec)PORT_M(set1_epi32)((int)(x)))
-/* to whole numbers: cut toward 0, and to the nearest */
+/* port_w_whole truncates toward zero. port_w_nearest uses the current
+   rounding mode, normally to the nearest integer. */
 #define port_w_whole(v) ((wide_ivec)PORT_M(cvttps_epi32)((PORT_W_FLOATS)(v)))
 #define port_w_nearest(v) ((wide_ivec)PORT_M(cvtps_epi32)((PORT_W_FLOATS)(v)))
 #define port_w_float(v) ((wide_vec)PORT_M(cvtepi32_ps)((PORT_W_WHOLES)(v)))

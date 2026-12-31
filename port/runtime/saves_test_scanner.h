@@ -2,7 +2,11 @@
    (saves_test.cpp): a virus scanner that looks at the new file of a save as
    soon as it is closed. */
 
-/* Renames the new campaign file to look like one another program left behind at startup. */
+/* Keep the scanner active until the test explicitly releases the file. */
+enum { SCANNER_HOLD_SECONDS = 3600 };
+
+/* Gives the new campaign file the number of another program, as if an ended program had left it.
+   Returns true if the file was there and got that name. */
 static bool leave_new_file()
 {
 	WIN32_FIND_DATA data;
@@ -21,13 +25,15 @@ static bool leave_new_file()
 /* Hold the new file through close and return whether the campaign writes succeeded. */
 static bool save_while_scanned(DWORD number)
 {
-	g_scanned_until = seconds_now() + 3600;
+	g_scanned_until = seconds_now() + SCANNER_HOLD_SECONDS;
 	const bool good = save_campaign(number);
 	g_scanned_until = 0;
 	return good;
 }
 
-/* Change the released file's suffix to simulate a restart. */
+/* Save the campaign while the scanner holds the new file through close.
+   After release, change its suffix to simulate a restart.
+   Return true if the campaign writes and the rename succeed. */
 static bool leave_campaign_for_restart(DWORD number)
 {
 	return save_while_scanned(number) && leave_new_file();
@@ -49,8 +55,10 @@ static void scanner()
 	TEST_CHECK("CreateFileA", "released after close, the new save can be read without restarting",
 		good && campaign_is(number) && !left_over());
 
-	g_scanned_until = seconds_now() + 3600;
+	g_scanned_until = seconds_now() + SCANNER_HOLD_SECONDS;
 	good = save_campaign(++number);
+	/* The held file may be the newest save, so the next one is written in place. The runtime collects its writes in memory,
+	   and they succeed. The write at close takes no bytes and fails, which save_campaign() does not report. */
 	g_empty_write = true;
 	good = good && save_campaign(number + 1) && !g_empty_write;
 	g_scanned_until = 0;
@@ -59,13 +67,13 @@ static void scanner()
 
 	good = leave_campaign_for_restart(++number) && campaign_is(number - 1);
 	TEST_CHECK("CloseHandle", "held for good: the save before is there, and the new one beside it", good);
-	host_age(g_campaign_host, 1000000000);
-	host_age(beside(g_campaign_host, g_other_suffix), 1000000000);
+	host_age(g_campaign_host, OLD_SAVE_TIME);
+	host_age(beside(g_campaign_host, g_other_suffix), OLD_SAVE_TIME);
 	TEST_CHECK("XFindFirstSaveGame", "at the next start the new one wins even in the same clock tick",
 		list() == 1 && campaign_is(number) && !left_over());
 
 	good = leave_campaign_for_restart(++number);
-	host_age(beside(g_campaign_host, g_other_suffix), 900000000);
+	host_age(beside(g_campaign_host, g_other_suffix), EARLIER_SAVE_TIME);
 	TEST_CHECK("XFindFirstSaveGame", "one older than the save there does not",
 		good && list() == 1 && campaign_is(number - 1));
 	HOST_UNLINK(__real_)(beside(g_campaign_host, g_other_suffix));

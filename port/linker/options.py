@@ -25,8 +25,7 @@ def add_build_options(ap):
     add = ap.add_argument
     add("--tag", default="link", help="the link's folder under build/port (default: link)")
     add("--jobs", type=int, default=8, help="files compiled at once (default: 8; 0: one for each processor)")
-    add("--files", nargs="+", default=["src/*.cpp"],
-        help="source files or globs, from the repository's root (default: src/*.cpp)")
+    add("--files", nargs="+", help="source files or globs, from the repository's root (default: every game file)")
     add("--compiler", choices=("gcc", "clang"), default="clang", help="game compiler (default: clang)")
     add("--target", choices=("msvc-elf", "linux"), default="msvc-elf",
         help="clang's target, as port/probe.py names it: the port's compiler (the default), or the PC's own names and calls")
@@ -42,7 +41,7 @@ def add_build_options(ap):
              "--port-flag=-fsanitize=undefined)")
     add("--game-opt", choices=LEVELS, metavar="LEVEL",
         help="build the game's files and the port's C++ files at -O<LEVEL> and list loops (--loops). "
-             "To limit optimisations the game cannot tolerate, clang adds %s. GCC uses its own list of flags."
+             "To limit optimizations the game cannot tolerate, clang adds %s. GCC uses its own list of flags."
              % " ".join(GAME_OPT_FLAGS["clang"]))
     add("--port-opt", choices=["0"] + LEVELS, metavar="LEVEL",
         help="build the port's own C files at -O<LEVEL> in place of the level their folder's command names")
@@ -66,9 +65,10 @@ def add_build_options(ap):
     add("--no-host-link", help="skip the link with the PC's libraries, and so the program that runs", **ON)
     add(LEFT_OUT_FLAG, help="go on without a port file that does not compile. Otherwise no program is made and link.py "
         "exits with %d" % LEFT_OUT_STATUS, **ON)
-    add(MISSING_FLAG, help="go on when a program lacks a name it can come to, with a stand-in that ends the program there. "
-        "Otherwise no program is made and link.py exits with %d (port/link/missing_known.tsv holds what may be missing)"
-        % MISSING_STATUS, **ON)
+    add(MISSING_FLAG, help="go on with stand-ins for missing functions. By default a call to one stops the program. "
+        "Without this option, a full game build with Microsoft names fails with status %d if it can reach a missing "
+        "name that port/link/missing_known.tsv does not accept as reachable. The Windows link also fails for missing "
+        "names referenced by the port itself, even in a partial build." % MISSING_STATUS, **ON)
     add(APART_FLAG, help="go on when a global that lies inside another object's record cannot be put there. Otherwise no "
         "program is made and link.py exits with %d" % APART_STATUS, **ON)
 
@@ -147,7 +147,8 @@ def add_windows_options(ap):
     add("--windows-source", action="append", default=[], metavar="PORTFILE=FILE",
         help="--source for the Windows program, whose start-up's files may be named too (repeatable)")
     add("--windows-run", nargs="?", type=float, const=30.0, default=None, metavar="SECONDS",
-        help="run the first Windows program under Wine for SECONDS (default 30; windows/run.txt), before the Linux run")
+        help="with --windows: run the first Windows program under Wine for SECONDS (default 30; windows/run.txt), before "
+        "the Linux run")
     add("--windows-desktop", nargs="?", const=WINDOWS_DESKTOP_SIZE, default=None, metavar="WxH",
         help="with --windows-run: on a desktop of Wine's own that no display shows (default %s)" % WINDOWS_DESKTOP_SIZE)
 
@@ -195,7 +196,9 @@ def check_samples(args):
 
 
 def check_runs(args):
-    """The folder and the limits of a run."""
+    """Validate the run folder, the Linux stack limit, the Windows program's run and the Wine desktop size.
+    --stack-limit requires --run. --windows-run requires --windows. --windows-desktop requires --windows-run,
+    and so --windows too."""
     root = args.port_root
     stop_unless(root is None or root and (os.path.isdir(root) or not os.path.exists(root)),
                 "--port-root: %s (it names the folder the run's console drives map to)" % (
@@ -204,8 +207,10 @@ def check_runs(args):
         stop_unless(args.run is not None, "--stack-limit goes with --run: it is the run's stack limit")
         stop_unless(args.stack_limit >= STACK_LIMIT_LEAST,
                     "--stack-limit %d: the least is %d KB" % (args.stack_limit, STACK_LIMIT_LEAST))
+    stop_unless(args.windows or args.windows_run is None,
+                "--windows-run goes with --windows: it runs the program that --windows makes")
     if args.windows_desktop is not None:
-        stop_unless(args.windows and args.windows_run is not None,
+        stop_unless(args.windows_run is not None,
                     "--windows-desktop goes with --windows and --windows-run: it says where that run starts the image")
         stop_unless(WINDOWS_DESKTOP_SIZE_RE.match(args.windows_desktop),
                     "--windows-desktop %s: the desktop's size is WIDTHxHEIGHT in pixels, for example %s" % (

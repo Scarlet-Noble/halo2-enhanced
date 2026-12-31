@@ -1,12 +1,14 @@
-"""The PC sleeps while the game stands somewhere, and the sound card goes and comes back."""
+"""Simulate PC sleep and the loss and return of a sound card while the game runs."""
 
 from person import screens
 from rules.troubles import RATE, judge_card, judge_sleep
 
+MAX_GAME_SECONDS_DURING_SLEEP = 8
+
 
 class Sleeps:
     def sleeps(self, kept):
-        """The PC asleep in the menus, in a loading screen, in a level and in a split screen game."""
+        """Simulate PC sleep in the menus, in a loading screen, in a level and in a split screen game."""
         yield from self.begin(kept)
         yield from self.wait(3)
         yield from self.sleep("main menu")
@@ -35,6 +37,11 @@ class Sleeps:
         self.note("END of the sleeps")
         yield from self.close_the_window()
 
+    def report(self, words):
+        """Record the same measurements in the event log and the case summary."""
+        self.note(words)
+        self.run.told.append(words)
+
     def sleep(self, place, stands=False, loading=False):
         """Compare ticks before sleep, on waking and eight seconds later.
         STANDS expects a paused level. LOADING skips the checks on the game's pace and state after waking."""
@@ -44,13 +51,12 @@ class Sleeps:
         self.run.sleep(self)
         yield
         woke, tick = self.now, self.game.tick
-        if tick is not None and before is not None and tick - before > RATE * 8:
+        if tick is not None and before is not None and tick - before > RATE * MAX_GAME_SECONDS_DURING_SLEEP:
             self.fault("%s: %d ticks went by in the sleep" % (place, tick - before))
         yield from self.wait(8)
         words = "SLEPT at %s: ticks %s before, %s at the waking, %s after %.1f s; %s sounds before, %s after" % (
             place, before, tick, self.game.tick, self.now - woke, heard, self.game.sounds()[0])
-        self.note(words)
-        self.run.told.append(words)
+        self.report(words)
         if not (stands or loading):
             for fault in judge_sleep(place, tick, self.game.tick, self.now - woke, state, self.game.state):
                 self.fault(fault)
@@ -75,7 +81,8 @@ class Sleeps:
 
     def card_gone(self, seconds, speakers):
         """Remove the card for SECONDS and restore it with the SPEAKERS layout.
-        An empty string keeps the same layout."""
+        An empty string keeps the same layout. For the Linux program SPEAKERS is a channel map ("1,2,3,7,5,6").
+        For the Windows program it is the number of channels and their hexadecimal mask ("6:3f")."""
         usual = yield from self.ticks_a_second(4)
         before = self.game.sounds()[0]
         self.run.ask("%d %s\n" % (seconds * 1000, speakers))
@@ -86,7 +93,6 @@ class Sleeps:
         words = \
           "CARD gone for %d s, back with %s: %.1f ticks a second meanwhile, %.1f before; %d sounds before, %d after" % (
               seconds, "%s speakers" % count if speakers else "the same speakers", ticks, usual, before, after)
-        self.note(words)
-        self.run.told.append(words)
+        self.report(words)
         for fault in judge_card(ticks, before, after, self.run.lines()):
             self.fault(fault)

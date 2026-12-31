@@ -17,23 +17,27 @@
 # choose selects the game copy and sets defaults. The command after
 # trap ':' TERM runs the game. The case below it handles the exit status.
 #
-# The copy: the word it was started with, else HALO2_PORT_DRIVE_D in the
-# environment or the settings file, else this folder when maps is here; else the
-# program takes the one of last time, or asks for one.
+# COPY replaces HALO2_PORT_DRIVE_D in the environment. Without COPY,
+# keep a nonempty value from the environment. If there is none, choose
+# this folder when it contains maps. Otherwise ask the program to use
+# the last copy or ask the player for one.
 #
-# COPY on the command line overrides HALO2_PORT_DRIVE_D in the environment
-# and the settings file. For defaults such as the window, graphics card
-# and sound, choose keeps a nonempty environment value. It lists the
-# defaults it supplies in HALO2_PORT_FILE_FIRST so the program gives the
-# player's settings file precedence over them.
+# The program gives the settings file precedence over HALO2_PORT_DRIVE_D
+# when its value is ask or HALO2_PORT_FILE_FIRST lists its name.
+# COPY leaves that list intact, so a name already on it still counts.
+#
+# For the game copy and other defaults such as the window, graphics
+# card and sound, choose keeps a nonempty environment value. It adds
+# each name it sets to HALO2_PORT_FILE_FIRST so the player's settings
+# file takes precedence over those defaults.
 #
 # With nobody reading its lines it tries a message window. When the program
 # cannot start, or has no window to open, check-pc.sh says why. After a game
 # that had no sound or no music, or that could not use a map pack or something
 # of the player's settings file, one message says so (after_game).
 #
-# A build with a name (such as "test build 5"): the program has it behind
-# "port build: ". The script that makes the folder
+# For a named build the program uses the label "port build: " followed by
+# the build name (such as "test build 5"). The script that makes the folder
 # writes the same name into the line below. When the two differ, one of the
 # files is another version's that stayed in the folder, so the game is not
 # started and the player is told.
@@ -53,7 +57,9 @@ read_by_somebody()
 	[ -t 2 ] || [ -p /dev/stderr ] || [ -f /dev/stderr ]
 }
 
-# (apart: a command that the message window is started with, or nothing)
+# Write the message to standard error. If nobody reads it and a display
+# is available, try a message window too. The optional command in apart
+# starts the viewer in a separate group.
 apart=
 say()
 {
@@ -74,8 +80,9 @@ say()
 	done
 }
 
-# the folder of the saves, as the runtime finds it (port/runtime/paths.c): in
-# the user's home, or beside the program for a user with none
+# The default saves folder, as the runtime finds it (port/runtime/paths.c).
+# Use XDG_DATA_HOME if it is an absolute path. Otherwise use .local/share
+# in the user's home, or beside the program for a user with none.
 home=${HOME:-$(getent passwd "$(id -u)" 2> /dev/null | cut -d : -f 6)}
 case ${XDG_DATA_HOME:-} in
 /*) shares=$XDG_DATA_HOME ;;
@@ -120,7 +127,7 @@ in_file()
 }
 
 # a folder or a file: the name in the environment, else the settings file's
-place()
+setting_path()
 {
 	eval "named=\${$1:-}"
 	[ "$named" ] && { printf '%s\n' "$named"; return; }
@@ -133,20 +140,21 @@ place()
 	printf '%s\n' "$named"
 }
 
-# the file is where the saves are when nothing in it says otherwise
+# Find settings.txt under HALO2_PORT_ROOT from the environment or in
+# the default saves folder. HALO2_PORT_SETTINGS_FILE names another file
+# or disables it with 0. A root set inside the file moves the saves
+# and leaves the settings file where it is.
 find_settings()
 {
 	settings=${HALO2_PORT_SETTINGS_FILE:-${HALO2_PORT_ROOT:-$drives}/settings.txt}
 	[ "$settings" = 0 ] && settings=
 }
 
-# Find settings.txt under HALO2_PORT_ROOT from the environment or in
-# the default saves folder. HALO2_PORT_SETTINGS_FILE names another file
-# or disables it with 0. A root set inside the file moves the saves
-# and leaves the settings file where it is.
 find_settings
-# (for the step that keeps a log, which port/link/player_folder.py puts in)
-saves=$(place HALO2_PORT_ROOT)
+# The folder of the saves and of log.txt: HALO2_PORT_ROOT from the environment
+# or the settings file, else the default. The step that keeps a log, which
+# port/link/player_folder.py puts in, uses it too.
+saves=$(setting_path HALO2_PORT_ROOT)
 [ "$saves" ] || saves=$drives
 
 entry=$shares/applications/halo2-port.desktop
@@ -188,8 +196,9 @@ then
 	[ "$entry_script" ] && [ ! -e "$entry_script" ] && write_entry 2> /dev/null
 fi
 
-# a setting that nobody has made in the environment. A settings file of the
-# player's goes before it too: HALO2_PORT_FILE_FIRST names what this file chose
+# Set and export the setting $1 to $2, unless the environment has a nonempty
+# value for it. Add its name to HALO2_PORT_FILE_FIRST, so that the player's
+# settings file goes before this choice too.
 choose()
 {
 	eval "[ \"\${$1:-}\" ]" && return
@@ -247,65 +256,111 @@ fi
 
 # ---- after the game ----
 
-# what the game's log says of one thing: under a heading, each line once and
-# five at most, without the words that say which part of the program wrote it
+# Check whether this game creates a log with a different inode number (ls -i).
+# This misses a log that reuses an empty file or one that cannot be renamed.
+log=$saves/log.txt
+log_before=$(ls -i "$log" 2> /dev/null)
+kept_a_log()
+{
+	[ -r "$log" ] && [ "$(ls -i "$log")" != "$log_before" ]
+}
+
+# Tell the player if the log records more stops than recoveries and return
+# what say returns. The watch records up to 20 stops. It reports a stop
+# after 10 checks with no new picture, normally one check per second.
+# Fail without a word if no stop remains unmatched or this game kept no log,
+# so the caller can say something else.
+# port/link/standstill.c writes the two lines looked for. A player ends such a
+# game by Ctrl+C, in the desktop's list of programs or by force.
+told_of_standstill()
+{
+	kept_a_log && [ "$(grep -a -c '^port link: no new picture for ' "$log")" -gt \
+		"$(grep -a -c '^port link: a new picture again, after ' "$log")" ] || return
+	say "The game had shown no new picture for a while when it was ended. To ask for help, start make-report.sh and send the file it makes, report.txt: it says where the game was."
+}
+
+# what the game's log says of one thing: the heading $1, then the lines that
+# fit the pattern $2, each once and $most at most (after_game sets it), without
+# the words that say which part of the program wrote them, and then how many
+# more there are. Nothing where no line fits
 part()
 {
-	lines=$(grep -a "$2" "$log" | awk '!said[$0]++' | head -n 5 |
+	lines=$(grep -a "$2" "$log" | awk '!said[$0]++' |
 		sed 's/^sound: music: //; s/^sound: //; s/^port runtime: map packs: fault: //
 			s/^port runtime: settings: //; s/^port window: map: //')
-	[ -z "$lines" ] || printf '%s\n%s\n\n' "$1" "$lines"
+	[ "$lines" ] || return
+	printf '%s\n' "$1"
+	printf '%s\n' "$lines" | awk -v most="$most" '
+		NR <= most { print }
+		END { if (NR > most) print (most > 0 ? "and " NR - most " more" : NR == 1 ? "1 line" : NR " lines") " in the game\047s log" }'
+	echo
 }
 
 # Show one message about problems the player can fix before the next
-# game if nobody reads standard error. Skip it if the caller sets
-# HALO2_PORT_WINDOW itself. HALO2_PORT_FILE_FIRST tells us whether the
-# launcher supplied that setting. The Windows message uses the same
-# log lines (port/runtime/launch_windows.c). Run the viewer in the
-# background so the script can end while the message stays open.
+# game if nobody reads standard error. Skip it unless HALO2_PORT_FILE_FIRST
+# lists HALO2_PORT_WINDOW. The launcher adds that name when it supplies
+# the setting. The caller can also supply the list.
+# The Windows message uses the same log lines (port/runtime/launch_windows.c).
+# Run the viewer in the background so the script can end while the
+# message stays open.
 after_game()
 {
 	read_by_somebody && return
 	case " ${HALO2_PORT_FILE_FIRST:-} " in *" HALO2_PORT_WINDOW "*) ;; *) return ;; esac
-	log=$saves/log.txt
-	# (a game that kept no log has left the one of the game before)
-	[ -r "$log" ] && [ "$(ls -i "$log")" != "$log_before" ] || return
+	kept_a_log || return
 	silent=', using silence\|silence, as no way to the speakers opened'
 	[ "$(grep -a -c 'output: no sound device now' "$log")" -le "$(grep -a -c 'output: a sound device opened' "$log")" ] ||
 		silent="$silent\\|output: no sound device now"
-	words=$(
-		part "The game had no sound as it ended:" "$silent"
-		part "The game had no music:" 'music is silent'
-		part "What is wrong with your map packs:" '^port runtime: map packs: fault: '
-		part "What the game could not use of your settings file:" '^port runtime: settings: '
-		part "What it could not use of your own keys in that file:" '^port window: map: "'
-		part "What was wrong with your file of keys:" '^port window: map: the file '
-	)
-	[ "$words" ] || return
+	# a small display has room for some 30 lines of 75 letters in such a window,
+	# and its button is below them. Where GNOME is set to larger letters there is
+	# room for fewer. With more to say there is less of each thing, and at last
+	# only how many lines the log has of it
+	larger=$(gsettings get org.gnome.desktop.interface text-scaling-factor 2> /dev/null)
+	room() { LC_ALL=C awk -v usual="$1" -v larger="${larger:-1}" 'BEGIN { print int(usual / (larger > 1 ? larger : 1)) }'; }
+	rows=$(room 30)
+	letters=$(room 75)
+	for most in 5 4 3 2 1 0
+	do
+		words=$(
+			part "The game had no sound as it ended:" "$silent"
+			part "The game had no music:" 'music is silent'
+			part "What is wrong with your map packs:" '^port runtime: map packs: fault: '
+			part "What the game could not use of your settings file:" '^port runtime: settings: '
+			part "What it could not use of your own keys in that file:" '^port window: map: "'
+			part "What was wrong with your file of keys:" '^port window: map: the file '
+			echo "The game's log: $log"
+		)
+		[ "$(printf '%s\n' "$words" | fold -s -w "$letters" | wc -l)" -gt "$rows" ] || break
+	done
+	[ "$words" = "The game's log: $log" ] && return
 	# (exec: whoever reads what this file writes is not kept waiting either)
-	(exec < /dev/null > /dev/null 2>&1; say "$words
-
-The game's log: $log") &
+	(exec < /dev/null > /dev/null 2>&1; say "$words") &
 }
-
-log_before=$(ls -i "$saves/log.txt" 2> /dev/null)
 
 # When a program is ended for want of memory, many desktops (systemd's rule for
 # each start of a program) ask all that was started with it to end too: this
 # file stays to say why the game is gone
 trap ':' TERM
 # 126 and 127: the kernel or the loader could not start it; 4, its own: it
-# had no window to open; 137: it was killed, and could not say so itself
+# had no window to open; 137: it was ended by force, and could not say so itself
 "$program"
 status=$?
 case $status in
-0 | 130)
-	# (the game's own end, its window's close or Ctrl+C)
+0)
 	after_game
 	;;
+130)
+	# (its window's close or Ctrl+C)
+	told_of_standstill || after_game
+	;;
+5)
+	# (asked to end, by the desktop's list of programs for one: port/link/time_limit.c)
+	told_of_standstill
+	;;
 4 | 99 | 126 | 127)
-	# (99 is a fault, which the log has. One of them the check knows more of:
-	# a window library that is made on SDL 3 ends the program where that lacks)
+	# (99 can mean a fault or a call to a missing function. The check knows
+	# more about one fault: a window library that is made on SDL 3 ends the
+	# program where that lacks)
 	if [ $status = 99 ] && ! grep -qs 'Failed loading SDL3 library' "$saves/log.txt"
 	then
 		:
@@ -319,10 +374,12 @@ case $status in
 	fi
 	;;
 137)
-	# (the message in a group of its own, which nobody asks to end)
+	# (try to put the message in a group of its own so it can stay open
+	# when the desktop asks the game's group to end)
 	group="systemd-run --user --scope --quiet --collect"
 	$group true 2> /dev/null && apart=$group
-	say "The system ended the game at once, as it does when the PC has no memory left. Close other programs, a web browser first, and start the game again."
+	told_of_standstill ||
+		say "The game was ended by force. If that was not you, the PC most likely had no memory left: close other programs, a web browser first, and start the game again. If its picture stood still, wait 15 seconds the next time before you end it: then its log says where it was."
 	;;
 esac
 exit $status

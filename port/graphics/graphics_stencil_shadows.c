@@ -66,7 +66,7 @@ int port_stencil_shadow_level(int32_t key);
 void port_stencil_shadow_level_surface(float const (*points)[3], int count, float const normal[3], int both_sides);
 void port_stencil_shadow_level_end(void);
 
-/* the game's: e_render_mode and the flags of its view (render_modes_storage.h, render_view_storage.h) */
+/* the game's: e_render_mode and the flags of its view (render_modes.h, render_view_storage.h) */
 enum { PORT_MODE_CASTERS = 10, PORT_MODE_RECEIVERS = 11, PORT_MODE_LIGHT_COLOR = 12, PORT_MODE_LIGHT_SECOND_COLOR = 13,
 	PORT_VIEW_ALL_ROUND = 1 << 0, PORT_VIEW_CASTS_SHADOW = 1 << 2, PORT_VIEW_OBJECT_SHADOW = 1 << 4,
 	PORT_VIEW_FULL_MAP = 1 << 5 };
@@ -3813,7 +3813,7 @@ enum { PORT_SUN_PIECE = 256 };
 /* Where the volume begins. Behind the surface when the level has painted that side dark already; a little before it when
    the surface faces away from the sun in the sky but is painted lit, which has to be shaded too */
 #define PORT_SUN_BEHIND (port_stencil_sun_painted() ? 0.02f : -0.02f)
-#define PORT_SUN_STRENGTH 0.9f
+#define PORT_SUN_STRENGTH 0.0f
 struct port_sun_piece { unsigned vertex, vertices, order, orders; float low[3], high[3]; };
 static struct
 {

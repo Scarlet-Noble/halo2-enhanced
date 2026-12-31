@@ -22,10 +22,10 @@
 /* how often the record says the function was called (0: not in it) */
 static unsigned long recorded(const void *function)
 {
-	const void *functions[128];
-	unsigned long counts[128];
-	int count = port_online_offline_calls(functions, counts, 128, 0);
-	for (int i = 0; i < count && i < 128; i++)
+	const void *functions[RECORD_CAPACITY];
+	unsigned long counts[RECORD_CAPACITY];
+	int count = port_online_offline_calls(functions, counts, RECORD_CAPACITY, 0);
+	for (int i = 0; i < count && i < RECORD_CAPACITY; i++)
 		if (functions[i] == function)
 			return counts[i];
 	return 0;
@@ -80,6 +80,9 @@ static void random_bytes(void)
 }
 
 #ifndef PORT_ONLINE_NATIVE
+static const DWORD LOOPBACK_NETWORK_ORDER = 0x0100007f;
+enum { XNET_CONNECTED = 2, IPV4_SOCKET_ADDRESS_BYTES = 16, SHUTDOWN_BOTH = 2 };
+
 /* no address, no key and no connection, and nothing starts */
 static void secure_layer(void)
 {
@@ -95,18 +98,22 @@ static void secure_layer(void)
 	check(result != 0 && all_zero(&kid, sizeof(kid)) && all_zero(&key, sizeof(key)),
 		"XNetCreateKey fails and clears");
 	IN_ADDR in;
-	in.s_addr = 0x0100007f;
+	in.s_addr = LOOPBACK_NETWORK_ORDER;
 	check(XNetConnect(in) != 0, "XNetConnect fails");
-	check(XNetGetConnectStatus(in) != 2, "not connected");
+	check(XNetUnregisterInAddr(in) != 0, "no connection to close");
+	check(XNetGetConnectStatus(in) != XNET_CONNECTED, "not connected");
 	check(XNetStartup(NULL) != 0, "XNetStartup fails");
-	/* the native service probe answers a probe that reached no one
-	   (online_native_test.cpp checks it) */
+	/* The offline service lookup fails and returns no result.
+	   The native lookup returns a completed probe that contacted no
+	   target. online_native_test.cpp checks that case. */
 	XNQOS *qos = (XNQOS *)1;
 	check(XNetQosServiceLookup(0, 0, &qos) != 0 && qos == NULL, "QoS lookup fails");
 	check(XNetQosRelease(NULL) == 0, "QoS release");
 }
 
-/* sockets never start: start-up fails, clean-up succeeds and socket calls fail with -1 */
+/* Checks that sockets never start: start-up fails, clean-up succeeds and the
+   socket calls below fail with -1. They pass 5 as any socket number. The
+   stand-ins ignore it. */
 static void socket_calls(void)
 {
 	WSADATA data;
@@ -117,25 +124,28 @@ static void socket_calls(void)
 	char bytes[4] = { 0, 0, 0, 0 };
 	int length = (int)sizeof(bytes);
 	check(ioctlsocket(5, FIONBIO, &argument) == -1, "ioctlsocket fails");
-	check(bind(5, NULL, 0x10) == -1, "bind fails");
-	check(connect(5, NULL, 0x10) == -1, "connect fails");
+	check(bind(5, NULL, IPV4_SOCKET_ADDRESS_BYTES) == -1, "bind fails");
+	check(connect(5, NULL, IPV4_SOCKET_ADDRESS_BYTES) == -1, "connect fails");
 	check(send(5, bytes, 4, 0) == -1, "send fails");
 	check(recv(5, bytes, 4, 0) == -1, "recv fails");
-	check(sendto(5, bytes, 4, 0, NULL, 0x10) == -1, "sendto fails");
+	check(sendto(5, bytes, 4, 0, NULL, IPV4_SOCKET_ADDRESS_BYTES) == -1, "sendto fails");
 	check(recvfrom(5, bytes, 4, 0, NULL, &length) == -1, "recvfrom fails");
 	check(setsockopt(5, SOL_SOCKET, SO_BROADCAST, bytes, 4) == -1, "setsockopt fails");
 	check(getsockopt(5, SOL_SOCKET, SO_RCVBUF, bytes, &length) == -1, "getsockopt fails");
-	check(shutdown(5, 2) == -1, "shutdown fails");
+	check(shutdown(5, SHUTDOWN_BOTH) == -1, "shutdown fails");
 	check(closesocket(5) == -1, "closesocket fails");
+}
+
+/* Check the reason for a failed socket creation before any other socket call. */
+static void check_socket_creation(void)
+{
+	check(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) == -1, "socket fails");
+	check(WSAGetLastError() != WSAEWOULDBLOCK, "not would-block");
 }
 #endif
 
 static void byte_order_and_sets(void)
 {
-#ifndef PORT_ONLINE_NATIVE
-	check(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) == -1, "socket fails");
-	check(WSAGetLastError() != WSAEWOULDBLOCK, "not would-block");
-#endif
 	check(htonl(0x01020304UL) == 0x04030201UL, "htonl");
 	check(htons(0x1234) == 0x3412, "htons");
 #ifndef PORT_ONLINE_NATIVE
@@ -149,11 +159,19 @@ static void byte_order_and_sets(void)
 	FD_SET(9, &error_set);
 	check(write_set.port_count == 1 && FD_ISSET(7, &write_set) && !FD_ISSET(9, &write_set), "console FD_SET");
 	check(select(0, NULL, &write_set, &error_set, &timeout) == -1, "select fails");
+	fd_set full = {};
+	for (long i = 0; i <= PORT_FD_CAPACITY; ++i)
+		FD_SET(i, &full);
+	const int last = PORT_FD_CAPACITY - 1;
+	check(full.port_count == 64 && full.port_sockets[last] == last, "console FD_SET stops at 64 sockets");
 #endif
 }
 
-/* the secure network layer: keys, addresses and connections fail and
-   clear what they hand back; QoS hands back no result */
+/* Checks the rest of the secure network layer. Clean-up succeeds. Key
+   registration and release fail. The address calls fail and clear what they
+   hand back. The QoS lookup fails with no result, and QoS listening fails.
+   secure_layer() checks XNetCreateKey and the connection calls. A native
+   build checks only XNetTsAddrToInAddr here. */
 static void secure_layer_clears(void)
 {
 	XNKID kid;
@@ -172,7 +190,7 @@ static void secure_layer_clears(void)
 	XNKID back_kid;
 	memset(&back, 0xff, sizeof(back));
 	memset(&back_kid, 0xff, sizeof(back_kid));
-	in.s_addr = 0x0100007f;
+	in.s_addr = LOOPBACK_NETWORK_ORDER;
 	int result = XNetInAddrToXnAddr(in, &back, &back_kid);
 	check(result != 0 && all_zero(&back, sizeof(back)) && all_zero(&back_kid, sizeof(back_kid)),
 		"XNetInAddrToXnAddr fails and clears");
@@ -189,8 +207,9 @@ static void secure_layer_clears(void)
 #endif
 }
 
-/* Each task-starting call must fail and clear the handle.
-   A non-null starting value catches calls that leave the handle untouched. */
+/* Checks that a task-starting call fails and clears the task handle.
+   The call must pass &task_, the handle that the macro declares. It starts
+   as -1, so a call that leaves it untouched fails the check. */
 #define CHECK_NO_TASK(call, what) \
 	do { XONLINETASK_HANDLE task_ = (XONLINETASK_HANDLE)-1; HRESULT result_ = (call); \
 		check(FAILED(result_) && task_ == NULL, what); } while (0)
@@ -222,8 +241,9 @@ static void sign_in(void)
 	}
 }
 
-/* Checks the first calls to the other services in the order they enter
-   the record. The remaining checks follow in groups by service. */
+/* Checks some calls of several services: each fails or answers "none".
+   The order of these calls is not checked. The functions below check the
+   remaining calls, grouped by service. */
 static void first_service_calls(void)
 {
 	CHECK_NO_TASK(XOnlineFriendsStartup(NULL, &task_), "friends start-up fails, no task");
@@ -270,6 +290,8 @@ static void tasks(void)
 	memset(&info, 0xff, sizeof(info));
 	check(FAILED(XOnlineGetServiceInfo(0, &info)) && info.serviceIP.s_addr == 0, "service info fails and clears");
 	check(!XOnlineTitleIdIsSameTitle(0), "never this title");
+	check(!XOnlineTitleIdIsSamePublisher(0), "never this publisher");
+	check(FAILED(XOnlineTitleUpdate(0)), "a title update fails and comes back");
 	check(FAILED(XOnlineTaskContinue(none)), "task continue fails");
 	check(XOnlineTaskClose(none) == S_OK, "task close");
 }
@@ -290,7 +312,7 @@ static void friends(void)
 	check(XOnlineFriendsGetLatest(0, 100, &friend_) == 0, "no friends");
 	check(FAILED(XOnlineFriendsRemove(0, &friend_)), "friend remove fails");
 	check(FAILED(XOnlineFriendsAnswerRequest(0, &friend_, (XONLINE_REQUEST_ANSWER_TYPE)0)), "friend answer fails");
-	check(FAILED(XOnlineFriendsGameInvite(0, session, 1, &friend_)), "friend invite fails");
+	check(FAILED(XOnlineFriendsRevokeGameInvite(0, session, 1, &friend_)), "taking back a friend's invitation fails");
 	check(FAILED(XOnlineFriendsAnswerGameInvite(0, &friend_, (XONLINE_GAMEINVITE_ANSWER_TYPE)0)), "friend invite answer fails");
 	check(FAILED(XOnlineFriendsJoinGame(0, &friend_)), "friend join fails");
 	CHECK_NO_TASK(XOnlineFriendsRequestEx(0, xuid, no_message, NULL, &task_), "friend request: no task");
@@ -433,32 +455,43 @@ static void server_list(void)
 
 #undef CHECK_NO_TASK
 
-/* every online service stand-in has been called once at least (the
-   start-up and clean-up are not recorded), each under its own name */
+/* Checks that every online service stand-in is called at least once (the
+   start-up and clean-up are not recorded), each under its own name. The 91
+   is the number of rows in the table of online_service_calls.h. Change it
+   when a recorded stand-in is added or removed. */
 static void whole_record(void)
 {
-	const void *functions[128];
-	int recorded_count = port_online_offline_calls(functions, NULL, 128, 0);
-	bool known = recorded_count <= 128;
-	for (int i = 0; i < recorded_count && i < 128; i++)
+	const void *functions[RECORD_CAPACITY];
+	int recorded_count = port_online_offline_calls(functions, NULL, RECORD_CAPACITY, 0);
+	bool known = recorded_count <= RECORD_CAPACITY;
+	for (int i = 0; i < recorded_count && i < RECORD_CAPACITY; i++)
 		known = known && port_online_service_call_name(functions[i]) != NULL;
-	check(recorded_count == port_online_service_call_count && port_online_service_call_count == 89 && known,
-		"the record holds all 89 online service stand-ins, each once");
+	check(recorded_count == port_online_service_call_count && port_online_service_call_count == 91 && known,
+		"the record holds every online service stand-in, each once");
 	check(recorded((const void *)&XOnlineLogon) == 2 && recorded((const void *)&XOnlineTaskClose) == 1 &&
 		recorded((const void *)&XOnlineGetLogonUsers) == 1,
 		"the record counts each call (XOnlineLogon twice)");
-	check(port_online_offline_calls(NULL, NULL, 0, 1) == 89 && port_online_offline_calls(NULL, NULL, 0, 0) == 0,
+	check(port_online_offline_calls(NULL, NULL, 0, 1) == recorded_count && port_online_offline_calls(NULL, NULL, 0, 0) == 0,
 		"a reset empties the record");
 }
 
 #ifndef PORT_ONLINE_NATIVE
-/* voice (with the switch on the engine is native: online_native_test.cpp checks it) */
-static void voice(void)
+/* Create the offline engine with zeroed parameters and report whether it succeeded. */
+static bool create_offline_engine(XHVEngine **engine)
 {
 	XHV_RUNTIME_PARAMS parameters;
 	memset(&parameters, 0, sizeof(parameters));
-	XHVEngine *engine = NULL;
-	check(SUCCEEDED(XHVEngineCreate(&parameters, &engine)) && engine != NULL, "engine created");
+	*engine = NULL;
+	return SUCCEEDED(XHVEngineCreate(&parameters, engine)) && *engine != NULL;
+}
+
+/* Checks that the offline voice engine starts, reports no headset or
+   remote talkers, and refuses voice mail. With PORT_ONLINE_NATIVE,
+   online_native_test.cpp checks the native engine. */
+static void voice(void)
+{
+	XHVEngine *engine;
+	check(create_offline_engine(&engine), "engine created");
 	if (engine)
 	{
 		check(SUCCEEDED(engine->EnableProcessingMode(NULL)), "EnableProcessingMode");
@@ -470,7 +503,8 @@ static void voice(void)
 		DWORD count = 30;
 		XUID talkers[30];
 		check(SUCCEEDED(engine->GetRemoteTalkers(&count, talkers)) && count == 0, "no remote talkers");
-		check(!engine->IsTalking(talkers[0]), "nobody talking");
+		XUID nobody = {};
+		check(!engine->IsTalking(nobody), "nobody talking");
 		BYTE wave[32];
 		check(FAILED(engine->VoiceMailPlay(0, sizeof(wave), wave, TRUE)), "voice mail play fails");
 		check(FAILED(engine->VoiceMailRecord(0, 1000, sizeof(wave), wave)), "voice mail record fails");
@@ -482,10 +516,8 @@ static void voice(void)
 /* every other engine method succeeds and does nothing */
 static void voice_does_nothing(void)
 {
-	XHV_RUNTIME_PARAMS parameters;
-	memset(&parameters, 0, sizeof(parameters));
-	XHVEngine *engine = NULL;
-	XHVEngineCreate(&parameters, &engine);
+	XHVEngine *engine;
+	create_offline_engine(&engine);  /* voice() checks that this succeeds */
 	if (engine)
 	{
 		XUID talker;
@@ -516,6 +548,9 @@ int __cdecl main(void)
 	two_callers();
 #endif
 	random_bytes();
+#ifndef PORT_ONLINE_NATIVE
+	check_socket_creation();
+#endif
 	byte_order_and_sets();
 	secure_layer_clears();
 #ifndef PORT_ONLINE_NATIVE

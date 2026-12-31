@@ -1,9 +1,9 @@
 // Check one tick of a unit's turn toward its desired aim.
 // Compare both direction and turning speed with the console's results.
 
-#include "../../../src/unit_object_type.cpp"
-#include "../../../src/clamped_arccosine.cpp"
-#include "../../../src/unit_turn_motion.cpp"
+#include "../../../src/characters/unit_object_type.cpp"
+#include "../../../src/base/math/clamped_arccosine.cpp"
+#include "../../../src/characters/unit_turn_motion.cpp"
 #include "check.h"
 #include "unit_aim.h"
 
@@ -11,7 +11,8 @@ static void port_test(void)
 {
 	/* Each row starts with the current aim, desired aim and angular velocity.
 	   The expected aim and angular velocity follow, after 1/30 second at a maximum speed
-	   of 3 and acceleration of 20. */
+	   of 3 and acceleration of 20. The limits below give the right, left, down and up
+	   angles in radians. The horizontal range allows a full turn. */
 	static struct { unsigned long given[9], after[6]; } const turns[] =
 	{
 		{ { 0xbf33eeaf, 0xbf3560ed, 0x3d818702, 0xbf42f72b, 0xbf239901, 0xbddc94e0, 0xbc86b280, 0x3e460970, 0x3ec4d020 },
@@ -27,7 +28,9 @@ static void port_test(void)
 		{ { 0xbe8e90f6, 0xbf523d01, 0x3efefca1, 0xbe59c835, 0xbf6153c8, 0x3ed93fce, 0x3f21ee3c, 0xbff4c5d4, 0xbf17a774 },
 		  { 0xbea1d9b0, 0xbf5436dc, 0x3eec3d2c, 0x3f863391, 0xbf40bd90, 0xbf22647f } }
 	};
-	/* Without optimization the port rounds steps of the turn that the console keeps. */
+	/* How many steps of the last digit each number may differ by in a build without optimization, where the port rounds
+	   steps of the turn that the console keeps. The speed comes from the arc cosine of a dot product close to 1, which
+	   turns one step of the product into hundreds of steps of the speed. The fourth row allows for that. */
 	static int const allowed[][6] =
 	{
 		{ 0, 0, 0, 0, 0, 0 },
@@ -37,8 +40,8 @@ static void port_test(void)
 		{ 0, 0, 0, 0, 0, 0 },
 		{ 0, 0, 0, 0, 0, 0 }
 	};
-	static real const limits[4] = { -3.1415927f, 3.1415927f, -1.4f, 1.4f };
-	int const count = sizeof(turns) / sizeof(turns[0]);
+	static real const limits[k_aim_limit_count] = { -k_unit_half_turn, k_unit_half_turn, -1.4f, 1.4f };
+	int const count = NUMBEROF(turns);
 	int wrong = 0;
 
 	for (int i = 0; i < count; i++)
@@ -48,7 +51,7 @@ static void port_test(void)
 		memcpy(&after[1], &turns[i].given[6], sizeof(after[1]));
 		unit_turn_direction_within_limits(NULL, &after[0], (vector3f const *)&turns[i].given[3],
 			1.0f / 30.0f, &after[1], limits, 3.0f, 20.0f);
-		wrong += !port_same(after[0].n, (real const *)turns[i].after, allowed[i], 6);
+		wrong += !port_same(after[0].n, (real const *)turns[i].after, allowed[i], NUMBEROF(turns[i].after));
 	}
 	printf("%d of %d turns otherwise than the console's\n", wrong, count);
 	port_check(!wrong, "a unit's aim turned toward the direction it wants");

@@ -7,11 +7,11 @@
 #
 # Download and verify FFmpeg's release archive before running this script.
 # WORK must be new or empty. It holds the source, build and staged installation.
-# OUT receives the two libraries, FFmpeg's licence text and the build details.
+# OUT receives the two libraries, FFmpeg's license text and the build details.
 #
 # Nothing is fetched and installation stays under WORK.  Only parts under the LGPL,
 # version 2.1 or later, are built: the script stops if the source's own
-# configure step names another licence.
+# configure step names another license.
 
 set -eu
 
@@ -168,19 +168,24 @@ esac
         stop "the configure step failed (its log: $work/build/ffbuild/config.log)"
     }
 )
-licence=$(sed -n 's/^License: //p' "$work/build/configure.out")
-[ "$licence" = "LGPL version 2.1 or later" ] || stop "the configure step names the licence '$licence'"
+license=$(sed -n 's/^License: //p' "$work/build/configure.out")
+[ "$license" = "LGPL version 2.1 or later" ] || stop "the configure step names the license '$license'"
 
-make -C "$work/build" -j"$jobs" > "$work/build/make.out" 2>&1 || {
-    tail -n 20 "$work/build/make.out" >&2
-    stop "the build failed (its output: $work/build/make.out)"
+# Run one make step and show the end of its log on failure.
+run_make() {
+    step=$1
+    log=$2
+    shift 2
+    make -C "$work/build" "$@" > "$log" 2>&1 || {
+        tail -n 20 "$log" >&2
+        stop "the $step failed (its output: $log)"
+    }
 }
-make -C "$work/build" install DESTDIR="$work/install" > "$work/build/install.out" 2>&1 || {
-    tail -n 20 "$work/build/install.out" >&2
-    stop "the install step failed (its output: $work/build/install.out)"
-}
+run_make build "$work/build/make.out" -j"$jobs"
+run_make "install step" "$work/build/install.out" install DESTDIR="$work/install"
 
-# On the desktop the file names include each library's major version.
+# Print the major version from the definition named by $2 in source header $1.
+# Print nothing if the definition is missing. Desktop library names include this number.
 major_version() {
     sed -n "s/^#define $2  *\\([0-9][0-9]*\\).*/\\1/p" "$work/source/$1" | head -n 1
 }
@@ -257,7 +262,7 @@ cp "$work/source/COPYING.LGPLv2.1" "$out/film-decoder-licence.txt"
     fi
     echo "They are part of FFmpeg, built unchanged from its release archive"
     echo "$(basename "$archive") (SHA-256 $(sha256sum "$archive" | sed 's/ .*//')),"
-    echo "$assembly_note, and are under the GNU Lesser General Public Licence,"
+    echo "$assembly_note, and are under the GNU Lesser General Public License,"
     echo "version 2.1 or later: its text is in film-decoder-licence.txt."
     echo "Either file may be replaced by another build of the same library."
     echo "FFmpeg's source is at https://ffmpeg.org/; these two files were"
@@ -271,4 +276,4 @@ cp "$work/source/COPYING.LGPLv2.1" "$out/film-decoder-licence.txt"
     done
 } > "$out/film-decoder.txt"
 
-say "film_decoder_build: $codec_file and $util_file are in $out ($assembly_note; licence: $licence)"
+say "film_decoder_build: $codec_file and $util_file are in $out ($assembly_note; license: $license)"

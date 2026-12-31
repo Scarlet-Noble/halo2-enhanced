@@ -1,5 +1,7 @@
 """Manage run locks, cache drives, preferences and saved games under build/play.
 Start with Held for the locks a run needs and clean for what cleanup removes."""
+import contextlib
+import fcntl
 import json
 import os
 import shutil
@@ -8,21 +10,42 @@ import struct
 from harness import PLAY_OUT, ROOT
 from harness.script_copy import DIFFICULTIES, DIFFICULTY_DEFAULT
 
-# the game's copies of the maps on both, and on z: its preferences and fonts (src/cache_file_cleanup.cpp)
+# the game's copies of the maps on both, and on z: its preferences and fonts (src/maps/cache_file_cleanup.cpp)
 CACHE_DRIVES = ("z", "n")
 SAVES_DRIVES = ("u", "t")   # the player's profile, with the campaign's state once the player has saved and quit
 LOCKS = "locks"
 CACHE_PREFERENCES, CACHE_PREFERENCES_KEPT = "preferences.dat", "preferences.kept"
 # the preferences file's size, and the place of the campaign difficulty chosen last (s_global_preferences,
-# include/saved_preferences.h)
+# include/saves/saved_preferences.h)
 PREFERENCES_SIZE, PREFERENCES_DIFFICULTY = 0x1fc, 0x174
 
 
 # ---- locks: a folder made by one process at a time, with that one's number in it
 
 
+@contextlib.contextmanager
+def alone_with(lock):
+    """Keeps every other process from taking, asking for or giving back a lock beside this one meanwhile. Without it a
+    second process could find the new lock before the number is in it and take it for one that nobody holds."""
+    folder = os.open(os.path.dirname(lock), os.O_RDONLY)
+    try:
+        fcntl.flock(folder, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(folder)
+
+
 def lock_holder(lock):
     """The number of the process that holds a lock, if it is alive and not this one; else None."""
+    if not os.path.isdir(os.path.dirname(lock)):
+        return None
+    with alone_with(lock):
+        return number_in(lock)
+
+
+def number_in(lock):
+    """The number in the lock's folder if it is that of a live process other than this one, else None. Call it only inside
+    "with alone_with(lock)"."""
     try:
         with open(os.path.join(lock, "pid")) as f:
             pid = int(f.read().strip() or 0)
@@ -40,35 +63,36 @@ def lock_holder(lock):
 
 
 def take_lock(lock, refusal):
-    """Acquire the lock directory and return its path. Remove a stale lock or this process's own and retry once.
+    """Acquire the lock directory and return its path. Take over a stale lock or this process's own.
     If another process holds it, raise SystemExit with its PID substituted for %d in refusal."""
     os.makedirs(os.path.dirname(lock), exist_ok=True)
-    for _ in range(2):
+    with alone_with(lock):
+        pid = number_in(lock)
+        if pid is not None:
+            raise SystemExit("run.py: " + refusal % pid)
+        shutil.rmtree(lock, ignore_errors=True)
         try:
             os.mkdir(lock)
-        except FileExistsError:
-            pid = lock_holder(lock)
-            if pid is not None:
-                raise SystemExit("run.py: " + refusal % pid)
-            shutil.rmtree(lock, ignore_errors=True)
-            continue
-        with open(os.path.join(lock, "pid"), "w") as f:
-            f.write("%d\n" % os.getpid())
-        return lock
-    raise SystemExit("run.py: the lock %s cannot be taken" % lock)
+            with open(os.path.join(lock, "pid"), "w") as f:
+                f.write("%d\n" % os.getpid())
+        except OSError as e:
+            raise SystemExit("run.py: the lock %s cannot be taken: %s" % (lock, e.strerror))
+    return lock
 
 
 def cache_lock(folder):
-    """Takes a kept cache's lock: no two runs use one cache at once."""
+    """Take a kept cache's lock and return its path so runs can avoid sharing a cache.
+    Refuse the lock if its PID identifies another live process."""
     return take_lock(folder + ".lock",
                      "--cache %s is in use by process %%d; two runs at once need caches of their own" %
                      os.path.basename(folder))
 
 
-def cache_unlock(lock):
+def release_lock(lock):
     """Gives a lock back (None: nothing)."""
-    if lock:
-        shutil.rmtree(lock, ignore_errors=True)
+    if lock and os.path.isdir(os.path.dirname(lock)):
+        with alone_with(lock):
+            shutil.rmtree(lock, ignore_errors=True)
 
 
 def run_lock_paths(out_root, name, tag):
@@ -87,7 +111,7 @@ def run_locks(out_root, name, tag):
         take_lock(tag_lock, "--tag %s is in use by process %%d (a run going now); two runs at once need tags of their "
                   "own (each shares link.py's folder build/port/TAG)" % tag)
     except SystemExit:
-        cache_unlock(name_lock)
+        release_lock(name_lock)
         raise
     return [name_lock, tag_lock]
 
@@ -116,7 +140,7 @@ class Held:
 
     def __exit__(self, *exc):
         for lock in self.locks:
-            cache_unlock(lock)
+            release_lock(lock)
         return False
 
 
@@ -128,12 +152,17 @@ def cache_folder(args):
     return os.path.join(args.out, "cache", args.cache) if args.cache else None
 
 
+def usable_preferences(path):
+    """Return True for a regular preferences file that is not a symbolic link."""
+    return os.path.isfile(path) and not os.path.islink(path)
+
+
 def kept_preferences(folder):
     """The preferences files on a kept cache's z:, their name in any letter case, without links."""
     z = os.path.join(folder, "z")
     paths = [os.path.join(z, name) for name in sorted(os.listdir(z))
              if name.lower() == CACHE_PREFERENCES] if os.path.isdir(z) else []
-    return [path for path in paths if os.path.isfile(path) and not os.path.islink(path)]
+    return [path for path in paths if usable_preferences(path)]
 
 
 def remembered_difficulty(args):
@@ -144,8 +173,7 @@ def remembered_difficulty(args):
     if not folder or args.forget_preferences or args.saves_from and not args.freeze_preferences:
         return DIFFICULTY_DEFAULT
     saved = os.path.join(folder, CACHE_PREFERENCES_KEPT)
-    files = ([saved] if args.freeze_preferences and os.path.isfile(saved) and not os.path.islink(saved)
-             else []) + kept_preferences(folder)
+    files = ([saved] if args.freeze_preferences and usable_preferences(saved) else []) + kept_preferences(folder)
     if not files:
         return DIFFICULTY_DEFAULT
     with open(files[0], "rb") as f:
@@ -157,8 +185,8 @@ def remembered_difficulty(args):
 
 
 def forget_preferences(folder):
-    """Delete the live preferences files and return their count. The game rewrites them when a game starts.
-    Without the stored language and version, the game clears cached maps at startup (src/map_cache_startup.cpp)."""
+    """Delete the live preferences files and return their count. The game recreates the file at startup.
+    Without the stored language and version, the game clears cached maps at startup (src/maps/map_cache_startup.cpp)."""
     files = kept_preferences(folder)
     for path in files:
         os.unlink(path)
@@ -170,7 +198,7 @@ def freeze_preferences(folder):
     Return ("put back", bytes), ("saved", bytes) or ("none", 0).
     A file from a run that started a game includes the language and version needed to keep cached maps."""
     saved, live = os.path.join(folder, CACHE_PREFERENCES_KEPT), kept_preferences(folder)
-    if os.path.isfile(saved) and not os.path.islink(saved):
+    if usable_preferences(saved):
         target = live[0] if live else os.path.join(folder, "z", CACHE_PREFERENCES)
         os.makedirs(os.path.dirname(target), exist_ok=True)
         shutil.copyfile(saved, target + ".new")
@@ -207,7 +235,8 @@ def copy_saves(source, target):
 
 
 def clean(out_root=PLAY_OUT):
-    """Remove saved games, floor grids and unlocked caches. Skip live runs when removing frames and scratch roots.
+    """Remove saved games, floor grids, unlocked caches, frames and scratch roots.
+    Keep live runs' folders. A finished run's build tag may be in use under another name.
     Keep reports, traces and logs. Return the number of files and directories counted as removed."""
     if not os.path.isdir(out_root):
         return 0
@@ -226,8 +255,15 @@ def clean(out_root=PLAY_OUT):
                 tag = json.load(f).get("tag")
         except OSError:
             continue
-        gone += sum(remove(os.path.join(ROOT, "build", "port", tag or "-", "run", part))
-                    for part in ("frame.bmp", "frame.bmp.txt", "root"))
+        if not tag:
+            continue
+        _, tag_lock = run_lock_paths(out_root, name, tag)
+        # Keep a new run from taking the tag between the check and the last deletion.
+        os.makedirs(os.path.join(out_root, LOCKS), exist_ok=True)
+        with alone_with(tag_lock):
+            if number_in(tag_lock) is None:
+                gone += sum(remove(os.path.join(ROOT, "build", "port", tag, "run", part))
+                            for part in ("frame.bmp", "frame.bmp.txt", "root"))
     return gone
 
 

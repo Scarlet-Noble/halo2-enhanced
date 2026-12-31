@@ -1,14 +1,14 @@
-// Checks that a menu model's view supplies empty fog and turns off scaling to avoid a full-screen clear,
-// whatever the stack held.
+// Checks that a menu model's view supplies empty fog and turns off scaling so shaders can use the screen copy,
+// whatever the stack held. The test records frame activations and the scaling flag. It draws no pixels.
 // @with port/compat/msvc_runtime.c
 
-#include "../../../src/render_single_views.cpp"
+#include "../../../src/rendering/render_single_views.cpp"
 #include "check.h"
 
 long g_render_world_view_count;
 dword g_render_default_near_clip, g_render_default_far_clip;
 static s_saved_frame_view port_frame;
-static int port_frames;
+static int port_frame_activations;
 
 void location_find_for_position(s_location *, point3f const *) {}
 void view_compute_projection_matrices(s_view_camera_fields const *, box2f const *, byte *) {}
@@ -21,16 +21,7 @@ void view_stack_pop(void) { g_render_view_stack_top--; }
 void __stdcall view_stack_activate_frame(s_saved_frame_view const *frame)
 {
 	port_frame = *frame;
-	port_frames++;
-}
-
-/* what an earlier call leaves on the stack (under 4 KB: a larger frame would call the console's stack check) */
-static __declspec(noinline) dword port_fill_stack(dword value)
-{
-	dword volatile words[0x3e0];
-	for (int i = 0; i < NUMBEROF(words); i++)
-		words[i] = value;
-	return words[NUMBEROF(words) - 1];
+	port_frame_activations++;
 }
 
 static void port_test(void)
@@ -39,19 +30,21 @@ static void port_test(void)
 	int const pattern_count = NUMBEROF(stack_patterns);
 	static vector3f const forward = { 0.0f, 1.0f, 0.0f }, up = { 0.0f, 0.0f, 1.0f };
 	static point3f const position = { 0.0f, 0.0f, 0.0f };
+	bool each_once = true;
 
 	for (int i = 0; i < pattern_count; i++)
 	{
-		int fog = 0;
+		int nonzero_fog_bytes = 0;
 
-		port_fill_stack(stack_patterns[i]);
+		port_fill_stack<dword, 0x3e0>(stack_patterns[i]);
 		render_scene_in_rectangle(0, 0, 640, 240, &forward, 1.0f, &up, &position);
+		each_once = each_once && port_frame_activations == i + 1 && g_render_view_stack_top == NONE;
 		for (int j = 0; j < (int)sizeof(port_frame.fog_state); j++)
-			fog += port_frame.fog_state[j] != 0;
-		printf("over %08x: fog of its own %d, bytes of it that are not 0: %d; the whole picture cleared %d\n", stack_patterns[i],
-			port_frame.effects.sets_fog, fog, port_frame.scaled);
-		port_check(port_frame.effects.sets_fog != 0 && !fog, "the view has fog of its own, and that is none");
-		port_check(!port_frame.scaled, "and only its own part of a picture is cleared");
+			nonzero_fog_bytes += port_frame.fog_state[j] != 0;
+		printf("over %08x: fog of its own %d, bytes of it that are not 0: %d; scaled, which clears the whole picture: %d\n", stack_patterns[i],
+			port_frame.effects.sets_fog, nonzero_fog_bytes, port_frame.scaled);
+		port_check(port_frame.effects.sets_fog != 0 && !nonzero_fog_bytes, "the view has fog of its own, and that is none");
+		port_check(!port_frame.scaled, "and it is not scaled, which would clear the whole picture");
 	}
-	port_check(port_frames == pattern_count && g_render_view_stack_top == NONE, "each view was drawn once");
+	port_check(each_once, "each view's frame was made the current one once, and the view stack was empty again");
 }

@@ -11,7 +11,7 @@
 #include "object_surface_lighting.h"
 #include "object_drawing_state.h"
 #include "collision_bsp_queries.h"
-#include "render_modes_storage.h"
+#include "render_modes.h"
 #include "tag_groups.h"
 #include "angles.h"
 #include "collision_flags.h"
@@ -57,7 +57,7 @@
 #include "split_screen_detail.h"
 #include "particle_tag_views.h"
 #include "globals.h"
-#include "depth_groups_storage.h"
+#include "depth_groups_layout_checks.h"
 #include <string.h>
 #include <math.h>
 #include <xtl.h>
@@ -97,7 +97,7 @@
 #include "shader_pass_parameters.h"
 #include "render_filters_and_visibility.h"
 #include "character_physics_walking.h"
-#include "havok_memory_pools.h"
+#include "physlib_memory_pools.h"
 #include "matrix_products.h"
 #include "game_time.h"
 #include "vector_angle_and_perpendicular.h"
@@ -151,7 +151,7 @@
 #include "box3f_points_and_edges.h"
 #include "value_limits.h"
 #include "object_markers.h"
-#include "selected_source_pass.h"
+#include "render_mode_pass.h"
 #include "visible_geometry_entries.h"
 #include "stencil_shadows.h"
 #include "object_iterator.h"
@@ -192,7 +192,7 @@ struct s_fade_list_input
 	};
 };
 bool __stdcall object_get_shadow_opacity(long object_index, real *out_alpha, bool *out_is_round);
-long shadow_gather_casters(c_entry_list const *list, s_fade_list_input *output, long layer_mode);
+long shadow_gather_casters(c_visible_item_list const *list, s_fade_list_input *output, long layer_mode);
 bool render_box_is_on_screen(s_oriented_box const *box);
 
 /* Whether any of a shadow's box is in the picture. The console's test asks for its edges, and finds none of them where the
@@ -253,7 +253,7 @@ void *visible_geometry_get_section_data(short index, bool instance, bool load);
 static bool stencil_shadow_material_cut_out_kept(long shader_tag);
 PRIVATE bool stencil_shadow_materials_stand_in()
 {
-	long const first = (word)g_visible_geometry.list.previous, past = (word)g_visible_geometry.list.current;
+	long const first = (word)g_visible_geometry.list.camera_entry_count, past = (word)g_visible_geometry.list.entry_count;
 	long const stand_in = render_globals_get()->default_material.tag_index;
 	long const place = g_visible_geometry.list.replacement_material_count;
 	if (first >= past || stand_in == NONE || place >= k_replacement_material_limit)
@@ -267,7 +267,7 @@ PRIVATE bool stencil_shadow_materials_stand_in()
 		for (long part = 0; part < geometry->part_count; ++part)
 		{
 			s_visible_part_sort_context context;
-			if (!visible_part_get_sort_info((short)i, &context, (short)part, (short)VISIBLE_ENTRY_REGION(entry->flags)) ||
+			if (!visible_part_get_sort_info((short)i, &context, (short)part, (short)VISIBLE_ENTRY_REGION(entry->packed_indices)) ||
 				context.material == NONE || g_tag_instances[context.material & k_tag_index_mask].group_tag != _tag_code_shader)
 				return false;
 			s_material_shader_data const *material =
@@ -291,7 +291,7 @@ PRIVATE bool stencil_shadow_materials_stand_in()
 
 /* Leaves one object in the list, whole and casting. The query takes the camera's list as its filter: an object that
    the camera does not see would lose its flag there, and with it a shadow that is still in the picture. */
-PRIVATE void stencil_shadow_list_caster(c_entry_list *list, long object_index)
+PRIVATE void stencil_shadow_list_caster(c_visible_item_list *list, long object_index)
 {
 	s_object_common_datum const *object = OBJECT_DATUM_AT(object_index);
 	s_object_definition const *definition = (s_object_definition *)g_tag_instances[object->definition_index & k_tag_index_mask].bytes;
@@ -395,7 +395,7 @@ static bool stencil_shadow_sun(vector3f *travel)
 	}
 	if (g_render_view_storage.view_context.sky_has_render_model && g_render_view_storage.view_context.sky_index != NONE)
 	{
-		s_sky_tag *sky = scenario_get_sky((short)g_render_view_storage.view_context.sky_index);
+		s_sky_tag *sky = scenario_sky_at_index((short)g_render_view_storage.view_context.sky_index);
 		if (sky && sky->light_count > 0)
 		{
 			s_sky_light const *light = TABLE_ENTRY(s_sky_light, sky->lights, 0);
@@ -645,7 +645,7 @@ static real stencil_shadow_covered(long object_index, vector3f const *travel)
 	vector3f const to_light = { -travel->i * k_covered_furthest, -travel->j * k_covered_furthest, -travel->k * k_covered_furthest };
 	real const now = collision_trace_line(k_collision_level_flag | k_collision_instances_flag | k_collision_with_objects_flag |
 		k_collision_vehicle_flag | k_collision_scenery_flag | k_collision_machine_flag | k_collision_crate_flag |
-		k_collision_skip_surface_bit_1_flag | k_collision_skip_breakable_flag, &OBJECT_DATUM_AT(object_index)->bounds_center,
+		k_collision_skip_shot_pass_through_flag | k_collision_skip_breakable_flag, &OBJECT_DATUM_AT(object_index)->bounds_center,
 		&to_light, object_index, NONE, &hit) ? 1.0f : 0.0f;
 	/* (one who was not looked at lately has it at once: another shot) */
 	if (own->object_index != object_index || g_lamp_looks - own->looks > 2 || g_lamp_looks < own->looks)
@@ -891,7 +891,7 @@ static bool points_are_near(point3f const *a, point3f const *b)
 static bool level_trace(point3f const *from, vector3f const *way, s_collision_test_result *hit)
 {
 	return collision_trace_line(k_collision_level_flag | k_collision_instances_flag | k_collision_entering_solid_flag |
-		k_collision_skip_surface_bit_1_flag | k_collision_skip_breakable_flag, from, way, NONE, NONE, hit);
+		k_collision_skip_shot_pass_through_flag | k_collision_skip_breakable_flag, from, way, NONE, NONE, hit);
 }
 /* how far past the middle's plane the level is on the way from the light through the place */
 /* the thinnest floor that a shadow at hand falls on */
@@ -1447,7 +1447,7 @@ enum { k_stencil_beside = 192 };
 /* Whether a character sits inside the scenery, as in a drop pod: then it is a room, which would lie in its own shadow */
 #define k_shadow_least_pod 0.6f
 #define k_shadow_pod_middle 0.35f         /* of its radius: nobody stands so near to the middle of a crate */
-static bool stencil_shadow_holds_character(s_object_common_datum const *object, c_entry_list const *list)
+static bool stencil_shadow_holds_character(s_object_common_datum const *object, c_visible_item_list const *list)
 {
 	if (object->object_type != _object_kind_scenery || object->bounds_radius < k_shadow_least_pod)
 		return false;
@@ -1488,7 +1488,7 @@ static bool stencil_shadow_hangs(s_object_common_datum const *object)
 
 /* What casts a stencil shadow: every object that has a shadow, where the console keeps four whole and lets the others fade.
    Those with the most triangles come first, and the round ones of small creatures, which are no volumes, last */
-static long stencil_shadow_gather(c_entry_list const *list, s_fade_list_input *output, long layer_mode)
+static long stencil_shadow_gather(c_visible_item_list const *list, s_fade_list_input *output, long layer_mode)
 {
 	real order[k_stencil_casters], size[k_stencil_casters];
 	long selected = 0, beside_count = 0;
@@ -1527,7 +1527,7 @@ static long stencil_shadow_gather(c_entry_list const *list, s_fade_list_input *o
 	{
 		bool const listed = i < list->count;
 		long object_index = listed ? list->item_indices[(short)i] : beside[i - list->count];
-		word flags = listed ? ((word const *)list->entry_flags)[(short)i] : 0;
+		word flags = listed ? ((word const *)list->item_flags)[(short)i] : 0;
 		real alpha;
 		bool is_round;
 		if (layer_mode != _depth_layer_none && !(layer_mode == _depth_layer_far && (flags & k_visible_item_is_in_front_flag)) &&
@@ -1673,7 +1673,7 @@ void __stdcall object_shadows_render(long layer_mode)
 	g_object_shadows_rendering = true;
 	render_target_set_size(_render_target_shadow_map, k_reduced_shadow_map_size, k_reduced_shadow_map_size);
 	g_object_shadow_round_setup_due = true;
-	c_entry_list const *objects = g_visibility_camera_query.lists[_visibility_list_objects];
+	c_visible_item_list const *objects = g_visibility_camera_query.lists[_visibility_list_objects];
 	long count = port_stencil_shadow_all_lights() ? stencil_shadow_gather(objects, records, layer_mode) :
 		shadow_gather_casters(objects, records, layer_mode);
 	for (long i = 0; i < count; ++i)
@@ -1793,7 +1793,7 @@ void visibility_submit_objects(s_visibility_query *query, bool includes_children
 		if (port_stencil_shadow_all_lights() && query->mode == _visibility_query_light && query->filter)
 		{
 			long const object_index = query->lists[_visibility_list_objects]->item_indices[(short)list_index];
-			word *const flags = (word *)&query->lists[_visibility_list_objects]->entry_flags[(short)list_index];
+			word *const flags = (word *)&query->lists[_visibility_list_objects]->item_flags[(short)list_index];
 			s_object_common_datum const *object = OBJECT_DATUM_AT(object_index);
 			real const x = query->center.x - object->bounds_center.x, y = query->center.y - object->bounds_center.y,
 				z = query->center.z - object->bounds_center.z;
@@ -1804,7 +1804,7 @@ void visibility_submit_objects(s_visibility_query *query, bool includes_children
 				*flags |= k_visible_item_casts_shadow_flag;
 		}
 		bool const spared = port_stencil_shadow_all_lights() &&
-			!(((word const *)query->lists[_visibility_list_objects]->entry_flags)[(short)list_index] & k_visible_item_casts_shadow_flag);
+			!(((word const *)query->lists[_visibility_list_objects]->item_flags)[(short)list_index] & k_visible_item_casts_shadow_flag);
 		bool used_first_person = visibility_submit_object(query, (short)list_index, only_casts_shadow,
 			&group_counter, NONE, includes_children);
 		only_casts_shadow = false;
@@ -1836,10 +1836,10 @@ static bool stencil_shadow_material_cut_out(long shader_tag)
 		for (long i = 0; i < SHADER_RANGE_COUNT(passes); i++)
 		{
 			s_shader_pass_entry *pass = TABLE_ENTRY(s_shader_pass_entry, tables->passes, SHADER_RANGE_FIRST(passes) + i);
-			s_shader_pass_definition *d = ((s_shader_pass_tag *)g_tag_instances[pass->pass_tag & k_tag_index_mask].bytes)->definition;
+			s_shader_pass_contents *d = ((s_shader_pass_tag *)g_tag_instances[pass->pass_tag & k_tag_index_mask].bytes)->definition;
 			for (long v = 0; v < d->variant_count; v++)
 			{
-				word const used = TABLE_ENTRY(s_shader_pass_program_view, d->variants, v)->render_state_range;
+				word const used = TABLE_ENTRY(s_shader_pass_variant, d->variants, v)->render_state_range;
 				s_shader_render_state const *states = TABLE_ENTRY(s_shader_render_state, d->render_states, SHADER_RANGE_FIRST(used));
 				for (long k = 0; k < SHADER_RANGE_COUNT(used); k++)
 					if (states[k].state == D3DRS_ALPHATESTENABLE && states[k].value)
@@ -1868,7 +1868,7 @@ static void stencil_sunless_part(s_visible_geometry_entry const *entry)
 	long const kind = (entry->render_flags & k_visible_entry_lightmap_kind_mask) >> k_visible_entry_lightmap_kind_shift;
 	if (g_level_baked_lighting && g_level_baked_lighting->count > 0)
 		for (long stage = 0; stage < 4; stage++)
-			if (((s_render_reset_state *)state)->texture_stage_mask & 1 << stage &&
+			if (((s_shader_pass_state *)state)->texture_stage_mask & 1 << stage &&
 				SHADER_STATE_SLOT_FIELD(state, stage, long, bitmap_tag) == g_level_baked_lighting->lighting->bitmap_tag_index)
 			{
 				port_stencil_sunless_light((int)stage, 0.0f);
@@ -1899,7 +1899,7 @@ void __fastcall visible_part_apply_shader(byte const *source, long stage, byte s
 	long shader_tag, long group, long pass, long variant)
 {
 	s_visible_geometry_entry *entry = &g_visible_geometry.visible_geometry_entries[entry_index];
-	real scale = screen_size_weight * ((s_geometry_part_range const *)source)->sort_priority *
+	real scale = screen_size_weight * ((s_geometry_part_range const *)source)->detail_size_scale *
 		g_render_detail_scale * k_pixels_per_screen_size_weight;
 	if (stage == _render_mode_shadow_casters)
 	{
@@ -2926,7 +2926,7 @@ static void level_lamp_find_walls(long lamp_index, long tag)
 			wall_lamp_leaves(&g_instance_lamps[i], lamp_index);
 	}
 	g_lamp_walls_known[lamp_index] = 1;
-	c_entry_list const *const clusters = found->lists[_visibility_list_clusters], *const instances = found->lists[_visibility_list_instances];
+	c_visible_item_list const *const clusters = found->lists[_visibility_list_clusters], *const instances = found->lists[_visibility_list_instances];
 	for (long i = 0; i < clusters->count; ++i)
 	{
 		long const at = clusters->item_indices[(short)i];
@@ -3012,12 +3012,12 @@ static void level_lamps_on_wall(s_visible_geometry_entry const *entry, long stag
 		g_level_baked_lighting && g_level_baked_lighting->count > 0 && level_lamps_on_walls())
 	{
 		if (entry->render_flags & VISIBLE_ENTRY_FLAG(_visible_entry_is_instance_bit))
-			wall = &g_instance_lamps[VISIBLE_ENTRY_INSTANCE(entry->flags)];
-		else if (VISIBLE_ENTRY_SECTION(entry->flags) < k_maximum_clusters)
-			wall = &g_cluster_lamps[VISIBLE_ENTRY_SECTION(entry->flags)];
+			wall = &g_instance_lamps[VISIBLE_ENTRY_INSTANCE(entry->packed_indices)];
+		else if (VISIBLE_ENTRY_SECTION(entry->packed_indices) < k_maximum_clusters)
+			wall = &g_cluster_lamps[VISIBLE_ENTRY_SECTION(entry->packed_indices)];
 		byte *const state = (byte *)g_shader_input_state.data;
 		for (long k = 0; k < 4 && lit == NONE; ++k)
-			if (((s_render_reset_state *)state)->texture_stage_mask & 1 << k &&
+			if (((s_shader_pass_state *)state)->texture_stage_mask & 1 << k &&
 				SHADER_STATE_SLOT_FIELD(state, k, long, bitmap_tag) == g_level_baked_lighting->lighting->bitmap_tag_index)
 				lit = k;
 	}
@@ -3138,7 +3138,7 @@ static long level_lamps_gather(s_fade_list_input *output, long count, long view)
 	point3f const *eye = &g_render_view_storage.camera.position;
 	level_lamps_of_doors(eye);
 	level_lamps_find_walls(eye, tag);
-	c_entry_list const *clusters = g_visibility_camera_query.lists[_visibility_list_clusters];
+	c_visible_item_list const *clusters = g_visibility_camera_query.lists[_visibility_list_clusters];
 	long const now = (long)GetTickCount();
 	real step = 0.001f * (now - times[view]) / k_lamp_seconds;
 	if (!(step >= 0.0f && step < 1.0f))
@@ -3168,7 +3168,7 @@ static long level_lamps_gather(s_fade_list_input *output, long count, long view)
 		/* A door that is drawn has its strips in the picture, and their light has to be there with them */
 		if (i >= g_level_lamps_fixed && !level_lamp_is_elevator(lamp))
 		{
-			c_entry_list const *const objects = g_visibility_camera_query.lists[_visibility_list_objects];
+			c_visible_item_list const *const objects = g_visibility_camera_query.lists[_visibility_list_objects];
 			for (long k = 0; k < objects->count && !drawn; ++k)
 				drawn = objects->item_indices[(short)k] == lamp->shader;
 			seen |= drawn;
@@ -3285,7 +3285,7 @@ long __stdcall light_gather_visible(s_fade_list_input *output)
 		g_render_view_storage.view_context.view_index > k_local_player_limit - 1 ? k_local_player_limit - 1 :
 		g_render_view_storage.view_context.view_index;
 	bool const more = port_stencil_shadow_all_lights();
-	c_entry_list const *list = g_visibility_camera_query.lists[_visibility_list_lights];
+	c_visible_item_list const *list = g_visibility_camera_query.lists[_visibility_list_lights];
 	long const total = list->count;
 	long count = 0;
 	for (long i = 0; i < total && count < k_lights_seen; ++i)
@@ -3354,7 +3354,7 @@ static void first_person_shadow_render(dword selection)
 		s_visible_geometry_entry *entry = &g_visible_geometry.visible_geometry_entries[index];
 		if (!((entry->render_flags & selection) & k_visible_entry_flags_mask) ||
 			!(entry->render_flags & VISIBLE_ENTRY_FLAG(_visible_entry_is_marked_bit)) || VISIBLE_ENTRY_OPACITY(entry) < 255 ||
-			(entry->flags & k_visible_entry_depth_group_mask) != k_visible_entry_depth_group_mask)
+			(entry->packed_indices & k_visible_entry_depth_group_mask) != k_visible_entry_depth_group_mask)
 			continue;
 		if (VISIBLE_ENTRY_OBJECT(entry) && VISIBLE_ENTRY_OBJECT(entry)->object_index != NONE)
 			unit = object_get_root(VISIBLE_ENTRY_OBJECT(entry)->object_index);
@@ -3377,9 +3377,9 @@ static void first_person_shadow_render(dword selection)
 		for (long part = 0; geometry && part < geometry->part_count; ++part)
 		{
 			s_visible_part_sort_context context;
-			if (visible_part_get_sort_info((short)entries[n], &context, (short)part, (short)VISIBLE_ENTRY_REGION(entry->flags)) &&
+			if (visible_part_get_sort_info((short)entries[n], &context, (short)part, (short)VISIBLE_ENTRY_REGION(entry->packed_indices)) &&
 				visible_geometry_part_is_visible(VISIBLE_ENTRY_SUBPARTS(entry), (short)entries[n], part) && context.material != NONE)
-				render_queue_add_visible_part(entries[n], part, _render_queue_lit, g_visible_geometry.list.weights[entries[n]], &context,
+				render_queue_add_visible_part(entries[n], part, _render_queue_lit, g_visible_geometry.list.screen_size_weights[entries[n]], &context,
 					context.material, true, k_keep_all_pass_flags, k_add_no_pass_flags);
 		}
 	}
@@ -3453,12 +3453,12 @@ bool first_person_geometry_draw(long mode, bool only_fog)
 		if (!((entry->render_flags & selection) & k_visible_entry_flags_mask) ||
 			!(entry->render_flags & VISIBLE_ENTRY_FLAG(_visible_entry_is_marked_bit)) ||
 			VISIBLE_ENTRY_OPACITY(entry) <= 0 ||
-			(entry->flags & k_visible_entry_depth_group_mask) != k_visible_entry_depth_group_mask)
+			(entry->packed_indices & k_visible_entry_depth_group_mask) != k_visible_entry_depth_group_mask)
 			continue;
 
 		// A replacement material applies to every visible part of this section.
-		byte weight = g_visible_geometry.list.weights[index];
-		long region_index = VISIBLE_ENTRY_REGION(entry->flags);
+		byte weight = g_visible_geometry.list.screen_size_weights[index];
+		long region_index = VISIBLE_ENTRY_REGION(entry->packed_indices);
 		byte material_index = g_visible_geometry.list.material_indices[index];
 		long material = NONE;
 		if (material_index != k_no_replacement_material)

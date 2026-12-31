@@ -6,12 +6,14 @@
    cache and compilation time. */
 
 #include "vulkan_watch.h"
+#include "../vulkan/light_numbers.h"
 
 /* ---- a pipeline's finished code ---- */
 
 static uint64_t const HASH_INITIAL = 0xcbf29ce484222325ull;
 
-/* Extends a shader or pipeline hash with the next block of bytes. */
+/* Extends a shader or pipeline hash with the next block of bytes. The hash is 64-bit FNV-1a:
+   HASH_INITIAL is its start value and 0x100000001b3 its multiplier. */
 static uint64_t bytes_hash(uint64_t mark, void const *bytes, size_t count)
 {
 	unsigned char const *at = bytes;
@@ -20,8 +22,13 @@ static uint64_t bytes_hash(uint64_t mark, void const *bytes, size_t count)
 	return mark;
 }
 
-/* WATCH_CODE stores a 32-byte device header followed by a 256-byte record per cached graphics pipeline hash.
-   Each record contains the pipeline hash, its bitwise complement and padding derived from the hash. */
+/* The watch simulates a pipeline cache when WATCH_CODE is set. The VkPipelineCache handle then
+   points to a struct codes. vkGetPipelineCacheData returns the cache as bytes. vkCreatePipelineCache
+   checks those bytes when the caller supplies them again.
+   The 32-byte header starts with four 32-bit words. They give the header size, header version 1,
+   vendor ID and device ID. The 16-byte pipeline cache UUID follows.
+   Each cached graphics pipeline has a 256-byte record after the header. It contains the pipeline
+   hash, its bitwise complement and padding derived from the hash. */
 enum { CODE_HEAD = 32, CODE_BYTES = 256, CODES = 4096 };
 struct codes { int count; uint64_t marks[CODES]; };
 
@@ -159,8 +166,9 @@ EXPORT VkResult vkGetPipelineCacheData(VkDevice d, VkPipelineCache c, size_t *si
 }
 
 /* Simulates the driver's pipeline cache and compilation time when WATCH_CODE is set.
-   The cache key covers the shader modules and blend and depth/stencil state. On a miss,
-   it sleeps for WATCH_CODE milliseconds and caches the hash if there is room. */
+   The cache key includes the shader module hashes, the first color attachment's blend
+   settings and the depth and stencil settings, where present. On a miss, the watch
+   sleeps for WATCH_CODE milliseconds and caches the hash if there is room. */
 static void driver_compiles(VkPipelineCache c, const VkGraphicsPipelineCreateInfo *i)
 {
 	struct codes *codes = (struct codes *)(uintptr_t)c;
@@ -174,7 +182,7 @@ static void driver_compiles(VkPipelineCache c, const VkGraphicsPipelineCreateInf
 	pthread_mutex_lock(&watch_lock);
 	for (k = 0; k < i->stageCount; k++)
 		if ((m = object_find(MODULE, i->pStages[k].module)))
-			mark = bytes_hash(mark, &m->words, sizeof(m->words));
+			mark = bytes_hash(mark, &m->shader_hash, sizeof(m->shader_hash));
 	if (i->pColorBlendState && i->pColorBlendState->attachmentCount)
 		mark = bytes_hash(mark, i->pColorBlendState->pAttachments, sizeof(*i->pColorBlendState->pAttachments));
 	if (i->pDepthStencilState)
@@ -202,31 +210,35 @@ static void driver_compiles(VkPipelineCache c, const VkGraphicsPipelineCreateInf
 /* the instructions looked at, by the numbers SPIR-V gives them */
 enum
 {
-	OP_EXTENDED = 12, OP_ENTRY = 15, OP_MODE = 16, OP_CAPABILITY = 17, OP_STRUCT = 30, OP_VARIABLE = 59, OP_DECORATE = 71,
+	OP_EXTENDED = 12, OP_ENTRY = 15, OP_MODE = 16, OP_CAPABILITY = 17, OP_STRUCT = 30,
 	OP_MEMBER_DECORATE = 72, OP_ADD = 129, OP_SUBTRACT = 131, OP_MULTIPLY = 133, OP_DIVIDE = 136, OP_REMAINDER = 138,
 	OP_MODULO = 139, OP_VECTOR_SCALE = 142, OP_DOT = 148
 };
-/* SPIR-V decorations mark properties of a result or variable. */
+/* More of SPIR-V's own numbers. MARK_ names decorations, which mark properties of a result or variable.
+   STORAGE_ names storage classes and STAGE_ names shader stages. MODE_GROUP is the execution mode that
+   gives a compute group's size. STAGE_UNKNOWN is the watch's own value until the stage is read. */
 enum
 {
 	MARK_BUFFER_BLOCK = 3, MARK_READ_ONLY = 24, MARK_LOCATION = 30, MARK_BINDING = 33, MARK_NO_CONTRACTION = 42,
 	STORAGE_IN = 1, STORAGE_OUT = 3, STAGE_VERTEX = 0, STAGE_FRAGMENT = 4, STAGE_UNKNOWN = 99, MODE_GROUP = 17
 };
-/* Skip per-result tracking if the ID bound in the five-word header reaches the limit. */
-enum { WORDS_HEAD = 5, SPIRV_VERSION_1_0 = 0x00010000, RESULT_ID_LIMIT = 0x400000 };
+enum { SPIRV_VERSION_1_0 = 0x00010000 };
 
 /* what is known of a shader as its words are gone through */
 struct shader_read
 {
 	uint32_t stage, bindings;
-	uint32_t parts;                       /* those it hands to or takes from the other stage */
+	uint32_t parts;                       /* components passed between the vertex and fragment stages, four per variable */
 	uint32_t blocks[8], block_count;      /* the blocks a buffer holds, */
 	uint32_t read_only[32][2], read_only_count;   /* and their members marked read-only (block, member) */
 	uint32_t id_bound;                    /* one past the highest result ID the watch can track in this module */
 	uint32_t *no_contraction_bits;        /* one bit per result the driver must keep separate */
 };
 
-/* Record a decoration before checking the instructions that use its result ID. */
+/* Record what one decoration says: a binding, a result the driver must keep separate or a buffer block.
+   With WATCH_LEAST, report a location of 16 or more.
+   Decorations come before the instructions that define the decorated IDs.
+   The entry point can name those IDs earlier. */
 static void shader_mark(struct shader_read *s, uint32_t const *word)
 {
 	uint32_t const name = word[1], mark = word[2];
@@ -234,14 +246,16 @@ static void shader_mark(struct shader_read *s, uint32_t const *word)
 		s->bindings |= 1u << word[3];
 	else if (mark == MARK_NO_CONTRACTION && s->no_contraction_bits && name < s->id_bound)
 		s->no_contraction_bits[name / 32] |= 1u << name % 32;
-	else if (mark == MARK_BUFFER_BLOCK && s->block_count < 8)
+	else if (mark == MARK_BUFFER_BLOCK && s->block_count < sizeof(s->blocks) / sizeof(s->blocks[0]))
 		s->blocks[s->block_count++] = name;
 	else if (mark == MARK_LOCATION && option_least && word[3] >= 16)
 		report("a location past those this card has");
 }
 
 /* Report arithmetic whose result can vary from card to card.
-   Check for operations the driver can combine unless the shader has a relaxed precision mark.
+   Unless WATCH_JOINS is set, check sums, differences, products, quotients, vector scaling and dot products.
+   Report a missing NoContraction mark only when the watch tracks the result ID.
+   This mark keeps the driver from combining an operation with another one.
    Also report minimum, maximum and clamp operations that can give different results for NaN,
    and signed remainder operations that can give different results for negative operands. */
 static void shader_step(struct shader_read const *s, uint32_t op, uint32_t const *word)
@@ -269,8 +283,10 @@ static void shader_step(struct shader_read const *s, uint32_t op, uint32_t const
 	}
 }
 
-/* WATCH_LEAST accepts only Shader (1) and InputAttachment (40).
-   For capabilities tied to a device feature, check that the backend enabled it. */
+/* Check whether the shader can use a SPIR-V capability on this device.
+   If the capability requires a device feature, check that the backend enabled it.
+   WATCH_LEAST accepts only Shader (1) and InputAttachment (40).
+   Subgroup capabilities require Vulkan 1.1 or later. */
 static void shader_capability(uint32_t capability)
 {
 	static struct { uint32_t capability; int feature; } const features[] = { { 2, F_GEOMETRY }, { 3, F_TESSELLATION },
@@ -288,8 +304,9 @@ static void shader_capability(uint32_t capability)
 		report("a shader reads its subgroup on an instance of Vulkan 1.0");
 }
 
-/* A buffer block with any member lacking a read-only mark requires the
-   vertex or fragment stage's storage-write feature. */
+/* Report a buffer block that a vertex or fragment shader may write while the device was opened without
+   that stage's storage-write feature. A block may be written if any member lacks a read-only mark.
+   NAME is the structure's result ID and MEMBERS its number of members. */
 static void shader_block(struct shader_read const *s, uint32_t name, uint32_t members)
 {
 	uint32_t block, member, k;
@@ -339,7 +356,7 @@ static void shader_instruction(struct shader_read *s, uint32_t const *word, uint
 		shader_mark(s, word);
 		break;
 	case OP_MEMBER_DECORATE:
-		if (word[3] == MARK_READ_ONLY && s->read_only_count < 32)
+		if (word[3] == MARK_READ_ONLY && s->read_only_count < sizeof(s->read_only) / sizeof(s->read_only[0]))
 		{
 			s->read_only[s->read_only_count][0] = word[1];
 			s->read_only[s->read_only_count++][1] = word[2];
@@ -353,7 +370,8 @@ static void shader_instruction(struct shader_read *s, uint32_t const *word, uint
 	}
 }
 
-/* WATCH_SHADERS: every shader as a file of its own in that folder */
+/* Save each original shader in a numbered .spv file in the folder named by WATCH_SHADERS.
+   This runs before half_shader can change the code sent to the driver. */
 static void shader_keep(const VkShaderModuleCreateInfo *i)
 {
 	static int number;
@@ -394,7 +412,7 @@ EXPORT VkResult vkCreateShaderModule(VkDevice d, const VkShaderModuleCreateInfo 
 	free(half);
 	if (r)
 		return r;
-	read.id_bound = count >= WORDS_HEAD && words[3] < RESULT_ID_LIMIT ? words[3] : 0;
+	read.id_bound = count >= WORDS_HEAD && words[ID_BOUND_WORD] < RESULT_ID_LIMIT ? words[ID_BOUND_WORD] : 0;
 	read.no_contraction_bits = calloc(read.id_bound / 32 + 1, sizeof(*read.no_contraction_bits));
 	pthread_mutex_lock(&watch_lock);
 	for (k = WORDS_HEAD; k < count; k += length)
@@ -404,11 +422,13 @@ EXPORT VkResult vkCreateShaderModule(VkDevice d, const VkShaderModuleCreateInfo 
 	}
 	if (count >= 2 && words[1] > SPIRV_VERSION_1_0 && asked_version < VK_API_VERSION_1_1)
 		report("a shader of a later SPIR-V than an instance of Vulkan 1.0 takes");
-	if (option_least && read.parts > 64)
+	if (option_least && read.parts > LEAST_STAGE_COMPONENTS)
 		report("more parts from one shader to the next than this card passes");
 	o = object_make(MODULE, *m);
-	o->words = bytes_hash(HASH_INITIAL, i->pCode, i->codeSize);
+	o->shader_hash = bytes_hash(HASH_INITIAL, i->pCode, i->codeSize);
 	o->bindings = read.bindings;
+	if (read.stage == STAGE_VERTEX)
+		o->vertex_outputs = read.parts;
 	pthread_mutex_unlock(&watch_lock);
 	free(read.no_contraction_bits);
 	return r;
@@ -429,11 +449,11 @@ EXPORT VkResult vkCreatePipelineLayout(VkDevice d, const VkPipelineLayoutCreateI
 	VkPushConstantRange const *pushed = i->pPushConstantRanges;
 	uint32_t k;
 	FAIL_IF_ASKED(vkCreatePipelineLayout);
-	if (i->setLayoutCount > (own_limits.maxBoundDescriptorSets ? own_limits.maxBoundDescriptorSets : 4))
+	if (i->setLayoutCount > (own_limits.maxBoundDescriptorSets ? own_limits.maxBoundDescriptorSets : LEAST_BOUND_SETS))
 		report("a pipeline layout of more sets than this card binds (%u)", i->setLayoutCount);
 	for (k = 0; k < i->pushConstantRangeCount; k++)
 		if (pushed[k].offset + pushed[k].size > (own_limits.maxPushConstantsSize ? own_limits.maxPushConstantsSize :
-			128))
+			LEAST_PUSH_CONSTANT_BYTES))
 			report("a pipeline layout of more bytes of push constants than this card takes (%u)",
 				pushed[k].offset + pushed[k].size);
 	return real_vkCreatePipelineLayout(d, i, a, l);
@@ -447,8 +467,9 @@ EXPORT void vkDestroyPipelineLayout(VkDevice d, VkPipelineLayout l, const void *
 EXPORT VkResult vkCreateDescriptorSetLayout(VkDevice d, const VkDescriptorSetLayoutCreateInfo *i, const void *a,
 	VkDescriptorSetLayout *l)
 {
-	/* what one stage reads of a set, by kind, against what the card allows a
-	   stage (the port's pipelines bind one set) */
+	/* Check the descriptors visible to each stage, by type, against what the card allows one stage.
+	   The port's pipelines use at most one set, so this counts all descriptors visible to the stage.
+	   Skip the check while the card's limits are unknown (own_limits is still zero). */
 	static VkFlags const stages[] = { VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT,
 		VK_SHADER_STAGE_COMPUTE_BIT };
 	uint32_t k, stage;
@@ -521,23 +542,29 @@ static void pipeline_compiled(VkResult r, double took)
 	pthread_mutex_unlock(&watch_lock);
 }
 
-/* the corners' buffers and what is read of them: 16 of each, a stride of 2048 and a place of 2047 on every card */
-static void check_pipeline_corners(const VkPipelineVertexInputStateCreateInfo *v)
+/* Check vertex input bindings and attributes against the card's limits.
+   Where a limit is missing, use the minimum every card supports. These are
+   16 bindings, 16 attributes, a stride of 2048 bytes and an offset of 2047 bytes. */
+static void check_pipeline_vertex_input(const VkPipelineVertexInputStateCreateInfo *v)
 {
-	uint32_t const buffers = own_limits.maxVertexInputBindings ? own_limits.maxVertexInputBindings : 16;
-	uint32_t const parts = own_limits.maxVertexInputAttributes ? own_limits.maxVertexInputAttributes : 16;
-	uint32_t const stride = own_limits.maxVertexInputBindingStride ? own_limits.maxVertexInputBindingStride : 2048;
-	uint32_t const place = own_limits.maxVertexInputAttributeOffset ? own_limits.maxVertexInputAttributeOffset : 2047;
-	int past = v->vertexBindingDescriptionCount > buffers || v->vertexAttributeDescriptionCount > parts;
+	uint32_t const bindings = own_limits.maxVertexInputBindings ? own_limits.maxVertexInputBindings :
+		LEAST_VERTEX_BINDINGS;
+	uint32_t const attributes = own_limits.maxVertexInputAttributes ? own_limits.maxVertexInputAttributes :
+		LEAST_VERTEX_ATTRIBUTES;
+	uint32_t const stride = own_limits.maxVertexInputBindingStride ? own_limits.maxVertexInputBindingStride :
+		LEAST_VERTEX_STRIDE;
+	uint32_t const offset = own_limits.maxVertexInputAttributeOffset ? own_limits.maxVertexInputAttributeOffset :
+		LEAST_ATTRIBUTE_OFFSET;
+	int past = v->vertexBindingDescriptionCount > bindings || v->vertexAttributeDescriptionCount > attributes;
 	uint32_t k;
 	for (k = 0; k < v->vertexBindingDescriptionCount && !past; k++)
-		past = v->pVertexBindingDescriptions[k].binding >= buffers || v->pVertexBindingDescriptions[k].stride > stride;
+		past = v->pVertexBindingDescriptions[k].binding >= bindings || v->pVertexBindingDescriptions[k].stride > stride;
 	for (k = 0; k < v->vertexAttributeDescriptionCount && !past; k++)
-		past = v->pVertexAttributeDescriptions[k].location >= parts ||
-			v->pVertexAttributeDescriptions[k].binding >= buffers || v->pVertexAttributeDescriptions[k].offset > place;
+		past = v->pVertexAttributeDescriptions[k].location >= attributes ||
+			v->pVertexAttributeDescriptions[k].binding >= bindings || v->pVertexAttributeDescriptions[k].offset > offset;
 	if (past)
 		report("a pipeline reads its corners past what this card takes (%u buffers of %u, %u parts of %u)",
-			v->vertexBindingDescriptionCount, buffers, v->vertexAttributeDescriptionCount, parts);
+			v->vertexBindingDescriptionCount, bindings, v->vertexAttributeDescriptionCount, attributes);
 }
 
 static void check_pipeline_raster(const VkPipelineRasterizationStateCreateInfo *z)
@@ -557,24 +584,25 @@ static void check_pipeline_raster(const VkPipelineRasterizationStateCreateInfo *
 static void check_pipeline_blend(const VkPipelineColorBlendStateCreateInfo *z, struct object const *pass)
 {
 	VkPipelineColorBlendAttachmentState const *b = z->pAttachments;
-	uint32_t const format = pass && pass->colour >= 0 ? pass->attachments[pass->colour].format : 0;
+	uint32_t const format = pass && pass->color_attachment >= 0 ? pass->attachments[pass->color_attachment].format : 0;
 	if (z->logicOpEnable)
 		check_feature(F_LOGIC, "a pipeline with a logic operation");
-	if ((z->flags & VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT) && !order_on)
-		report("a pipeline reads its target in the order drawn, an extension the device was not opened with");
 	if (z->attachmentCount && b->blendEnable)
 	{
-		if (b->srcColorBlendFactor >= 15 || b->dstColorBlendFactor >= 15 || b->srcAlphaBlendFactor >= 15 ||
-			b->dstAlphaBlendFactor >= 15)
-			check_feature(F_DUAL_BLEND, "a pipeline that blends with a second colour");
+		if (b->srcColorBlendFactor >= FIRST_DUAL_SOURCE_BLEND_FACTOR ||
+			b->dstColorBlendFactor >= FIRST_DUAL_SOURCE_BLEND_FACTOR ||
+			b->srcAlphaBlendFactor >= FIRST_DUAL_SOURCE_BLEND_FACTOR ||
+			b->dstAlphaBlendFactor >= FIRST_DUAL_SOURCE_BLEND_FACTOR)
+			check_feature(F_DUAL_BLEND, "a pipeline that blends with a second color");
 		if (format && !(format_uses(format, 0) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT))
 			report("a pipeline blends into a format this card does not blend (%u)", format);
 	}
-	if (pass && (int)z->attachmentCount != (pass->colour >= 0))
-		report("a pipeline's blend states are not as many as its pass's colour images");
+	if (pass && (int)z->attachmentCount != (pass->color_attachment >= 0))
+		report("a pipeline's blend states are not as many as its pass's color images");
 }
 
-/* Check the pipeline's resources, limits and enabled features.
+/* Check the resources, limits and enabled features of the first pipeline in the call.
+   The watch neither checks nor records any others.
    Return 0 only if a named render pass or shader module is gone. */
 static int check_pipeline(const VkGraphicsPipelineCreateInfo *i)
 {
@@ -585,7 +613,7 @@ static int check_pipeline(const VkGraphicsPipelineCreateInfo *i)
 	for (k = 0; k < i->stageCount; k++)
 		there &= check_there(MODULE, i->pStages[k].module, "a pipeline made");
 	if (i->pVertexInputState)
-		check_pipeline_corners(i->pVertexInputState);
+		check_pipeline_vertex_input(i->pVertexInputState);
 	if (i->pRasterizationState)
 		check_pipeline_raster(i->pRasterizationState);
 	if (i->pDepthStencilState &&
@@ -628,12 +656,30 @@ EXPORT VkResult vkCreateGraphicsPipelines(VkDevice d, VkPipelineCache c, uint32_
 		return r;
 	pthread_mutex_lock(&watch_lock);
 	o = object_make(PIPELINE, *p);
+	if (i->pVertexInputState && i->pVertexInputState->vertexAttributeDescriptionCount == 1)
+	{
+		VkPipelineVertexInputStateCreateInfo const *v = i->pVertexInputState;
+		VkVertexInputAttributeDescription const *a = v->pVertexAttributeDescriptions;
+		if (a->format == PORT_VK_NUMBER_FORMAT)
+		{
+			o->corner_numbers = 1;
+			if (a->binding || a->location || a->offset || v->vertexBindingDescriptionCount != 1 ||
+				v->pVertexBindingDescriptions->binding || v->pVertexBindingDescriptions->stride != sizeof(uint32_t) ||
+				v->pVertexBindingDescriptions->inputRate != VK_VERTEX_INPUT_RATE_VERTEX)
+				report("corner numbers must be one word per vertex at location zero");
+		}
+	}
 	for (k = 0; k < i->stageCount; k++)
 		if ((m = object_find(MODULE, i->pStages[k].module)))
+		{
 			o->bindings |= m->bindings;
+			if (m->vertex_outputs)
+				o->vertex_outputs = m->vertex_outputs;
+		}
 	depth = i->pDepthStencilState;
 	if (depth)
 		o->depth_or_stencil_test = depth->depthTestEnable || depth->stencilTestEnable;
+	pipeline_reads_record(o, i);
 	pthread_mutex_unlock(&watch_lock);
 	return r;
 }

@@ -1,6 +1,6 @@
 // Checks that a melee hit on a breakable surface passes the entire damage kind byte to the shatter code.
 
-#include "../../../src/unit_object_type.cpp"
+#include "../../../src/characters/unit_object_type.cpp"
 #include "check.h"
 #include "one_object.h"
 #include "damage_kinds.h"
@@ -21,7 +21,7 @@ short object_find_markers(long, long, s_object_marker *markers, short, bool)
 }
 void breakable_surface_try_shatter(long, long, s_damage_event *data, long)
 {
-	port_captured_kind = data->attack_category;
+	port_captured_kind = data->damage_kind;
 }
 
 static void port_test(void)
@@ -33,7 +33,7 @@ static void port_test(void)
 	hit.object_index = NONE;
 	for (int kind = 0; kind < 256; kind++)
 	{
-		*(byte *)&hit.damage_reporting_type = (byte)kind;
+		hit.damage_reporting_type = (byte)kind;
 		port_captured_kind = -1;
 		unit_apply_melee_damage(0, 0, &hit);
 		port_arrived(kind, port_captured_kind);

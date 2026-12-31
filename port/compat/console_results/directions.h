@@ -12,8 +12,9 @@ static unsigned long const port_aims[][5] =
 	{ 0xbf28fbfe, 0x3e25811d, 0x3f479668, 0xbf1aee68, 0x3e24c8e3 }
 };
 
-/* How far a caller that keeps its sines and cosines in floats is off without optimization, where each of them is rounded
-   before the product. */
+/* Allowed differences in float steps for x, y and z, one row for each row of port_aims. Pass this table to
+   port_check_directions for a function that keeps its sines and cosines in floats. Without optimization each of them
+   is rounded before the product. */
 static int const port_rounded_sines[][3] =
 {
 	{ PORT_UNOPTIMIZED(1), 0, 0 },
@@ -24,8 +25,10 @@ static int const port_rounded_sines[][3] =
 	{ PORT_UNOPTIMIZED(1), PORT_UNOPTIMIZED(1), 0 }
 };
 
-/* Checks each direction computed by direct against the console's, bit by bit but for what allowed has for its numbers.
-   direct reads yaw and pitch from given and writes all three direction components to out. */
+/* Check each direction computed by direct against the console's direction.
+   direct reads yaw and pitch from given and writes all three direction components to out.
+   Each row of allowed gives the maximum difference in float steps for x, y and z in the corresponding
+   row of port_aims. If allowed is null, every component must match bit for bit. */
 static void port_check_directions(void (*direct)(vector3f *out, real const *given), int const (*allowed)[3] = 0,
 	char const *what = "a direction from two angles")
 {

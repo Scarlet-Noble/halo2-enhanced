@@ -8,14 +8,16 @@ After link_game.py, it uses build/port/macos/stand_ins.txt to build the table of
                audio calls (sound/coreaudio_stand_in.c). Only the normal loader links the real audio frameworks."""
 
 import concurrent.futures
-import importlib.util
 import os
 import re
 import subprocess
 import sys
 from pathlib import Path
 
+sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "port"))
+from linker.common import load_file  # noqa: E402
 sys.path.insert(0, str(ROOT / "port/macos"))
 from lowest_system import LOWEST_SYSTEM  # noqa: E402
 LLVM = "/opt/homebrew/opt/llvm@22/bin/"
@@ -34,9 +36,7 @@ HOST_DEFINITIONS = "TDS"
 
 def port_files():
     """Select the shared C files that run in the Mac loader."""
-    spec = importlib.util.spec_from_file_location("port_link", ROOT / "port/link.py")
-    link = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(link)
+    link = load_file(ROOT / "port/link.py", "port_link")
     return [str(f) for f in link.port_link_files() if str(f).endswith(".c") and not LEFT_OUT.search(str(f))]
 
 
@@ -122,12 +122,12 @@ def compile_sources(out, obj, base, plugin, silent):
         run(base + ["-dynamiclib", "port/macos/sound/coreaudio_stand_in.c", "-o", stand_in])
         output, audio = ['-DPORT_COREAUDIO_STAND_IN="%s"' % stand_in], []
     jobs.append(("port/macos/sound/coreaudio.c", "coreaudio.o", base + output))
-    objects, many = [], set()
+    objects, possible_stack_calls = [], set()
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
         for path, names in pool.map(compile_one, jobs):
             objects.append(path)
-            many.update(names)
-    return objects, audio, many
+            possible_stack_calls.update(names)
+    return objects, audio, possible_stack_calls
 
 
 def resolve_names(objects, stand_ins):
@@ -168,6 +168,8 @@ def link_loader(loader, base, objects, audio):
     """Link the loader or report the unresolved names in linker order."""
     # The game side of waits_game.cpp stays off until the host can call it in the image.
     command = base + objects + ["-Wl,-U,_port_host_fopen", "-Wl,-U,_port_startup_values_missing",
+                                # (the game's menus are in the image; the window keeps its play keys without them)
+                                "-Wl,-U,_port_window_menu_screen",
                                 "-Wl,-U,_sound_game_update_waiting", "-framework", "CoreFoundation",
                                 *audio, "-o", loader]
     done = subprocess.run([str(c) for c in command], capture_output=True, text=True)
@@ -190,7 +192,7 @@ def main():
     stand_ins = (out / "stand_ins.txt").read_text().split()
     requested = set(stand_ins)
     write_image_variables(out, requested)
-    objects, audio, many = compile_sources(out, obj, base, plugin, silent)
+    objects, audio, possible_stack_calls = compile_sources(out, obj, base, plugin, silent)
     table = resolve_names(objects, stand_ins)
     objects.append(build_host_table(obj, base, table))
     link_loader(out / ("loader-silent" if silent else "loader"), base, objects, audio)
@@ -199,7 +201,8 @@ def main():
     (out / "lacking.txt").write_text("\n".join(lacking) + "\n")
     handed = {raw.lstrip("_") for _, raw in table}
     print("%d Mac functions handed to the image, %d names still lacking" % (len(table), len(lacking)))
-    print("with more than eight arguments:", " ".join(sorted(n for n in many if n.lstrip("\1_") in handed)) or "none")
+    reported = sorted(n for n in possible_stack_calls if n.lstrip("\1_") in handed)
+    print("with more than eight arguments:", " ".join(reported) or "none")
 
 
 if __name__ == "__main__":

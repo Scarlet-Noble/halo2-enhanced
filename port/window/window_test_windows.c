@@ -25,8 +25,9 @@
    after ten minutes so nothing outside has to stop it. Another writes "MOMENT display
    <when>" each time the display stops reading a size, as it does under Wine for a
    moment while another program of the prefix starts (docs/desktops.md, "Full screen and
-   the display's size"): wine_test.py runs a mode that failed again, three times in all
-   at the most, only when it had such a moment. */
+   the display's size"). The close test also reports a MOMENT if the pointer's room
+   was held and reads empty at exit. wine_test.py runs a failed mode again only
+   when it reports a MOMENT, up to three runs in all. */
 
 #ifdef _WIN32
 
@@ -39,7 +40,7 @@
 #include <time.h>
 
 #include "window.h"
-#include "window_backend.h" /* port_window_system_stand_in */
+#include "window_system.h" /* Windows messages and display metrics */
 #include "../runtime/host_input.h"
 
 #define TEST_SYSTEM_CALL __attribute__((stdcall))
@@ -67,34 +68,49 @@ static void test_check(const char *part, const char *what, int passed)
 	test_line(passed ? "PASS" : "FAIL", part, what);
 }
 
-/* The host's steady clock, by which the window counts its answers, titles and pauses, as the
-   port's objects ask for it: the link puts this in front of it (wine_test.py). After
-   test_clock_stop it stands still, and only test_sleep moves it, in no time of the PC's. A
-   part that has no other thread to wait for is then exact on a busy PC */
+/* Give the window a clock the test can control for timing answers,
+   titles and pauses. The linker routes the port's clock requests
+   through this wrapper (wine_test.py). It uses the host clock until
+   test_clock_stop freezes CLOCK_MONOTONIC. Other clocks still run.
+   Only test_sleep advances the frozen clock, without making the PC
+   wait. This gives exact timing on a busy PC when the test need not
+   wait for another thread. */
 int __real_port_host_clock_gettime(clockid_t clock, struct timespec *now);
 int __wrap_port_host_clock_gettime(clockid_t clock, struct timespec *now);
 static struct timespec test_clock_at;
+static unsigned test_elapsed_ms;
 static int test_clock_stopped;
 
 int __wrap_port_host_clock_gettime(clockid_t clock, struct timespec *now)
 {
-	if (!test_clock_stopped || clock != CLOCK_MONOTONIC)
+	if (clock != CLOCK_MONOTONIC)
 		return __real_port_host_clock_gettime(clock, now);
-	*now = test_clock_at;
+	if (__atomic_load_n(&test_clock_stopped, __ATOMIC_ACQUIRE))
+		*now = test_clock_at;
+	else if (__real_port_host_clock_gettime(clock, now))
+		return -1;
+	unsigned elapsed = __atomic_load_n(&test_elapsed_ms, __ATOMIC_RELAXED);
+	now->tv_nsec += (long)(elapsed % 1000) * 1000000L;
+	now->tv_sec += elapsed / 1000 + now->tv_nsec / 1000000000L;
+	now->tv_nsec %= 1000000000L;
 	return 0;
 }
 
 static void test_clock_stop(void)
 {
 	__real_port_host_clock_gettime(CLOCK_MONOTONIC, &test_clock_at);
-	test_clock_stopped = 1;
+	__atomic_store_n(&test_clock_stopped, 1, __ATOMIC_RELEASE);
 }
 
+static void test_advance(unsigned milliseconds)
+{
+	__atomic_add_fetch(&test_elapsed_ms, milliseconds, __ATOMIC_RELAXED);
+}
+
+/* Read the same clock as the window, including when test_clock_stop freezes it. */
 static double test_now(void)
 {
-	struct timespec now;
-	clock_gettime(CLOCK_MONOTONIC, &now);
-	return (double)now.tv_sec + (double)now.tv_nsec * 1e-9;
+	return port_window_clock();
 }
 
 static void test_sleep_by_the_pc(unsigned milliseconds)
@@ -107,12 +123,8 @@ static void test_sleep_by_the_pc(unsigned milliseconds)
 
 static void test_sleep(unsigned milliseconds)
 {
-	if (test_clock_stopped)
-	{
-		test_clock_at.tv_nsec += (long)(milliseconds % 1000) * 1000000L;
-		test_clock_at.tv_sec += milliseconds / 1000 + test_clock_at.tv_nsec / 1000000000L;
-		test_clock_at.tv_nsec %= 1000000000L;
-	}
+	if (__atomic_load_n(&test_clock_stopped, __ATOMIC_ACQUIRE))
+		test_advance(milliseconds);
 	else
 		test_sleep_by_the_pc(milliseconds);
 }
@@ -157,8 +169,9 @@ void PORT_HOST_CALL port_gamepad_connect(int port)
 		test_pad.plugged |= 1u << port;
 }
 
-/* the scripted gamepad's port, as the runtime's call: the first while
-   HALO2_PORT_GAMEPAD_SCRIPT names a file that opens, else -1 */
+/* The scripted gamepad's port, as the runtime reports it before the
+   script starts. Return 0 if the file named by HALO2_PORT_GAMEPAD_SCRIPT
+   opens, else -1. */
 int PORT_HOST_CALL port_gamepad_script_port(void)
 {
 	const char *path = getenv("HALO2_PORT_GAMEPAD_SCRIPT");
@@ -169,7 +182,8 @@ int PORT_HOST_CALL port_gamepad_script_port(void)
 	return 0;
 }
 
-/* the lowest free port, as the runtime's claim */
+/* Claim the lowest port with nothing plugged in. This stand-in ignores
+   script reservations and does not borrow a keyboard port. */
 int PORT_HOST_CALL port_gamepad_claim(void)
 {
 	int port;
@@ -253,7 +267,7 @@ static int nothing_held(void)
 
 /* ---- the system's calls the test makes itself ---- */
 
-enum { TEST_MONITOR_NEAREST = 2, TEST_DISPLAY_WIDTH = 0, TEST_DISPLAY_HEIGHT = 1 };
+enum { TEST_MONITOR_NEAREST = 2 };
 
 struct test_rect
 {
@@ -358,25 +372,32 @@ static void *find_test_window(void)
    +own modes run it as a player has it, and once the window is found wait at each frame and read
    until that thread has handled all that the queue holds, so that no check
    hangs on which of the two threads was quicker. PORT_WINDOW_TEST_SETTLE=1
-   asks for it (wine_test.py). */
-#define MESSAGE_TIMER 0x113
+   asks for it (wine_test.py).
+
+   settle posts MESSAGE_SETTLE at the end of the message queue.
+   settling_wait stands in for GetMessageA. It takes that message off the queue
+   and answers settle once the queue is empty. */
 #define MESSAGE_SETTLE 0x7ffd
 static int settles;
 static unsigned long settles_asked, settles_done;
 static pthread_mutex_t settle_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t settle_told = PTHREAD_COND_INITIALIZER;
+static int stamp_input;
 static void pc_stamp(struct test_message *message);
+static int TEST_SYSTEM_CALL pc_peek(struct test_message *message, void *window, uint32_t first, uint32_t last,
+	uint32_t remove);
 
-/* the call by which that thread waits for its next message. A repaint
-   can follow the posted messages, so the queue is settled when
-   nothing is found behind the test's own message */
+/* Wait for the window thread's next message. Consume each MESSAGE_SETTLE
+   request here and return the system's result for other messages, a
+   quit request or an error. A repaint can follow the posted messages.
+   Acknowledge the numbered request only when the queue is empty. */
 static int TEST_SYSTEM_CALL settling_wait(struct test_message *message, void *window, uint32_t first, uint32_t last)
 {
 	static unsigned long asked;
 	for (;;)
 	{
 		int got;
-		if (asked && !system_peek(message, NULL, 0, 0, 0))
+		if (asked && !system_peek(message, NULL, 0, 0, PORT_SYSTEM_LEAVE))
 		{
 			pthread_mutex_lock(&settle_lock);
 			settles_done = asked;
@@ -405,7 +426,7 @@ static void settle(void)
 		return;
 	clock_gettime(CLOCK_REALTIME, &until);
 	until.tv_sec += 60;
-	system_post(test_window, MESSAGE_TIMER, 1, 0); /* the window's timer, at which its thread looks after it */
+	system_post(test_window, PORT_SYSTEM_TIMER, 1, 0); /* the window's timer, at which its thread looks after it */
 	system_post(test_window, MESSAGE_SETTLE, ++settles_asked, 0);
 	pthread_mutex_lock(&settle_lock);
 	while (settles_done < settles_asked && !late)
@@ -440,8 +461,8 @@ static int display_rect(struct test_rect *rect)
 	if (system_window_rect(system_desktop(), rect) && rect->right > rect->left && rect->bottom > rect->top)
 		return 1;
 	rect->left = rect->top = 0;
-	rect->right = system_metric(TEST_DISPLAY_WIDTH);
-	rect->bottom = system_metric(TEST_DISPLAY_HEIGHT);
+	rect->right = system_metric(PORT_SYSTEM_DISPLAY_WIDTH);
+	rect->bottom = system_metric(PORT_SYSTEM_DISPLAY_HEIGHT);
 	return rect->right > 0 && rect->bottom > 0;
 }
 
@@ -450,35 +471,66 @@ static int same_rect(const struct test_rect *a, const struct test_rect *b)
 	return a->left == b->left && a->top == b->top && a->right == b->right && a->bottom == b->bottom;
 }
 
-/* the messages the backend reads (window_system.h names them the same way) */
+/* The two Windows messages the test sends that window_system.h does not name. */
+enum { MESSAGE_CANCEL_MODE = 0x1f, MESSAGE_APPLICATION = 0x400 };
+
+/* Keeps the command in the first parameter of PORT_SYSTEM_COMMAND and drops the low
+   four bits. For mouse commands the low four bits give the click location. */
+#define TEST_COMMAND_MASK 0xfff0u
+
+/* Windows identifies a key by its virtual key and its physical position
+   by a scan code. A letter such as W is its own virtual key.
+   The layout determines the characters on the OEM keys. Here OEM_5
+   sends yen, OEM_102 is next to left Shift and ABNT_C1 is the Brazilian
+   slash key next to right Shift. PACKET carries a character as input. */
 enum
 {
-	MESSAGE_CLOSE = 0x10, MESSAGE_CANCEL_MODE = 0x1f, MESSAGE_DISPLAY_CHANGE = 0x7e, MESSAGE_RAW_INPUT = 0xff,
-	MESSAGE_COMMAND = 0x112, MESSAGE_MOVE_BEGINS = 0x231, MESSAGE_MOVE_ENDS = 0x232, MESSAGE_DENSITY_CHANGE = 0x2e0,
-	MESSAGE_APPLICATION = 0x400, MESSAGE_KEY_DOWN = 0x100, MESSAGE_KEY_UP = 0x101, MESSAGE_LEFT_DOWN = 0x201,
-	MESSAGE_LEFT_UP = 0x202, MESSAGE_RIGHT_DOWN = 0x204, MESSAGE_RIGHT_UP = 0x205, MESSAGE_MIDDLE_DOWN = 0x207,
-	MESSAGE_MIDDLE_UP = 0x208, MESSAGE_WHEEL = 0x20a, MESSAGE_ALT_KEY_DOWN = 0x104, MESSAGE_ALT_KEY_UP = 0x105
+	TEST_VIRTUAL_MOUSE_LEFT = 0x01, TEST_VIRTUAL_ENTER = 0x0d, TEST_VIRTUAL_SHIFT = 0x10,
+	TEST_VIRTUAL_CONTROL = 0x11, TEST_VIRTUAL_ALT = 0x12, TEST_VIRTUAL_PAUSE = 0x13,
+	TEST_VIRTUAL_ESCAPE = 0x1b, TEST_VIRTUAL_UP = 0x26, TEST_VIRTUAL_F13 = 0x7c, TEST_VIRTUAL_F24 = 0x87,
+	TEST_VIRTUAL_NUM_LOCK = 0x90, TEST_VIRTUAL_LEFT_SHIFT = 0xa0, TEST_VIRTUAL_RIGHT_SHIFT = 0xa1,
+	TEST_VIRTUAL_ABNT_C1 = 0xc1, TEST_VIRTUAL_OEM_5 = 0xdc, TEST_VIRTUAL_OEM_102 = 0xe2, TEST_VIRTUAL_PACKET = 0xe7
 };
 
-/* keys by their scan codes (set 1), as the key messages carry them */
+/* Set 1 scan codes with the extended key flag in bit 8. */
 enum
 {
 	SCAN_ESCAPE = 0x01, SCAN_1 = 0x02, SCAN_TAB = 0x0f, SCAN_Q = 0x10, SCAN_W = 0x11, SCAN_E = 0x12,
 	SCAN_LEFT_CONTROL = 0x1d, SCAN_V = 0x2f, SCAN_A = 0x1e, SCAN_S = 0x1f, SCAN_D = 0x20, SCAN_F = 0x21, SCAN_G = 0x22,
-	SCAN_SPACE = 0x39, SCAN_ENTER = 0x1c, SCAN_ALT = 0x38, SCAN_F11 = 0x57, SCAN_UP = 0x148, SCAN_LEFT = 0x14b, SCAN_RIGHT = 0x14d, SCAN_DOWN = 0x150, /* 0x100: extended */
-	SCAN_I = 0x17, SCAN_L = 0x26, SCAN_LEFT_SHIFT = 0x2a, SCAN_RIGHT_SHIFT = 0x36
+	SCAN_SPACE = 0x39, SCAN_ENTER = 0x1c, SCAN_ALT = 0x38, SCAN_F11 = 0x57,
+	SCAN_UP = 0x148, SCAN_LEFT = 0x14b, SCAN_RIGHT = 0x14d, SCAN_DOWN = 0x150,
+	SCAN_I = 0x17, SCAN_L = 0x26, SCAN_LEFT_SHIFT = 0x2a, SCAN_RIGHT_SHIFT = 0x36,
+	SCAN_RIGHT_ALT = 0x138, SCAN_PAUSE = 0x45, SCAN_NUM_LOCK = 0x145, SCAN_OEM_102 = 0x56,
+	SCAN_INTERNATIONAL_1 = 0x73, SCAN_YEN = 0x7d, SCAN_F13 = 0x64, SCAN_F24 = 0x76
 };
 
+/* Pack one keystroke into the second message parameter. The scan code
+   and extended flag occupy bits 16 through 24. A release also reports
+   that the key was down. */
+static intptr_t key_message_bits(int scan, int down, int repeat, int alt)
+{
+	const unsigned context = 1u << 29, was_down = 1u << 30, released = 1u << 31;
+	unsigned bits = 1u | ((unsigned)scan & 0x1ff) << 16;
+	if (alt)
+		bits |= context;
+	if (repeat || !down)
+		bits |= was_down;
+	if (!down)
+		bits |= released;
+	return (intptr_t)bits;
+}
+
+/* Post an ordinary key message with the supplied virtual key and scan code. */
+static void post_key_message(unsigned virtual_key, int scan, int down, int repeat)
+{
+	system_post(test_window, down ? PORT_SYSTEM_KEY_DOWN : PORT_SYSTEM_KEY_UP, virtual_key,
+		key_message_bits(scan, down, repeat, 0));
+}
+
+/* Leave out the virtual key to test the binding by position alone. */
 static void post_key(int scan, int down, int repeat)
 {
-	intptr_t lparam = 1 | (intptr_t)(scan & 0xff) << 16;
-	if (scan & 0x100)
-		lparam |= (intptr_t)1 << 24;
-	if (repeat)
-		lparam |= (intptr_t)1 << 30;
-	if (!down)
-		lparam |= (intptr_t)(3u << 30);
-	system_post(test_window, down ? MESSAGE_KEY_DOWN : MESSAGE_KEY_UP, 0, lparam);
+	post_key_message(0, scan, down, repeat);
 }
 
 /* Post a complete key press without an intervening frame or gamepad read. */
@@ -493,10 +545,16 @@ static void post_key_tap(int scan)
    procedure reads */
 static void post_alt_key(int scan, unsigned virtual_key, int down)
 {
-	intptr_t lparam = 1 | (intptr_t)(scan & 0xff) << 16 | (intptr_t)1 << 29;
-	if (!down)
-		lparam |= (intptr_t)(3u << 30);
-	system_post(test_window, down ? MESSAGE_ALT_KEY_DOWN : MESSAGE_ALT_KEY_UP, virtual_key, lparam);
+	system_post(test_window, down ? PORT_SYSTEM_ALT_KEY_DOWN : PORT_SYSTEM_ALT_KEY_UP, virtual_key,
+		key_message_bits(scan & 0xff, down, 0, 1));
+}
+
+#define TEST_WHEEL_NOTCH 120
+
+/* Post a signed wheel movement in the high word of the first parameter. */
+static void post_wheel(int amount)
+{
+	system_post(test_window, PORT_SYSTEM_WHEEL, (uintptr_t)(uint16_t)amount << 16, 0);
 }
 
 /* ---- the modes ---- */
@@ -509,31 +567,35 @@ static void post_alt_key(int scan, unsigned virtual_key, int down)
 #include "window_test_windows_held.h"
 #include "window_test_windows_counts.h"
 
-/* the moments the display reads no size: every 5 ms the desktop window's
-   rectangle and the screen's metrics are read, and a line is written when
-   one of them stops giving a size, gives none at the first reading (a
-   program that began in such a moment, and may end in it; Wine's ordinary
-   desktop without a display, the no-display mode, says so too), or gives
-   its first size after starting without one. At most 50 lines */
+/* Write a MOMENT line each time the display stops giving a size. This runs on
+   a thread of its own. Every 5 ms it reads the desktop window's rectangle and
+   the screen's metrics. The display has a size while all of them give one.
+   No size at the first reading has a line too: the program began in such a
+   moment, and may end in it. Wine's ordinary desktop without a display, the
+   no-display mode, says so too. The first size after such a start also has
+   a line. At most 50 lines. */
 static void *test_moments(void *unused)
 {
 	uint32_t began = system_ticks();
-	int had = 0, reads = 1, lines = 0, first = 1;
+	/* Treat an initial missing size as a loss. Only the first recovery
+	   after starting without a size needs a line of its own. */
+	int ever_had_size = 0, last_had_size = 1, first = 1;
+	int lines = 0;
 	while (lines < 50)
 	{
 		struct test_rect rect = {0, 0, 0, 0};
 		char text[100];
-		int now = system_window_rect(system_desktop(), &rect) && rect.right > rect.left && rect.bottom > rect.top &&
-			system_metric(TEST_DISPLAY_WIDTH) > 0 && system_metric(TEST_DISPLAY_HEIGHT) > 0;
-		if ((had && reads && !now) || (!had && now && !first) || (first && !now))
+		int has_size = system_window_rect(system_desktop(), &rect) && rect.right > rect.left && rect.bottom > rect.top &&
+			system_metric(PORT_SYSTEM_DISPLAY_WIDTH) > 0 && system_metric(PORT_SYSTEM_DISPLAY_HEIGHT) > 0;
+		if ((last_had_size && !has_size) || (!last_had_size && !ever_had_size && has_size))
 		{
 			snprintf(text, sizeof(text), "%lu ms: the display read no size%s", (unsigned long)(system_ticks() - began),
-				now ? " until then" : first ? " from the start" : "");
+				has_size ? " until then" : first ? " from the start" : "");
 			test_line("MOMENT", "display", text);
 			lines++;
 		}
-		had |= now;
-		reads = now;
+		ever_had_size |= has_size;
+		last_had_size = has_size;
 		first = 0;
 		test_sleep_by_the_pc(5);
 	}
@@ -546,7 +608,7 @@ static const struct
 	const char *name;
 	void (*run)(void);
 } test_modes[] = {
-	{"frames", mode_frames}, {"input", mode_input}, {"resize", mode_resize}, {"wide", mode_wide},
+	{"frames", mode_frames}, {"input", mode_input}, {"resize", mode_resize}, {"wide", mode_wide}, {"stretch", mode_stretch},
 	{"scale-auto", mode_scale_auto}, {"fullscreen-display", mode_fullscreen_display}, {"display", mode_display},
 	{"close-stuck", mode_close_stuck}, {"answer", mode_answer}, {"no-display", mode_no_display},
 	{"script", mode_script}, {"display-fail", mode_display_fail}, {"display-none", mode_display_none},
@@ -554,7 +616,16 @@ static const struct
 	{"changes", mode_changes}, {"pc", mode_pc}, {"pc-old", mode_pc_old}, {"pc-refused", mode_pc_refused},
 	{"session-end", mode_session_end}};
 
-/* a mode by its name, and the word after it, or NULL: 1, or 0 when there is none of that name */
+/* Half the stick travel beyond the dead zone, as in test_tools.py, walk_value(0.5). */
+#define TEST_HALF_WALK_STICK "20883"
+
+/* Run the named test with its optional argument, or NULL if absent.
+   Return 1 if the name is recognized, even if a check fails.
+   Return 0 if no test has that name.
+   With any word, close closes the window while its title bar is held, and held
+   uses a stand-in for a PC's move loop instead of Wine's own loop. For
+   text-window the word says how the text window comes to the front. For walk it
+   is the stick's value while the walk key is down. */
 static int run_mode(const char *mode, const char *word)
 {
 	size_t i;
@@ -571,7 +642,7 @@ static int run_mode(const char *mode, const char *word)
 	else if (strcmp(mode, "held") == 0)
 		mode_held(word != NULL);
 	else if (strcmp(mode, "walk") == 0)
-		mode_walk(word ? word : "20883");
+		mode_walk(word ? word : TEST_HALF_WALK_STICK);
 	else
 		return 0;
 	return 1;
@@ -608,7 +679,7 @@ int main(int argc, char **argv)
 	{
 		int waited;
 		for (waited = 0; waited < 1000 &&
-			!(system_metric(TEST_DISPLAY_WIDTH) > 0 && system_metric(TEST_DISPLAY_HEIGHT) > 0); waited += 5)
+			!(system_metric(PORT_SYSTEM_DISPLAY_WIDTH) > 0 && system_metric(PORT_SYSTEM_DISPLAY_HEIGHT) > 0); waited += 5)
 			test_sleep(5);
 		test_sleep(50);
 	}

@@ -7,14 +7,18 @@ LEVEL_START_AFTER = 12.0
 
 
 def game_groups(paths):
-    """The scripts among PATHS that play together, a list for each group: those whose --online-loopback names the same
-    bases, the n-th script of each base in one group (two pairs on one pair of tags run one after the other). A script
-    with no base is a group of its own."""
+    """Group the scripts in PATHS that play together. Return one list per group.
+    Each script lists its own network port base first in --online-loopback, then the other copies' bases.
+    Count scripts separately for each first base. Group scripts with the same count and the same set of bases.
+    This lets two pairs of scripts reuse the same pair of tags in successive games.
+    A script with no base forms its own group."""
     groups, seen = {}, {}
     for path in paths:
-        bases = script_settings(path)[0].get("--online-loopback", [""])[-1].split(",")
+        # Group by spelling. An empty value stands alone here, but bases_of must reject it as a port number.
+        loopback = script_settings(path)[0].get("--online-loopback", [""])[-1]
         key = (path,)
-        if bases != [""]:
+        if loopback:
+            bases = loopback.split(",")
             nth = seen[bases[0]] = seen.get(bases[0], 0) + 1
             key = (nth,) + tuple(sorted(bases))
         groups.setdefault(key, []).append(path)
@@ -40,6 +44,7 @@ def last_join(script, group_start):
 
 def group_clocks(scripts):
     """Return (level start, {line: second}) for each copy on a clock starting at the group's first level.
+    If no copy has a timed lobby start press outside its level offsets, return (0.0, {}) for each copy.
     Each script supplies steps from read_steps and offsets from level_offsets. Before the level mark,
     subtract the group's start from script time. After the mark, count from this copy's own level start,
     which can be later if it joined after the first press of A on the lobby's start entry."""
@@ -50,10 +55,11 @@ def group_clocks(scripts):
     group_start = min(before) + LEVEL_START_AFTER
     starts = sorted(x["offsets"][s["line"]] + LEVEL_START_AFTER for x in scripts for s in x["steps"]
                     if starts_game(s) and s["line"] in x["offsets"])
-    clocks, ends = [None for _ in scripts], []      # ENDS: where a copy leaves a game's statistics
+    clocks, ends = [None for _ in scripts], []      # ENDS holds timed statistics presses from copies processed so far
     joined = [last_join(script, group_start) for script in scripts]
     late = [at is not None and at > -LEVEL_START_AFTER for at in joined]
-    # (first the copies that are in from the first game on, by whose ends the later ones' levels are known)
+    # (On this clock the first A on the start entry is at -LEVEL_START_AFTER, so a copy that joins after it is late. The
+    # copies that are in from the first game on come first: by their ends the later ones' levels are known.)
     for i in sorted(range(len(scripts)), key=lambda i: late[i]):
         steps, offsets, level = scripts[i]["steps"], scripts[i]["offsets"], 0.0
         if late[i]:

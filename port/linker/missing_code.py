@@ -6,14 +6,18 @@ from pathlib import Path
 
 from .fault_report import FAULT_REGISTERS
 from .missing_globals import GLOBAL_ALIGN
-from .names import decorated_c_name, split_signature
+from .names import CC_RE, decorated_c_name, nonstatic_member, split_signature
 from .objects import STACK_NOTE
 from .run_endings import FAULT_SIGNALS, FRAME_LINKS, FRAME_SPAN, STACK_WORDS, STOP_EXIT, TIME_SIGNAL
 from .source_index import split_top
 
 
 def registers_text():
-    """(code, data) of the handler's registers line: each of FAULT_REGISTERS from the interrupted context, in hex."""
+    """Return (code, data) for the fault handler's line of register values in hex.
+    The context pointer is the handler's third argument, at 12(%esp) after the return address,
+    signal number and signal information pointer. Each FAULT_REGISTERS offset selects a register
+    in that context. port_link_hex8 takes the low four bits first, so it writes backward from
+    the last of eight digits, seven bytes past the label."""
     code, data = [], ['port_link_regs:\n\t.ascii\t"port link: registers %s 0x"\n' % FAULT_REGISTERS[0][0]]
     for i, (reg, off) in enumerate(FAULT_REGISTERS):
         code.append("\tmovl\t12(%%esp), %%eax\n\tmovl\t%d(%%eax), %%eax\n"
@@ -36,7 +40,8 @@ INSTALL_ONE = """	movl	$174, %%eax
 
 
 def asm_string(s):
-    """Text for an assembler's or C's string."""
+    """Escape backslashes and double quotes for an assembly or C string.
+    The caller supplies the surrounding quotes."""
     return s.replace("\\", "\\\\").replace('"', '\\"')
 
 
@@ -46,7 +51,9 @@ def standins_text(functions, through=False, globals_=(), names=None, words=STACK
     globals_ contains (mangled name, bytes).
 
     A missing function reports the call and stops the program. With --run-through, a function with
-    a known pop count reports only its first call and returns zero on every call.
+    a known pop count reports its first call and clears EAX and EDX on every return.
+    Concurrent calls can report it more than once.
+    It also returns floating-point zero when the name identifies a floating-point result.
     names maps mangled names to assembly labels. Messages keep the original names.
     words sets the number of stack words in a fault report."""
     names = names or {}
@@ -102,7 +109,7 @@ def callee_pops(mangled, demangled, ms_names, cdecl_default):
     head, params, const = sig
     conv = (re.findall(r"\b__(\w+call)\b", head) or ["cdecl"])[-1]
     ret = re.sub(r"^\s*(?:(?:public|private|protected):\s*)?(?:(?:virtual|static)\s+)?", "", head)
-    ret = re.split(r"\s+__\w+call\b", ret)[0].strip()
+    ret = CC_RE.split(ret, maxsplit=1)[0].strip()
     float_result = ret in ("float", "double", "long double")
     if re.match(r"(struct|union|class)\s", ret) and "*" not in ret and "&" not in ret:
         return None, False                  # a result by value: its size decides how it returns
@@ -115,17 +122,18 @@ def callee_pops(mangled, demangled, ms_names, cdecl_default):
         a = a.strip()
         if "*" in a or "&" in a:
             sizes.append((4, False))
-        elif re.sub(r"\bconst\b|\bvolatile\b", "", a).strip() in ARG4_TYPES or a.startswith("enum "):
-            sizes.append((4, re.sub(r"\bconst\b", "", a).strip() == "float"))
-        elif re.sub(r"\bconst\b", "", a).strip() in ARG8_TYPES:
+            continue
+        without_const = re.sub(r"\bconst\b", "", a).strip()
+        # Only the four-byte type test also ignores volatile.
+        if re.sub(r"\bvolatile\b", "", without_const).strip() in ARG4_TYPES or a.startswith("enum "):
+            sizes.append((4, without_const == "float"))
+        elif without_const in ARG8_TYPES:
             sizes.append((8, True))
         else:
             return None, float_result       # the name gives no usable argument size
 
     # __thiscall passes the object in ECX. Count it as the first argument for __stdcall and __fastcall.
-    member = bool(re.match(r"\s*(public|private|protected):", head)) and \
-        not re.search(r"\bstatic\b", head)
-    if member and conv in ("stdcall", "fastcall"):
+    if nonstatic_member(head) and conv in ("stdcall", "fastcall"):
         sizes.insert(0, (4, False))
     if conv == "fastcall":
         regs, total = 0, 0

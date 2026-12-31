@@ -12,9 +12,12 @@ system and desktop you have, and whether you log in to Wayland or X11.
      was, and start play.sh as the page says.)
      Seen:
 
-  2. The copy of your disc. Choose the disc's image. A window shows how far
-     the copy is, and then the game starts by itself. At the next start
-     nothing is asked.
+  2. The image of your disc. Choose it. A window asks whether to play from it
+     or to copy its files. Take the first: the game starts at once. At the next
+     start nothing is asked. Then move the image into another folder and start
+     again: a window says that it is gone and asks for it. Choose it there, and
+     take the copy this time: a window shows how far it is, and then the game
+     starts by itself.
      Seen:
 
   3. What is missing. Run check-pc.sh. If it ends with a command to install
@@ -28,7 +31,7 @@ system and desktop you have, and whether you log in to Wayland or X11.
      flickers, is black or is missing.
      Seen:
 
-  5. The window. Drag its borders, maximise it, press F11 for full screen and
+  5. The window. Drag its borders, maximize it, press F11 for full screen and
      F11 again, and go to another program and back with Alt+Tab. The picture
      keeps its shape, and the window comes back with the size it had.
      Seen:
@@ -36,9 +39,9 @@ system and desktop you have, and whether you log in to Wayland or X11.
   6. The mouse. While the window has the focus the mouse turns the view and
      never leaves the window. Alt+Tab frees it for another program, and it
      turns the view again when you come back.
-     In settings.txt, beside your saves, take the # away in front of
-     HALO2_PORT_WINDOW_MOUSE, write 2 behind the = and start again: the same
-     movement turns twice as far.
+     In settings.txt beside your saves, remove the # before
+     HALO2_PORT_WINDOW_MOUSE and set the value after = to 2. Save the file
+     and restart the game. The same movement should turn the view twice as far.
      Seen:
 
   7. The keyboard. With a layout that is not the American one, the keys go by

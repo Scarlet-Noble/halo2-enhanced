@@ -1,7 +1,10 @@
-/* Listener commits, a frame pump and a simultaneous start of two channels. */
+/* Tests when listener settings take effect and when DirectSoundDoWork reports
+   completed packets. Two streams start together while a third stays paused. */
 #include "checks.h"
 
-extern "C" DWORD g_dwDirectSoundDeltaPanicCount;
+/* Counts resets of the console's sound processor (device.c). The port has none, so it stays 0.
+   If it changed, the game would load its effects again. */
+extern "C" DWORD g_sound_processor_restart_count;
 
 int main()
 {
@@ -22,6 +25,8 @@ int main()
     sound->CommitDeferredSettings();
     CHECK(IDirectSound_CommitDeferredSettings, listener->distance == 2 && listener->doppler == 1);
 
+    /* One byte is one frame and lasts 1 ms, so each packet lasts 100 ms. The clock runs on between
+       the packets. The two streams must still start together, at IDirectSound_SynchPlayback. */
     WAVEFORMATEX wave = {WAVE_FORMAT_PCM, 1, 1000, 1000, 1, 8, 0};
     LPDIRECTSOUNDSTREAM streams[3];
     BYTE samples[100] = {};
@@ -34,7 +39,7 @@ int main()
         test_advance(40);
     }
     DirectSoundDoWork();
-    CHECK(DirectSoundDoWork, !done[0] && !done[1] && !done[2] && g_dwDirectSoundDeltaPanicCount == 0);
+    CHECK(DirectSoundDoWork, !done[0] && !done[1] && !done[2] && g_sound_processor_restart_count == 0);
     IDirectSound_SynchPlayback(sound);
     test_advance(99);
     DirectSoundDoWork();

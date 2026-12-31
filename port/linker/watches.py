@@ -17,10 +17,20 @@ WATCH_NAME_RE = re.compile(r"\w+")
 WATCH_LABEL_RE = re.compile(r"(\w+)=")
 WATCH_KIND_RE = re.compile(r":(?:(\d+)|(float)([1-4]?)|(double))$")
 WATCH_INDEX_DEPTH = 4       # how deep an index's own expression may nest
+ERROR_PREVIEW_LENGTH = 12
+WATCH_DATA_TYPES = "BbDdGgSsRr"     # nm letters for data sections, including read-only data but excluding weak symbols
 
 
 class WatchError(ValueError):
     """A --watch spec that cannot be read, with the reason in words."""
+
+
+def watch_number(text, base):
+    """Report a number that matches the syntax but cannot be converted, such as 08 in g+08."""
+    try:
+        return int(text, base)
+    except ValueError:
+        raise WatchError("invalid number '%s'" % text[:ERROR_PREVIEW_LENGTH]) from None
 
 
 class WatchReader:
@@ -29,8 +39,9 @@ class WatchReader:
     def __init__(self, text, labels):
         self.text, self.labels, self.at = text, labels, 0
 
-    def rest(self):
-        return self.text[self.at:self.at + 12]
+    def preview(self):
+        """Show the start of the unparsed text in an error message."""
+        return self.text[self.at:self.at + ERROR_PREVIEW_LENGTH]
 
     def take(self, mark):
         """Consume mark if it comes next and return whether it matched."""
@@ -41,12 +52,12 @@ class WatchReader:
     def match(self, pattern, what):
         m = pattern.match(self.text, self.at)
         if not m:
-            raise WatchError("%s is missing at '%s'" % (what, self.rest()))
+            raise WatchError("%s is missing at '%s'" % (what, self.preview()))
         self.at = m.end()
         return m.group(0)
 
     def number(self):
-        return int(self.match(WATCH_NUMBER_RE, "a number"), 0)
+        return watch_number(self.match(WATCH_NUMBER_RE, "a number"), 0)
 
     def expression(self, depth=0):
         """(NAME, [step])"""
@@ -78,7 +89,7 @@ class WatchReader:
             source = "expression", self.expression(depth + 1)
         mask = self.number() if self.take("&") else None
         if not self.take("]"):
-            raise WatchError("']' is missing at '%s'" % self.rest())
+            raise WatchError("']' is missing at '%s'" % self.preview())
         return "index", source, mask, self.number() if self.take("*") else 1
 
 
@@ -87,17 +98,17 @@ def watch_kind(m):
     if m is None:
         return "number", 4
     if m.group(1):
-        if not 1 <= int(m.group(1)) <= 8:
+        size = watch_number(m.group(1), 10)
+        if not 1 <= size <= 8:
             raise WatchError("a size is 1 to 8 bytes")
-        return "number", int(m.group(1))
+        return "number", size
     return ("float", int(m.group(3) or 1)) if m.group(2) else ("double", 1)
 
 
 def watch_parse(spec, labels):
     """Parse one --watch spec into (label or None, expression, kind).
     labels maps earlier labels to (position, kind).
-    The parser reports invalid specs with WatchError. A number that matches the pattern but fails
-    conversion, such as the offset in g+08, can raise ValueError directly.
+    The parser reports invalid specs with WatchError.
 
     expression   (NAME, list of steps)
     step         ("add", number), ("through", offset) or ("index", source, mask or None, scale)
@@ -119,8 +130,9 @@ def watch_parse(spec, labels):
     kind = watch_kind(ending)
     reader = WatchReader(text[:ending.start()] if ending else text, labels)
     expression = reader.expression()
-    if reader.rest():
-        raise WatchError("'%s' cannot be read" % reader.rest())
+    preview = reader.preview()
+    if preview:
+        raise WatchError("'%s' cannot be read" % preview)
     return label.group(1) if label else None, expression, kind
 
 
@@ -134,32 +146,35 @@ def watch_names(expr):
     return got
 
 
-def watch_place(expr, addrs):
-    """An expression with each name replaced by its address, or None when the program lacks one."""
+def map_watch(expr, address_of):
+    """Apply address_of to each global, including those used as indexes."""
     name, steps = expr
-    if name not in addrs:
-        return None
+    address = address_of(name)
     placed = []
     for step in steps:
         if step[0] == "index" and step[1][0] == "expression":
-            inner = watch_place(step[1][1], addrs)
-            if inner is None:
-                return None
+            inner = map_watch(step[1][1], address_of)
             step = ("index", ("expression", inner), step[2], step[3])
         placed.append(step)
-    return addrs[name], placed
+    return address, placed
+
+
+def watch_place(expr, addrs):
+    """An expression with each name replaced by its address, or None when the program lacks one."""
+    try:
+        return map_watch(expr, addrs.__getitem__)
+    except KeyError:
+        return None
 
 
 def watch_moved(addr, steps, delta):
     """Shift every global address by delta, including those in nested indexes, to match where Wine loads the image."""
-    moved = []
-    for step in steps:
-        if step[0] == "index" and step[1][0] == "expression":
-            inner_addr, inner_steps = step[1][1]
-            inner = watch_moved(inner_addr, inner_steps, delta)
-            step = ("index", ("expression", inner), step[2], step[3])
-        moved.append(step)
-    return (addr + delta) & 0xffffffff, moved
+    return map_watch((addr, steps), lambda address: (address + delta) & 0xffffffff)
+
+
+def move_watches(watches, delta):
+    """Return a new list of watches at the loaded addresses so an earlier sample can keep using the old list."""
+    return [(spec,) + watch_moved(addr, steps, delta) + (kind,) for spec, addr, steps, kind in watches]
 
 
 def image_names(image, want=None):
@@ -168,7 +183,7 @@ def image_names(image, want=None):
     p = subprocess.run([find_tool("nm") or "nm", str(image)], capture_output=True, text=True, errors="replace")
     for line in p.stdout.splitlines():
         parts = line.split()
-        if len(parts) != 3 or parts[1] not in "BbDdGgSsRr":
+        if len(parts) != 3 or parts[1] not in WATCH_DATA_TYPES:
             continue
         m = re.match(r"^\??(\w+?)(?:$|[^\w])", parts[2])
         if m and (want is None or m.group(1) in want):
@@ -252,15 +267,20 @@ def watch_index(value, mask, size):
     return None if value == none else value
 
 
+def read_word(read_mem, address):
+    """Read an unsigned little-endian word, or return None if fewer than four bytes are available."""
+    data = read_mem(address, 4)
+    return struct.unpack("<I", data)[0] if data and len(data) == 4 else None
+
+
 def watch_address(read_mem, addr, steps, vals, kinds):
     """Follow the steps from addr, returning the final address or None if it cannot be resolved.
-    A labelled index uses an earlier value and its width from this sample. A nested expression reads a 4-byte index."""
+    A labeled index uses an earlier value and its width from this sample. A nested expression reads a 4-byte index."""
     for step in steps:
         if step[0] == "add":
             addr = (addr + step[1]) & 0xffffffff
         elif step[0] == "through":
-            b = read_mem(addr, 4)
-            addr = struct.unpack("<I", b)[0] if b and len(b) == 4 else 0
+            addr = read_word(read_mem, addr)
             if not addr:
                 return None
             addr = (addr + step[1]) & 0xffffffff
@@ -269,10 +289,10 @@ def watch_address(read_mem, addr, steps, vals, kinds):
             if source[0] == "watch":
                 v, size = vals[source[1]], watch_size(kinds[source[1]])
             else:
-                iaddr, isteps = source[1]
-                a = watch_address(read_mem, iaddr, isteps, vals, kinds)
-                b = read_mem(a, 4) if a else None
-                v, size = (struct.unpack("<I", b)[0] if b and len(b) == 4 else None), 4
+                index_addr, index_steps = source[1]
+                address = watch_address(read_mem, index_addr, index_steps, vals, kinds)
+                v = read_word(read_mem, address) if address else None
+                size = 4
             v = watch_index(v, mask, size)
             if v is None:
                 return None
@@ -358,13 +378,13 @@ class WatchList(object):
     """A sampler's watches: those the run starts with, and those added while it goes (--watch-file's new lines, a
     --sample-module file's view.watch). The list only grows, so a sample's values stay in the order of the watches it
     knew."""
-    watch_from, watch_addrs, watch_source, watch_log = None, None, None, None
-    watch_shift = 0             # how far the run has the image from its own addresses (WindowsSampler.at)
+    watch_image, watch_addrs, watch_file, watch_log = None, None, None, None
+    watch_shift = 0             # bytes from the image's linked base to where the run loaded it (set by WindowsSampler.move_base)
 
     def start_watches(self, image, names, specs, source=None, log=None):
         """The watches the run starts with. image: the file the globals' addresses are read from, or names: {plain name:
         address}. source: a WatchFile, or None. log: where an added watch is written, deleted here if present."""
-        self.watch_from, self.watch_addrs, self.watch_source, self.watch_log = image, names, source, log
+        self.watch_image, self.watch_addrs, self.watch_file, self.watch_log = image, names, source, log
         self.watches, self.watch_bad, self.watch_why = \
             watch_globals(image, specs, names) if specs else ([], [], {})
         self.watched, self.watch_lock = [], threading.Lock()
@@ -383,10 +403,10 @@ class WatchList(object):
             if not new:
                 return {}
             if self.watch_addrs is None:
-                self.watch_addrs = image_names(self.watch_from)      # once a run, not at each addition
-            got, bad, why = watch_globals(self.watch_from, new, self.watch_addrs, self.watches)
+                self.watch_addrs = image_names(self.watch_image)      # once a run, not at each addition
+            got, bad, why = watch_globals(self.watch_image, new, self.watch_addrs, self.watches)
             if self.watch_shift:
-                got = [(w[0],) + watch_moved(w[1], w[2], self.watch_shift) + (w[3],) for w in got]
+                got = move_watches(got, self.watch_shift)
             # a new list, never the old one longer: a sample may be reading that one
             self.watches = self.watches + got
             taken = {w[0] for w in got}
@@ -407,11 +427,11 @@ class WatchList(object):
                             continue                    # said when it first came
                         f.write("%s\t%s\t%s\n" % ("" if seconds is None else "%.2f" % seconds, spec,
                                                  "no: " + why[spec] if spec in why else "from the next sample"))
-            return dict((b, why[b]) for b in bad)
+            return why
 
     def look_for_watches(self, seconds):
-        """--watch-file, looked at as a sample is due and before it is taken: its new lines' watches are in that sample."""
-        if self.watch_source is not None:
-            specs = self.watch_source.look()
+        """Check --watch-file before taking a sample. The sample includes new watches that add_watches accepts."""
+        if self.watch_file is not None:
+            specs = self.watch_file.look()
             if specs:
                 self.add_watches(specs, seconds)

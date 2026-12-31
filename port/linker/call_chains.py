@@ -1,6 +1,7 @@
 """The callers of a stopped thread, worked out from a copy of its stack."""
 
 import bisect
+import collections
 import itertools
 import struct
 from pathlib import Path
@@ -9,16 +10,32 @@ from .names import demangle_all
 from .objects import ELF_CODE_HEADER, PF_X, SYMBOL_DISTANCE_LIMIT, load_segments, segment_reader, text_symbols
 
 
-# where a Windows program's thread was, in the place of a system call
+# What a sample of a Windows thread says where a Linux sample has the system call: whether the thread was in the
+# program's code. windows_samples.py writes these words and sample_report.py counts them.
 WINDOWS_IN_IMAGE, WINDOWS_OUTSIDE = "in the image's code", "outside the image"
 
-# How well a return address fits as the caller of the function inside it (callers_among): its call goes there; nobody can tell
-# where its call goes; the same, while another one's goes there; its call goes elsewhere.
+# Scores for a return address as the caller of the function inside it (callers_among). The best total wins.
+# LINK_SURE: its call goes to that function.
+# LINK_UNKNOWN: nobody can tell where its call goes.
+# LINK_UNLIKELY: the same, while another candidate among the remaining calls is known to go to that function.
+# LINK_BROKEN: its call goes elsewhere, or it is the same indirect call twice in a row.
 LINK_SURE, LINK_UNKNOWN, LINK_UNLIKELY, LINK_BROKEN = 8, 1, -8, -16
-OUTSIDE = 0                     # stands for a function's start where a place is in a library and in no function of the program
+OUTSIDE = 0                     # stands for a library stub's target or an address with no known function
 
-SAMPLE_CHAIN_LINKS = 128
+# A call found on a stack by the address it RETURNS_TO: the start of the function it goes to (OUTSIDE, or None where nobody can
+# tell) and the start of its CALLER.
+StackCall = collections.namedtuple("StackCall", "returns_to target caller")
+
+SAMPLE_CHAIN_LINKS = 128          # the most links of a frame pointer chain that are followed
 SAMPLE_STACK_SPAN = 0x400000      # how far above a frame its caller's frame may be
+
+
+# The x86 ModR/M byte selects the register or memory operand. Some memory forms
+# add a scale-index-base (SIB) byte before the displacement.
+MOD_BASE, MOD_DISP8, MOD_DISP32, MOD_REGISTER = range(4)
+RM_SIB = 4       # A SIB byte follows the ModR/M byte for this memory operand.
+NO_BASE = 5      # In MOD_BASE, this base field requires a 32-bit displacement instead of a register.
+CALL_OPERATION = 2  # The /2 operation of opcode FF is a near call.
 
 
 class ImageCode:
@@ -52,8 +69,13 @@ class ImageCode:
         return self.addrs[i], self.dem.get(n, n), self.symbol_sources.get(n, "")
 
     def call_before(self, ret):
-        """What ends just before a return address: ('direct', target) for a call by displacement, ('indirect', None) for a
-        call through a register or memory, or None (no recognized call into the image)."""
+        """Identify the call ending at ret. Return ('direct', target) for a call by displacement
+        whose target lies in the image's code. Return ('indirect', None) for a call through a register
+        or memory. Its target is unknown. Return None if neither check succeeds.
+
+        The longest call checked here occupies seven bytes. A direct call occupies five, so its opcode
+        is at index 2. Indirect calls occupy 2, 3, 4, 6 or 7 bytes, so their opcodes are at indices
+        5, 4, 3, 1 or 0. The addressing bytes must account for the rest of the instruction."""
         b = self.read(ret - 7, 7) if ret >= 7 else None
         if b is None:
             return None
@@ -61,35 +83,38 @@ class ImageCode:
             target = (ret + struct.unpack_from("<i", b, 3)[0]) & 0xffffffff
             return ("direct", target) if self.read(target, 1) is not None else None
 
-        def matches_indirect_call(opcode_at, addressing):
-            """Check for FF /2 and the addressing bytes needed to end the call exactly at ret."""
+        for opcode_at in (5, 4, 3, 1, 0):
             if b[opcode_at] != 0xff:
-                return False
+                continue
             modrm = b[opcode_at + 1]
             mod, reg, rm = modrm >> 6, (modrm >> 3) & 7, modrm & 7
-            sib = b[opcode_at + 2] if opcode_at + 2 < len(b) else None
-            return reg == 2 and addressing(mod, rm, sib)
-
-        # The ModR/M byte selects the register or memory operand. Some memory forms
-        # add a scale-index-base (SIB) byte before the displacement.
-        if (matches_indirect_call(5, lambda mod, rm, sib: mod == 3 or (mod == 0 and rm not in (4, 5))) or
-                matches_indirect_call(4, lambda mod, rm, sib: (mod == 1 and rm != 4) or
-                                      (mod == 0 and rm == 4 and sib & 7 != 5)) or
-                matches_indirect_call(3, lambda mod, rm, sib: mod == 1 and rm == 4) or
-                matches_indirect_call(1, lambda mod, rm, sib: (mod == 2 and rm != 4) or (mod == 0 and rm == 5)) or
-                matches_indirect_call(0, lambda mod, rm, sib: (mod == 2 and rm == 4) or
-                                      (mod == 0 and rm == 4 and sib & 7 == 5))):
-            return ("indirect", None)
+            if reg != CALL_OPERATION:
+                continue
+            end = opcode_at + 2
+            if mod != MOD_REGISTER:
+                base = rm
+                if rm == RM_SIB:
+                    if end == len(b):
+                        continue
+                    base = b[end] & 7
+                    end += 1
+                if mod == MOD_DISP8:
+                    end += 1
+                elif mod == MOD_DISP32 or (mod == MOD_BASE and base == NO_BASE):
+                    end += 4
+            if end == len(b):
+                return ("indirect", None)
         return None
 
     def leads_outside(self, address):
-        """Whether the code there is a linker's stub for a library's function: a jump through the table of imports."""
+        """Check for the jump opcode and addressing byte typical of a library stub. The jump target is unchecked."""
         return self.read(address, 2) == b"\xff\x25"
 
     def frame_links(self, sp, data, read_mem):
         """The frame pointer chain in a stack: [(a frame's slot, its return address)], from the lowest slot that starts
         at least three links. Each but the last points to a higher slot."""
         def pair(slot):
+            """The two words of a frame: the address of its caller's frame and the return address. None if unreadable."""
             off = slot - sp
             words = data[off:off + 8] if 0 <= off and off + 8 <= len(data) else read_mem(slot, 8)
             return struct.unpack("<II", words) if words and len(words) == 8 else None
@@ -110,15 +135,22 @@ class ImageCode:
                 return links
         return []
 
+    def recognized_calls(self, words):
+        """Yield each possible return address, the call ending there and the function containing that call."""
+        for word in words:
+            call = self.call_before(word)
+            if call is None:
+                continue
+            caller = self.function(word - 1)
+            if caller is not None:
+                yield word, call, caller
+
     def calls_among(self, words, inner, indirect):
         """The return addresses among a stack's words that lead to the function inner, innermost first: [(address, how)], and
         the function the last of them is in. A call by displacement must lead to the preceding function if known,
         otherwise it counts as "indirect". Calls through registers or memory count only when requested and may be stale."""
         found = []
-        for word in words:
-            call, caller = self.call_before(word), self.function(word - 1)
-            if call is None or caller is None:
-                continue
+        for word, call, caller in self.recognized_calls(words):
             if call[0] == "direct":
                 target = self.function(call[1])
                 if inner is not None and (target is None or target[0] != inner[0]):
@@ -142,40 +174,41 @@ class ImageCode:
         A call through a register or memory has an unknown target. It scores lower when a direct
         call to the inner function is available. Two successive copies of the same indirect
         return address count as a broken link."""
-        calls = []                      # (the return address, the start of the function it goes to or None, the caller's start)
-        for word in words:
-            call, caller = self.call_before(word), self.function(word - 1)
-            if call and caller:
-                target = None
-                if call[1] is not None:
-                    called = None if self.leads_outside(call[1]) else self.function(call[1])
-                    target = called[0] if called else OUTSIDE
-                calls.append((word, target, caller[0]))
+        calls = []
+        for word, call, caller in self.recognized_calls(words):
+            target = None
+            if call[1] is not None:
+                called = None if self.leads_outside(call[1]) else self.function(call[1])
+                target = called[0] if called else OUTSIDE
+            calls.append(StackCall(word, target, caller[0]))
         here = self.function(pc)
-        last = dict((target, n) for n, (_, target, _) in enumerate(calls))      # {a function: the outermost call that goes to it}
+        last = {call.target: n for n, call in enumerate(calls)}     # {a function: the outermost call that goes to it}
 
         def fits(n, first, inside, before):
             """Scores how well a return address fits as the caller of the function inside it."""
-            word, target, _ = calls[n]
-            if target is not None:
-                return LINK_SURE if target == inside else LINK_BROKEN
-            if word == before:                                  # the same indirect call twice: treat one as over
+            call = calls[n]
+            if call.target is not None:
+                return LINK_SURE if call.target == inside else LINK_BROKEN
+            if call.returns_to == before:                                  # the same indirect call twice: treat one as over
                 return LINK_BROKEN
             return LINK_UNLIKELY if inside and last.get(inside, -1) >= first else LINK_UNKNOWN
         ways = {}                       # {a call: (how well the best way outwards from it fits, the next call or None)}
 
         def outwards(first, inside, before):
+            """Return (total score, index) of the best caller among calls[first:], or (0, None) if there is none left.
+            inside is the start of the function whose caller is wanted. before is the return address chosen just
+            before, or None. On equal scores the innermost call wins."""
             return max(((ways[n][0] + fits(n, first, inside, before), n) for n in range(first, len(calls))),
                        key=lambda way: (way[0], -way[1]), default=(0, None))
         for n in reversed(range(len(calls))):
-            fit, following = outwards(n + 1, calls[n][2], calls[n][0])
+            fit, following = outwards(n + 1, calls[n].caller, calls[n].returns_to)
             ways[n] = (fit, following) if fit > 0 else (0, None)
         found, inside = [], here[0] if here else OUTSIDE
         fit, n = outwards(0, inside, None)
         while fit > 0 and n is not None:
-            word, target, caller = calls[n]
-            found.append((word, target is not None and target == inside))
-            inside, (fit, n) = caller, ways[n]
+            call = calls[n]
+            found.append((call.returns_to, call.target is not None and call.target == inside))
+            inside, (fit, n) = call.caller, ways[n]
         return found
 
     def callers_by_frames(self, words, frames, pc):

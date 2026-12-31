@@ -1,4 +1,8 @@
-"""What the checks share: the names of the package under test, the compiler's commands and the test's folder."""
+"""Provide the shared tools and test folder for checks of port/link.py.
+
+Case holds one compiler's commands. Case.run supplies each check with the Case attributes
+named by its parameters and returns the failure count. Package lets checks look up names
+across linker modules and temporarily replace them in every module that uses them."""
 
 import contextlib
 import functools
@@ -39,7 +43,7 @@ def fresh(folder):
 
 
 @contextlib.contextmanager
-def interrupt_as_before():
+def default_interrupt():
     """Install Python's default Ctrl+C handler for the test and restore the previous handler on exit."""
     before = signal.signal(signal.SIGINT, signal.default_int_handler)
     try:
@@ -49,7 +53,7 @@ def interrupt_as_before():
 
 
 def failed(words):
-    """The line of a check that found a fault, and its number of failures."""
+    """Print the line of a check that found a fault and return 1, its number of failures."""
     print("FAIL " + words)
     return 1
 
@@ -97,9 +101,17 @@ def options_with(link, **values):
     return options
 
 
-def plain_c_command(link, folder):
-    """Return the folder's C command or the default 32-bit clang command before extra link options."""
-    return link.folder_c_command(folder) or ["clang", "--target=i686-linux-gnu"] + link.PORT_C_FLAGS
+def plain_c_command(link, folder, compiler=("clang", "--target=i686-linux-gnu")):
+    """Use the folder's own C command if present, otherwise give the compiler the port's default C flags."""
+    return link.folder_c_command(folder) or list(compiler) + link.PORT_C_FLAGS
+
+
+def compile_test_object(link, command, obj, file, diagnostic, limit):
+    """Compile one test object or stop the check with the requested tail of the compiler's diagnostic."""
+    result = link.run(list(command) + ["-c", "-o", rel(obj), rel(file)])
+    if result.returncode:
+        raise SystemExit(diagnostic + result.stderr[-limit:])
+    return obj
 
 
 def built_files(link, folder, files):
@@ -108,19 +120,29 @@ def built_files(link, folder, files):
     for name, text, command in files:
         file = folder / name
         file.write_text(text)
-        q = link.run(list(command) + ["-c", "-o", rel(file.with_suffix(".o")), rel(file)])
-        if q.returncode:
-            raise SystemExit("%s does not compile: %s" % (name, q.stderr[-500:]))
-        results.append({"file": rel(file), "status": "built", "object": rel(file.with_suffix(".o"))})
+        obj = compile_test_object(link, command, file.with_suffix(".o"), file, "%s does not compile: " % name, 500)
+        results.append({"file": rel(file), "status": "built", "object": rel(obj)})
     return results
+
+
+def read_test_symbols(link, keys):
+    """Read each object's symbol table under the same repository-relative path the linker uses as its key."""
+    return {key: link.read_symbols(ROOT / key) for key in keys}
+
+
+def link_test_image(link, drv, image, objects, flags):
+    """Link the objects and return None on success or the linker's full diagnostic, possibly empty, on failure."""
+    result = link.run(drv + ["-no-pie", "-o", rel(image)] + [rel(obj) for obj in objects] + list(flags))
+    if result.returncode or not image.exists():
+        return result.stderr
+    return None
 
 
 def linked_program(link, drv, image, objects, *more):
     """Link the objects into image, allowing unresolved symbols. Run it and return (exit status, stripped stdout)."""
-    q = link.run(drv + ["-no-pie", "-o", rel(image)] + [rel(o) for o in objects] +
-                 ["-Wl,--unresolved-symbols=ignore-all", *more])
-    if q.returncode or not image.exists():
-        raise SystemExit("%s does not link: %s" % (image.name, q.stderr[-500:]))
+    error = link_test_image(link, drv, image, objects, ["-Wl,--unresolved-symbols=ignore-all", *more])
+    if error is not None:
+        raise SystemExit("%s does not link: %s" % (image.name, error[-500:]))
     ran = subprocess.run([str(image)], capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
     return ran.returncode, ran.stdout.decode("latin-1").strip()
 
@@ -156,8 +178,10 @@ def refusals_missed(tag, cases):
 
 
 class Case:
-    """One compiler's test. compile_cmd builds an object as a game file's is built, drv links a program of objects, and asm
-    assembles; ms_names: whether the names are Microsoft's."""
+    """One compiler's test. A check gets these attributes by naming them as its parameters (run).
+    link is the Package, through which a check reaches the functions of every linker module. case is this object and out
+    the test's folder. compile_cmd builds an object as a game file's is built, drv links a program of objects, asm
+    assembles and cc compiles C. ms_names: whether the names are Microsoft's."""
 
     def __init__(self, args, out):
         self.args, self.out, self.jobs, self.compiler = args, out, args.jobs, args.compiler
@@ -184,10 +208,7 @@ class Case:
 
     def built(self, command, obj, file):
         """obj, made of a file by a compiler's or an assembler's command; what the tool says of a file it refuses ends the check."""
-        p = self.link.run(list(command) + ["-c", "-o", rel(obj), rel(file)])
-        if p.returncode:
-            raise SystemExit("%s does not compile:\n%s" % (rel(file), p.stderr[-2000:]))
-        return obj
+        return compile_test_object(self.link, command, obj, file, "%s does not compile:\n" % rel(file), 2000)
 
     def compiled(self, folder, name, text, flags=()):
         """The object of a text, built as a game file's."""
@@ -196,8 +217,8 @@ class Case:
         return self.built(self.compile_cmd + list(flags), file.with_suffix(".o"), file)
 
     def host_built(self, folder, file, owner="port/link"):
-        """The object of a C file, built as this folder of the port has its own built."""
-        command = self.link.folder_c_command(owner) or self.cc + self.link.PORT_C_FLAGS
+        """The object of a C file, built with the owner's base C command or the port's default C flags."""
+        command = plain_c_command(self.link, owner, self.cc)
         return self.built(command, folder / (file.stem + ".o"), file)
 
     def handler(self, folder):
@@ -212,19 +233,20 @@ class Case:
         return self.for_linker(folder / "objects", [start, *objects])
 
     def for_linker(self, folder, objects):
-        """Return objects ready to link. For Microsoft names, replace '@' because the linker reads it as a version marker.
-        Choose one replacement character unused across all the objects' symbol tables.
-        Renaming removes and recreates folder and all its contents."""
+        """Return objects for the linker. For Microsoft names, try to replace '@' because it marks a version.
+        Use the first of '.', '~' and '#' absent from all names read by read_symbols. If none is free, keep the originals.
+        If objcopy fails for an object, keep that original too.
+        Renaming deletes folder and everything in it, then creates an empty folder for the new copies."""
         keys = [rel(obj) for obj in objects]
-        tables = dict((key, self.link.read_symbols(ROOT / key)) for key in keys)
+        tables = read_test_symbols(self.link, keys)
         names = self.link.link_name_map(tables)[0] if self.ms_names else {}
         return self.link.rename_objects(objects, keys, tables, names, folder, 1)[0] if names else objects
 
     def linked(self, image, objects, flags=()):
         """A program of these objects; a linker that makes none ends the check."""
-        p = self.link.run(self.drv + ["-no-pie", "-o", rel(image)] + [rel(obj) for obj in objects] + list(flags))
-        if p.returncode or not image.exists():
-            raise SystemExit("%s does not link:\n%s" % (rel(image), p.stderr[-2000:]))
+        error = link_test_image(self.link, self.drv, image, objects, flags)
+        if error is not None:
+            raise SystemExit("%s does not link:\n%s" % (rel(image), error[-2000:]))
         return image
 
     @functools.cached_property
@@ -246,4 +268,5 @@ class Case:
 
     @property
     def unlink(self):
+        """{a name as the linker reads it: the original name} for calls' program."""
         return self.calls.unlink

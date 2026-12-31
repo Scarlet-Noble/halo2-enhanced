@@ -8,10 +8,12 @@ happens when the player starts the program directly.
 
 import concurrent.futures
 import os
+import re
 import select
 import shutil
 import subprocess
 import sys
+import textwrap
 import time
 
 from older_linux_checks import with_runtime
@@ -28,7 +30,11 @@ NO_WINDOW = 4
 
 class Play:
     """a player's folder made by folder.py, their copy of the game and their
-    home, all under names that a careless script trips over"""
+    home, all under names that a careless script trips over
+
+    number names the folder that holds all of it. Each Play of a shell needs
+    a number of its own, since the situations run at the same time.
+    """
 
     def __init__(self, shell, number, build=None):
         self.build = build
@@ -48,8 +54,11 @@ class Play:
         self.window("exit 1")
 
     def game(self, status=0, build=None, log=None):
-        """the stand-in for the game's program; build: whose it is, when not this folder's; log: the lines of a game that
-        keeps a log, as the real one does: the last game's gets another name first"""
+        """Install a stand-in that records the game's settings and exits with status.
+        It uses build if supplied and nonempty, or the folder's build otherwise.
+        If log has lines, the stand-in renames the previous nonempty log before
+        writing the new one, as the game does.
+        """
         name = build or self.build
         keeps = "cd \"$HOME/.local/share/halo2-port\" || exit 1\n[ ! -s log.txt ] || mv -f log.txt log-before.txt\n" \
                 "cat > log.txt << 'END'\n%s\nEND\n" % "\n".join(log) if log else ""
@@ -57,8 +66,10 @@ class Play:
                "env | grep '^HALO2_PORT_' | sort > \"$PORT_TEST_STARTED\"\n%sexit %d\n" % (keeps, status))
 
     def window(self, asked, before="true"):
-        """the stand-in for the message program; asked: its answer when it asks for a file; before: what it does before it
-        shows a message"""
+        """Install a stand-in for zenity that handles file selection and records messages.
+        It runs the command in asked for file selection.
+        It runs the command in before before it records a message.
+        """
         script(self.tools / "zenity", "case $1 in --file-selection) %s ;; esac\n%s\n{ printf '%%s\\n' \"$@\"; cat; } > \"$PORT_TEST_SHOWN\"\n"
                % (asked, before))
 
@@ -69,13 +80,23 @@ class Play:
         return dict(row.split("=", 1) for row in self.started.read_text().splitlines())
 
     def start(self, *words, errors=subprocess.PIPE, command=None, **settings):
+        """Start play.sh with words as its arguments and return self, which then holds the result.
+        settings are added to the environment. command replaces the shell and play.sh.
+        errors is where the standard error goes. said is empty unless it is a pipe.
+        status, output and said are the exit status, the standard output and the standard error.
+        settings are those the game recorded, or None. given are those passed here.
+        window_text is what the message window was given. shown_at_exit tells whether
+        the window had appeared when play.sh ended.
+        """
         for file in (self.started, self.shown):
             if file.exists():
                 file.unlink()
         env = {"HOME": str(self.home), "PATH": "%s:/usr/bin:/bin" % self.tools, "PORT_TEST_STARTED": str(self.started),
                "PORT_TEST_SHOWN": str(self.shown), "LANG": "C.UTF-8", "DISPLAY": ":port-test"}
-        # the start file has the pipe's one end: at the other the end comes when the last to hold it has gone, the
-        # message window after a game too, for which the start file does not wait
+        # The pipe lets the test wait for the message window even when play.sh
+        # exits without waiting for it. Record whether the window has appeared
+        # when play.sh exits. Then close our write end and wait up to 60 seconds
+        # for the last process that inherits it to close its end.
         open_until, kept_open = os.pipe()
         p = subprocess.run((command or [shutil.which(self.shell), str(self.folder / "play.sh")]) + list(words),
                            env=dict(env, **settings), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors, text=True,
@@ -90,15 +111,23 @@ class Play:
         return self
 
     def plays(self, copy="ask", named=False, **more):
-        """the game was started with these words for the player's copy (port/link/first_start.c) and the settings of every
-        start, and knows which of them the start file chose: the copy too, unless the player NAMED it"""
+        """Return True if the game receives the expected path and settings.
+        COPY is the value for HALO2_PORT_DRIVE_D (port/link/first_start.c).
+        HALO2_PORT_FILE_FIRST keeps its original names and adds the names of
+        the settings the launcher chooses. Add HALO2_PORT_DRIVE_D unless the
+        player names the path on the command line (NAMED) or supplies a
+        nonempty value in the environment. MORE overrides the expected values.
+        """
         chosen = ([] if named or self.given.get("HALO2_PORT_DRIVE_D") else ["HALO2_PORT_DRIVE_D"]) + [
             name for name in PLAY_SETTINGS if not self.given.get(name)]
         first = ([self.given["HALO2_PORT_FILE_FIRST"]] if self.given.get("HALO2_PORT_FILE_FIRST") else []) + chosen
         return self.settings == dict(dict(PLAY_SETTINGS, HALO2_PORT_DRIVE_D=str(copy), HALO2_PORT_FILE_FIRST=" ".join(first)), **more)
 
     def given_copy(self, copy=None, **more):
-        """the same with a copy behind play.sh, which is the player's own word"""
+        """Return True if the game receives the path passed to play.sh
+        with the ask: prefix and the settings that plays expects for a
+        path the player supplies. The default path is self.copy.
+        """
         return self.plays("ask:%s" % (copy or self.copy), True, **more)
 
     def file(self, text, name=".local/share/halo2-port/settings.txt"):
@@ -118,7 +147,10 @@ class Play:
 
 
 class Checks(list):
-    """[(what, whether it is so)], with what a start left behind where it is not"""
+    """Collect pairs of check descriptions and results.
+    For a failed check, add the exit status, settings and the ends of the
+    error and window messages to the description.
+    """
 
     def __call__(self, what, good, play):
         self.append((what if good else "%s (status %s, settings %s, %r, %r)" % (
@@ -178,22 +210,35 @@ def status_checks(shell):
         if report.exists():
             report.unlink()
     log.unlink()
-    words = "The system ended the game at once, as it does when the PC has no memory left."
+    by_force = "The game was ended by force. If that was not you, the PC most likely had no memory left"
+    stood_still = "The game had shown no new picture for a while when it was ended."
     play.game(137)
     check("status 137, a game that the system killed: the start file says so", play.start().status == 137 and
-          play.said.startswith(words) and not report.exists(), play)
+          play.said.startswith(by_force) and not report.exists(), play)
     check("and with no terminal it is a message window", play.start(errors=subprocess.DEVNULL).status == 137 and
-          "--text=" + words in play.window_text, play)
+          "--text=" + by_force in play.window_text, play)
+    stopped, again = "port link: no new picture for 10 s", "port link: a new picture again, after 12 s"
+    for status, ended in ((130, "by Ctrl+C"), (5, "by a request to end"), (137, "by force")):
+        play.game(status, log=[stopped, again, stopped])
+        check("a game whose pictures had stopped, ended %s: the start file says so" % ended, play.start().status == status and
+              play.said.startswith(stood_still), play)
+        play.game(status, log=[stopped, again])
+        check("and nothing of it where they had come again", play.start().status == status and
+              (play.said.startswith(by_force) if status == 137 else not play.said), play)
+    log.write_text(stopped + "\n")
+    play.game(137)
+    check("nor by the last game's log, where this one kept none", play.start().status == 137 and play.said.startswith(by_force), play)
+    log.unlink()
     # the desktop asks the start file to end too, as systemd does with all of a start when one of its programs lacked memory
     script(play.folder / "halo2-port", "kill -TERM $PPID\nkill -KILL $$\n")
     apart = play.base / "apart.txt"
     script(play.tools / "systemd-run", "while case $1 in --*) ;; *) false ;; esac; do shift; done\necho \"$1\" >> '%s'\nexec \"$@\"\n" % apart)
     check("and so it is when the start file was asked to end with the game: the window is in a group of its own",
-          play.start(errors=subprocess.DEVNULL).status == 137 and "--text=" + words in play.window_text and
+          play.start(errors=subprocess.DEVNULL).status == 137 and "--text=" + by_force in play.window_text and
           apart.read_text() == "true\nzenity\n", play)
     script(play.tools / "systemd-run", "exit 1\n")
     check("and with no such groups on this PC, a window like any other",
-          play.start(errors=subprocess.DEVNULL).status == 137 and "--text=" + words in play.window_text, play)
+          play.start(errors=subprocess.DEVNULL).status == 137 and "--text=" + by_force in play.window_text, play)
     return check
 
 
@@ -218,13 +263,15 @@ AFTER = (
       "pack 3: there is no patch.lvl in it. The folder: /a b/three"]),
     ("lines of the settings file", ["port runtime: settings: /a b/settings.txt, line %d: 9 is not one of 0, 1" % n for n in range(1, 8)],
      ["What the game could not use of your settings file:"] +
-     ["/a b/settings.txt, line %d: 9 is not one of 0, 1" % n for n in range(1, 6)]),
+     ["/a b/settings.txt, line %d: 9 is not one of 0, 1" % n for n in range(1, 6)] + ["and 2 more in the game's log"]),
     ("an own key", ["port window: map: \"lefttriger:f\" is left out: the part before the colon is no button of the gamepad."],
      ["What it could not use of your own keys in that file:",
       "\"lefttriger:f\" is left out: the part before the colon is no button of the gamepad."]),
     ("a file of keys", ["port window: map: the file /a b/keys.txt cannot be read, so its keys do not count."],
      ["What was wrong with your file of keys:", "the file /a b/keys.txt cannot be read, so its keys do not count."]),
 )
+# what 720 pixels hold above the message's button: 30 lines of 75 letters (after_game in play.sh)
+SMALL_DISPLAY_LINES, SMALL_DISPLAY_LETTERS = 30, 75
 GOOD_GAME = ["port runtime: this game's settings: HALO2_PORT_GRAPHICS=vulkan", "graphics: Vulkan backend on (a card)",
              "port runtime: map packs: 1 found with 1 map, 1 of them good.",
              "sound: pulse output: no sound device now, silence until one opens. Plug one in",
@@ -235,7 +282,7 @@ GOOD_GAME = ["port runtime: this game's settings: HALO2_PORT_GRAPHICS=vulkan", "
 def after_checks(shell):
     """Check that play.sh shows one message about problems the player can fix
     for the next game. It stays quiet when the player can read the terminal,
-    another program sets HALO2_PORT_WINDOW, or the game reports its own crash.
+    HALO2_PORT_FILE_FIRST omits HALO2_PORT_WINDOW, or the game reports its own crash.
     """
     check = Checks()
     play = Play(shell, 13)
@@ -260,6 +307,24 @@ def after_checks(shell):
           play.start(errors=subprocess.DEVNULL).status == 130 and not play.shown_at_exit and
           play.window_text.endswith(message([said for _, _, said in AFTER[1:]])), play)
     play.window("exit 1")
+
+    def fits(larger=1):
+        """whether the message shown has every heading and room for its button on a small display with letters so much larger"""
+        # the lines are counted with a log where a player's lies: this test's own path is long, and as long as its folder's name
+        shown = play.window_text.rpartition("--text=")[2].replace(str(log), "/srv/player/.local/share/halo2-port/log.txt")
+        lines = [row for line in shown.splitlines() for row in textwrap.wrap(line, int(SMALL_DISPLAY_LETTERS / larger)) or [""]]
+        return all(said[0] in shown for _, _, said in AFTER) and len(lines) <= SMALL_DISPLAY_LINES / larger
+
+    much = everything + ["port runtime: map packs: fault: pack %d: %s The folder: /a b/%s" % (n, "It is not whole. " * 6, n) for n in range(4, 40)]
+    play.game(130, log=GOOD_GAME + much)
+    play.start(errors=subprocess.DEVNULL)
+    check("a message with much of everything has a part of each thing, says how much more there is, and fits a small display",
+          fits() and re.search(r"^and 3\d more in the game's log$", play.window_text, re.M), play)
+    script(play.tools / "gsettings", "[ \"$*\" = \"get org.gnome.desktop.interface text-scaling-factor\" ] && echo 1.25\n")
+    play.start(errors=subprocess.DEVNULL)
+    check("it fits with GNOME's large letters too, and says at the least how much of each thing the log has",
+          fits(1.25) and re.search(r"^\d+ lines in the game's log$", play.window_text, re.M), play)
+    (play.tools / "gsettings").unlink()
     quiet("where a program said that the game has a window", 130, HALO2_PORT_WINDOW="1")
     quiet("in a terminal's place", 130, errors=subprocess.PIPE)
     play.game()
@@ -369,7 +434,11 @@ def maps_checks(shell):
 
 
 def alone_checks(shell):
-    """the program started by itself (port/runtime/start_beside.c), a small one in the game's place"""
+    """Check how a direct start of the program uses play.sh.
+    A small program linked with the runtime exercises port/runtime/start_beside.c.
+    It tries to start through play.sh when that script is readable beside it
+    and HALO2_PORT_DRIVE_D is unset or empty. Otherwise it runs directly.
+    """
     check = Checks()
     play = Play(shell, 5)
     small = play.base / "small.c"
@@ -388,7 +457,8 @@ def alone_checks(shell):
         # double click the bare program; the folder of files does
         check("with another setting in the environment it is still play.sh's start",
               play.start(command=alone, HALO2_PORT_WINDOW_SCALE="2").plays(HALO2_PORT_WINDOW_SCALE="2"), play)
-        check("and that setting is kept", play.start(command=alone, HALO2_PORT_WINDOW="0").settings.get("HALO2_PORT_WINDOW") == "0", play)
+        play.start(command=alone, HALO2_PORT_WINDOW="0")
+        check("and that setting is kept", (play.settings or {}).get("HALO2_PORT_WINDOW") == "0", play)
         check("an empty folder setting names no folder", play.start(command=alone, HALO2_PORT_DRIVE_D="").plays(), play)
         check("with the folder of files set it is the program itself", play.start(command=alone, HALO2_PORT_DRIVE_D="/x").settings ==
               {"HALO2_PORT_DRIVE_D": "/x"}, play)
@@ -398,8 +468,8 @@ def alone_checks(shell):
         check("with the folder named in the settings file it is play.sh's start, and the file's values count", play.plays(play.copy,
             HALO2_PORT_GRAPHICS="software", HALO2_PORT_LOG_MB="3", HALO2_PORT_FILE_FIRST=" ".join(
                 ["HALO2_PORT_DRIVE_D"] + list(PLAY_SETTINGS) + ["HALO2_PORT_LOG_MB"])), play)
-        check("a folder dropped on it goes before the file's",
-              play.start("/x", command=alone).settings.get("HALO2_PORT_DRIVE_D") == "ask:/x", play)
+        play.start("/x", command=alone)
+        check("a folder dropped on it goes before the file's", (play.settings or {}).get("HALO2_PORT_DRIVE_D") == "ask:/x", play)
         play.file(None)
         (play.folder / "play.sh").unlink()
         check("and so it is with no play.sh beside it", play.start(command=alone).settings == {}, play)

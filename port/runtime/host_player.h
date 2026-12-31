@@ -25,11 +25,12 @@ extern "C" {
    It goes to the standard error, with an end of line, however long it is.
    On Windows it is shown in the text window too when the standard error
    goes elsewhere, and in a message window with HALO2_PORT_WINDOW=1
-   unless HALO2_PORT_LOG=0 or HALO2_PORT_DATA_CHECK is set. On Linux, where
-   nobody reads the standard error (player.c says when that is) and there is
-   a desktop, TEXT is also shown in a message window, by the desktop's own
-   program for that; the window stays there when the program ends. The call
-   does not wait for the player to close it. Any thread may call it, but not
+   unless HALO2_PORT_LOG=0 or HALO2_PORT_DATA_CHECK is set. On Linux, when
+   the program keeps standard error in its own log or in memory
+   (port_host_player_unread) and there is a desktop, the program also
+   tries to show TEXT in a message window or a desktop notification.
+   The window can stay open after the program ends. The call does
+   not wait for the player to close it. Any thread may call it, but not
    a signal handler. */
 void PORT_HOST_CALL port_host_player_say(const char *prefix, const char *text);
 
@@ -37,21 +38,28 @@ void PORT_HOST_CALL port_host_player_say(const char *prefix, const char *text);
    know but need not act on at once. */
 void PORT_HOST_CALL port_host_player_note(const char *prefix, const char *text);
 
-/* 1 where nobody reads the standard error, so that the player has only the
-   message windows and the log (Linux; on Windows 0, where a text window
-   comes with the program). For code that would else go on with nothing to
-   see: it can say why, and end the program. */
+/* On Linux, return 1 if the program keeps standard error in its own
+   log or in memory. The player then relies on the log and message
+   windows. Return 0 otherwise, including when the program cannot
+   redirect unread output to memory.
+   On Windows, return 0 because the program has a text window.
+   A caller that would otherwise leave the player with nothing to
+   see can explain why and end the program. */
 int PORT_HOST_CALL port_host_player_unread(void);
 
-/* The game was to have a window (HALO2_PORT_WINDOW=1) and none could be
-   opened; WHY says so, a part of a sentence. Where nobody reads the
-   standard error, or with HALO2_PORT_WINDOW_NEEDED=1, which the start files
-   set, a game nobody can see is of no use: the player is told, and the
-   program ends with status 4 (on Windows it can wait ten minutes for
-   the message window to close). Otherwise it
-   returns and the game goes on without a window, as a test's does; on
-   Windows the player is told that too. HALO2_PORT_WINDOW_NEEDED=0: it goes
-   on in any case. */
+/* Decide whether to end the program when the requested game window
+   cannot open (HALO2_PORT_WINDOW=1). WHY gives the reason as part of
+   a sentence.
+   HALO2_PORT_WINDOW_NEEDED=0 always lets the game continue.
+   On Linux and Windows any other nonempty value requires a window.
+   Without a setting, the program ends if nobody reads standard error,
+   since the player has no way to see the game.
+   On the Mac the program ends only when the setting is exactly "1".
+   The start files set it to 1.
+   Before ending with status 4, tell the player why. On Windows the
+   program can wait up to ten minutes for the message window to close.
+   Otherwise return and let the game run without a window, as tests do.
+   On Windows tell the player about that choice too. */
 #define PORT_NO_WINDOW_STATUS 4
 void PORT_HOST_CALL port_host_player_no_window(const char *why);
 

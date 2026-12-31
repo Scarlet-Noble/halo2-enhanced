@@ -3,53 +3,71 @@
    all up by name can look suspicious to a virus scanner.
 
    Four calls for display density are optional. We look them up at run
-   time so the program can start on Windows versions that lack them. */
+   time so the program can start on Windows versions that lack them.
+   We look up a call that only Wine has too: it tells whether this is Wine.
+
+   The clock and the wait that the other files share are here as well
+   (port_system_now, port_system_wait). */
 
 #ifdef _WIN32
 
-#include <dlfcn.h>
+#include <dlfcn.h> /* on Windows the port's own, port/runtime/windows/dlfcn.h */
 #include <string.h>
+#include <time.h>
 
 #include "window_system.h"
 
 struct port_system_calls port_system;
-static void *port_system_user; /* the library that the four newer calls are looked up in */
+/* the libraries that the four newer calls and Wine's own are looked up in */
+static void *port_system_user, *port_system_ntdll;
 
-/* Each table member and its Windows name. Tests on other systems define
-   PORT_SYSTEM_OWN to supply their own calls.
+/* These three lists pair the Windows calls with their table members.
+   The program imports the FIXED and REPLACEABLE calls and looks up the
+   OPTIONAL ones at run time. It looks up wine_version separately in ntdll.dll.
+   port_window_system_stand_in can replace the REPLACEABLE and OPTIONAL
+   calls and wine_version. The FIXED calls stay in place.
+   Tests on other systems define PORT_SYSTEM_OWN to supply their own calls.
    Use GetTickCount64 because the game's runtime defines GetTickCount. */
-#define PORT_SYSTEM_CALLS(CALL) \
+#define PORT_SYSTEM_FIXED_IMPORTS(CALL) \
 	CALL(register_class, RegisterClassExA) CALL(create, CreateWindowExA) \
-	CALL(show_window, ShowWindow) CALL(peek, PeekMessageA) \
-	CALL(dispatch, DispatchMessageA) CALL(default_answer, DefWindowProcA) \
-	CALL(adjust, AdjustWindowRectEx) CALL(place, SetWindowPos) \
-	CALL(get_dc, GetDC) CALL(release_dc, ReleaseDC) \
-	CALL(load_cursor, LoadCursorA) CALL(clip, ClipCursor) \
+	CALL(show_window, ShowWindow) CALL(dispatch, DispatchMessageA) \
+	CALL(adjust, AdjustWindowRectEx) CALL(get_dc, GetDC) \
+	CALL(release_dc, ReleaseDC) CALL(load_cursor, LoadCursorA) CALL(load_icon, LoadIconA) \
 	CALL(client, GetClientRect) CALL(to_screen, ClientToScreen) \
 	CALL(show_cursor, ShowCursor) CALL(focus, GetFocus) \
-	CALL(register_raw, RegisterRawInputDevices) CALL(raw_data, GetRawInputData) \
-	CALL(stretch, StretchDIBits) CALL(stretch_mode, SetStretchBltMode) \
-	CALL(set_long, SetWindowLongA) CALL(window_rect, GetWindowRect) \
+	CALL(register_raw, RegisterRawInputDevices) CALL(stretch, StretchDIBits) \
+	CALL(stretch_mode, SetStretchBltMode) CALL(set_long, SetWindowLongA) \
+	CALL(fill, PatBlt) CALL(desktop, GetDesktopWindow) \
+	CALL(iconic, IsIconic) CALL(execution_state, SetThreadExecutionState) \
+	CALL(send, SendMessageTimeoutA) CALL(post, PostMessageA) \
+	CALL(set_timer, SetTimer) CALL(queue_status, GetQueueStatus) \
+	CALL(get_placement, GetWindowPlacement) CALL(set_placement, SetWindowPlacement) \
+	CALL(no_editor, ImmDisableIME) CALL(module, GetModuleHandleA)
+
+#define PORT_SYSTEM_REPLACEABLE_IMPORTS(CALL) \
 	CALL(monitor_of, MonitorFromWindow) CALL(monitor_info, GetMonitorInfoA) \
-	CALL(fill, PatBlt) CALL(metric, GetSystemMetrics) \
-	CALL(parameter, SystemParametersInfoA) CALL(desktop, GetDesktopWindow) \
-	CALL(iconic, IsIconic) CALL(density_aware, SetProcessDPIAware) \
-	CALL(execution_state, SetThreadExecutionState) CALL(set_text, SetWindowTextA) \
-	CALL(wait_message, GetMessageA) CALL(send, SendMessageTimeoutA) \
-	CALL(post, PostMessageA) CALL(set_timer, SetTimer) \
-	CALL(queue_status, GetQueueStatus) CALL(get_placement, GetWindowPlacement) \
-	CALL(set_placement, SetWindowPlacement) CALL(map_key, MapVirtualKeyA) \
-	CALL(key_now, GetKeyState) CALL(clip_now, GetClipCursor) \
+	CALL(window_rect, GetWindowRect) CALL(metric, GetSystemMetrics) \
+	CALL(parameter, SystemParametersInfoA) CALL(set_text, SetWindowTextA) \
+	CALL(density_aware, SetProcessDPIAware) CALL(place, SetWindowPos) \
+	CALL(raw_data, GetRawInputData) CALL(map_key, MapVirtualKeyA) \
+	CALL(key_now, GetKeyState) CALL(clip, ClipCursor) \
+	CALL(clip_now, GetClipCursor) CALL(put_pointer, SetCursorPos) \
 	CALL(take_mouse, SetCapture) CALL(leave_mouse, ReleaseCapture) \
-	CALL(no_ghost, DisableProcessWindowsGhosting) CALL(no_editor, ImmDisableIME) \
-	CALL(module, GetModuleHandleA) CALL(front, GetForegroundWindow) \
-	CALL(to_front, SetForegroundWindow) CALL(text_window, GetConsoleWindow) \
-	CALL(owner, GetAncestor) \
-	CALL(ticks, GetTickCount64)
+	CALL(no_ghost, DisableProcessWindowsGhosting) \
+	CALL(ticks, GetTickCount64) CALL(default_answer, DefWindowProcA) \
+	CALL(peek, PeekMessageA) CALL(wait_message, GetMessageA) \
+	CALL(front, GetForegroundWindow) CALL(to_front, SetForegroundWindow) \
+	CALL(text_window, GetConsoleWindow) CALL(owner, GetAncestor)
+
+#define PORT_SYSTEM_OPTIONAL_CALLS(CALL) \
+	CALL(each_display, SetProcessDpiAwarenessContext) CALL(window_density, GetDpiForWindow) \
+	CALL(first_density, GetDpiForSystem) CALL(adjust_for, AdjustWindowRectExForDpi)
+
 #ifndef PORT_SYSTEM_OWN
 #define PORT_SYSTEM_OWN(name) name
 #define PORT_SYSTEM_DECLARE(member, name) __declspec(dllimport) __typeof__(*port_system.member) name;
-PORT_SYSTEM_CALLS(PORT_SYSTEM_DECLARE)
+PORT_SYSTEM_FIXED_IMPORTS(PORT_SYSTEM_DECLARE)
+PORT_SYSTEM_REPLACEABLE_IMPORTS(PORT_SYSTEM_DECLARE)
 #undef PORT_SYSTEM_DECLARE
 #endif
 
@@ -62,35 +80,10 @@ static struct
 	void **call;
 	void *own, *stand_in;
 } port_system_stand_ins[] = {
-#define STAND_IN(member, name) {#name, (void **)&port_system.member, NULL, NULL}
-	STAND_IN(monitor_of, MonitorFromWindow),
-	STAND_IN(monitor_info, GetMonitorInfoA),
-	STAND_IN(window_rect, GetWindowRect),
-	STAND_IN(metric, GetSystemMetrics),
-	STAND_IN(parameter, SystemParametersInfoA),
-	STAND_IN(set_text, SetWindowTextA),
-	STAND_IN(density_aware, SetProcessDPIAware),
-	STAND_IN(each_display, SetProcessDpiAwarenessContext),
-	STAND_IN(window_density, GetDpiForWindow),
-	STAND_IN(first_density, GetDpiForSystem),
-	STAND_IN(adjust_for, AdjustWindowRectExForDpi),
-	STAND_IN(place, SetWindowPos),
-	STAND_IN(raw_data, GetRawInputData),
-	STAND_IN(map_key, MapVirtualKeyA),
-	STAND_IN(key_now, GetKeyState),
-	STAND_IN(clip, ClipCursor),
-	STAND_IN(clip_now, GetClipCursor),
-	STAND_IN(take_mouse, SetCapture),
-	STAND_IN(leave_mouse, ReleaseCapture),
-	STAND_IN(no_ghost, DisableProcessWindowsGhosting),
-	STAND_IN(ticks, GetTickCount64),
-	STAND_IN(default_answer, DefWindowProcA),
-	STAND_IN(peek, PeekMessageA),
-	STAND_IN(wait_message, GetMessageA),
-	STAND_IN(front, GetForegroundWindow),
-	STAND_IN(to_front, SetForegroundWindow),
-	STAND_IN(text_window, GetConsoleWindow),
-	STAND_IN(owner, GetAncestor),
+#define STAND_IN(member, name) {#name, (void **)&port_system.member, NULL, NULL},
+	PORT_SYSTEM_REPLACEABLE_IMPORTS(STAND_IN)
+	PORT_SYSTEM_OPTIONAL_CALLS(STAND_IN)
+	STAND_IN(wine_version, wine_get_version)
 #undef STAND_IN
 };
 #define PORT_SYSTEM_STAND_INS (sizeof(port_system_stand_ins) / sizeof(port_system_stand_ins[0]))
@@ -101,7 +94,9 @@ static void *port_system_replacement(void *stand_in)
 	return stand_in == PORT_WINDOW_SYSTEM_LACKS ? NULL : stand_in;
 }
 
-/* Fills the table of Windows calls and substitutes any stand-ins supplied by a test. */
+/* Fill the table of Windows calls and install any stand-ins supplied
+   by a test. Return 0 if user32.dll fails to load. Otherwise return 1,
+   even if the optional display density calls or Wine's call are absent. */
 int port_system_take_calls(void)
 {
 	size_t i;
@@ -109,12 +104,15 @@ int port_system_take_calls(void)
 	if (!port_system_user)
 		return 0;
 #define PORT_SYSTEM_TAKE(member, name) port_system.member = PORT_SYSTEM_OWN(name);
-	PORT_SYSTEM_CALLS(PORT_SYSTEM_TAKE)
+	PORT_SYSTEM_FIXED_IMPORTS(PORT_SYSTEM_TAKE)
+	PORT_SYSTEM_REPLACEABLE_IMPORTS(PORT_SYSTEM_TAKE)
 #undef PORT_SYSTEM_TAKE
-	*(void **)&port_system.each_display = dlsym(port_system_user, "SetProcessDpiAwarenessContext");
-	*(void **)&port_system.window_density = dlsym(port_system_user, "GetDpiForWindow");
-	*(void **)&port_system.first_density = dlsym(port_system_user, "GetDpiForSystem");
-	*(void **)&port_system.adjust_for = dlsym(port_system_user, "AdjustWindowRectExForDpi");
+#define PORT_SYSTEM_LOOK_UP(member, name) *(void **)&port_system.member = dlsym(port_system_user, #name);
+	PORT_SYSTEM_OPTIONAL_CALLS(PORT_SYSTEM_LOOK_UP)
+#undef PORT_SYSTEM_LOOK_UP
+	port_system_ntdll = dlopen("ntdll.dll", RTLD_NOW);
+	if (port_system_ntdll)
+		*(void **)&port_system.wine_version = dlsym(port_system_ntdll, "wine_get_version");
 	for (i = 0; i < PORT_SYSTEM_STAND_INS; i++)
 	{
 		void *stand_in = port_system_stand_ins[i].stand_in;
@@ -128,7 +126,9 @@ int port_system_take_calls(void)
 void port_system_leave_calls(void)
 {
 	dlclose(port_system_user);
-	port_system_user = NULL;
+	if (port_system_ntdll)
+		dlclose(port_system_ntdll);
+	port_system_user = port_system_ntdll = NULL;
 }
 
 /* Replace a call by its Windows name, even before the window opens.
@@ -154,6 +154,25 @@ int port_window_system_stand_in(const char *name, void *call)
 uint32_t port_system_now(void)
 {
 	return (uint32_t)port_system.ticks();
+}
+
+#define PORT_SYSTEM_WAIT_STEP_NS 10000000L /* between two looks at the queue */
+#define PORT_SYSTEM_NOBODYS 0xbfffu        /* a message that nobody sends */
+void port_system_wait(uint32_t milliseconds)
+{
+	const struct timespec step = {0, PORT_SYSTEM_WAIT_STEP_NS};
+	const uint32_t from = port_system_now();
+	struct port_system_message message;
+	do
+	{
+		/* Check for a message nobody sends so Wine has to contact the
+		   desktop. A check for any message can return immediately if
+		   one is already waiting. The desktop then misses the window's
+		   requests. The check also lets this thread answer requests
+		   from other threads without removing queued messages. */
+		port_system.peek(&message, NULL, PORT_SYSTEM_NOBODYS, PORT_SYSTEM_NOBODYS, PORT_SYSTEM_LEAVE);
+		nanosleep(&step, NULL);
+	} while (port_system_now() - from < milliseconds);
 }
 
 #endif

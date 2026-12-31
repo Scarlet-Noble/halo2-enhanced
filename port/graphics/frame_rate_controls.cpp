@@ -121,7 +121,7 @@ void __stdcall player_control_submit_local_actions(real frame_seconds, real elap
 {
 	s_player_action actions[k_local_users];
 	dword user_mask = 0;
-	bool const more = port_frame_rate() > 30 && !game_mode_uses_network() && !game_time_is_paused();
+	bool const more = port_frame_rate() > 30 && !game_simulation_uses_network() && !game_time_is_paused();
 	bool const between = more && is_between_steps();
 
 	for (long user_index = 0; user_index < (long)k_local_users; user_index++)
@@ -140,6 +140,6 @@ void __stdcall player_control_submit_local_actions(real frame_seconds, real elap
 
 	/* the steps of this picture come next */
 	port_poses_note();
-	if (!g_simulation_halted && ((c_simulation_world_state *)g_simulation_shared_game)->state)
+	if (!g_simulation_halted && ((c_simulation_world_state *)g_simulation_shared_game)->role)
 		simulation_world_submit_local_actions((c_simulation_world_state *)g_simulation_shared_game, actions, user_mask);
 }

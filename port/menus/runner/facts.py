@@ -1,22 +1,25 @@
 """Read game variants, team assignments, game options and the finish countdown for the watch and the run table.
-Start with read_facts for the running game or read_builtins for the variants in the saved game cache.
+Start with read_facts for the running game or read_builtins for the variants in the saved game cache. read_fonts counts
+the text styles with a font index.
 facts_words and builtins_words format the readings. finish_lines reports each countdown."""
 import json
+import struct
 
-from runner.memory import read_word, signed
+from runner.memory import read_block, read_word, signed
 from runner.screens import MANAGER, SCREEN_ID, WINDOWS
 from runner.session import (
     MANAGER_INITIALIZED, MANAGER_SESSION, PLAYER_SLOTS, SESSION_LIVE, SESSION_MANAGER, SESSION_STATE, SLOT_COUNT,
     SLOT_FLAGS, SLOT_SIGNED_IN, SLOT_SIZE, read_session_players, session_players_words)
 
-# (tests/readings.py holds the offsets here to the source.)
-# The game's time globals (include/globals.h): whether a level runs, and its ticks from 0
+# tests/readings.py checks the variant, player slot, countdown and saved game cache offsets against the source.
+# The game's time globals (include/main/globals.h): whether a level runs, and its ticks from 0
 TIME_GLOBALS = "g_game_time_globals"
 TIME_ACTIVE, TIME_TICK = 0x0, 0x8
-# The session's game variant (s_game_variant, include/game_variant_validation.h): its game engine, 1 to 9, and three
-# bits of its flags. The pause list offers a change of teams only when bit 6 and one of the others are set
-# (mp_pause_game_can_change_teams); every type's default clears bits 5 and 6 (variant_defaults_initialize), and the
-# menus write them as settings 0xd and 0x16.
+# Read the engine number and three flag bits of the session's game variant (s_game_variant, game_variant_validation.h).
+# Engine 0 is inactive. The game types use 1 to 4 and 7 to 9.
+# The pause list offers a change of teams only when bit 6 and one of the others are set
+# (mp_pause_game_can_change_teams). Every type's default clears bits 5 and 6 (variant_defaults_initialize).
+# Settings 0xd and 0x16 control those bits respectively. The menus offer only 0x16.
 SESSION_VARIANT = 0x4db0
 VARIANT_ENGINE, VARIANT_FLAGS = 0x44, 0x48
 VARIANT_BITS = ((0, "teams"), (5, "no-team entry"), (6, "team changes"))
@@ -33,7 +36,8 @@ SLOT_TEAM, SLOT_HANDICAP = 0x1fc, 0x200                 # in a player slot: its 
 GAME_OPTIONS = "g_current_game"
 FINISH_FLAG, FINISH_TICKS = 0x1128, 0x112c
 # The lobby's game options (0xde) and the variant category screen (0xdd) list one row per setting.
-# Each row refers to a tag by index. The first long in the tag's data gives the setting number
+# An empty or missing category gets one blank row. A row can have no tag.
+# When a row refers to a tag by index, the first long in the tag's data gives the setting number
 # (c_variant_category_options_list::attach_items).
 OPTION_SCREENS = (0xdd, 0xde)
 OPTION_CATEGORY, OPTION_LIST = 0xc9c, 0xca0
@@ -45,6 +49,9 @@ TAG_SIZE, TAG_DATA = 0x10, 0x8
 # variant
 SAVED_CACHE = "g_saved_game_storage_cache"
 BUILTIN_COUNT, BUILTIN_FILES, BUILTIN_SIZE, BUILTIN_DATA, BUILTIN_MAX = 0x0, 0x4, 0x1e4, 0x4, 101
+
+# The font of each text style (include/menus_and_screens/text/font_loading.h): a number, or NO_FONT where the game's list of fonts has none for it
+FONT_TABLE, TEXT_STYLES, NO_FONT = "g_font_index_table", 11, -2
 
 
 def read_level(mem, base):
@@ -72,8 +79,9 @@ def bits_words(bits):
 
 
 def read_option_rows(mem, screen, tags):
-    """Return (category, setting indices) in screen order, or None if the list is unavailable.
-    A row with a missing or unreadable descriptor has None for its setting index."""
+    """Return (category, setting indices) in screen order.
+    Return None for the whole list if it is unavailable or a row's tag index cannot be read.
+    Keep the row with None for its setting if the index is 0xffffffff or the tag data cannot be read."""
     category = read_word(mem, screen + OPTION_CATEGORY)
     refs_list = read_word(mem, screen + OPTION_LIST)
     if category is None or not refs_list or tags is None:
@@ -132,7 +140,9 @@ def session_facts(mem, manager):
 
 
 def slot_facts(mem, slots):
-    """[team, handicap] of each player slot that is signed in, else None; None when they cannot be read."""
+    """Return a list with [team, handicap] for each signed-in player slot.
+    A slot has None if nobody is signed in or its team or handicap cannot be read.
+    Return None for the whole list if the slot address is missing or any slot's flags cannot be read."""
     players = []
     for slot in range(slots, slots + SLOT_COUNT * SLOT_SIZE, SLOT_SIZE) if slots is not None else ():
         flags = read_word(mem, slot + SLOT_FLAGS)
@@ -166,6 +176,14 @@ def facts_key(facts):
     return (json.dumps(facts.get("variant")), json.dumps(facts.get("players")), json.dumps(facts.get("options")),
             None if finish is None else (finish[0], finish[1] == 0),
             json.dumps(facts.get("session players"), sort_keys=True), json.dumps(facts.get("edited variant")))
+
+
+def read_fonts(mem, addrs):
+    """Count the text styles with a font index, or return None when the memory cannot be read.
+    Zero means every slot is empty, so the game cannot draw menu text.
+    A missing font list, an empty list or another call to fonts_initialize can leave all the slots empty."""
+    raw = read_block(mem, addrs.get(FONT_TABLE), 4 * TEXT_STYLES)
+    return None if raw is None else sum(font != NO_FONT for font in struct.unpack("<%di" % TEXT_STYLES, raw))
 
 
 def read_builtins(mem, addrs):
@@ -210,26 +228,30 @@ def builtins_words(builtins):
 
 
 def finish_lines(facts):
-    """Report when each finish countdown starts and whether it reaches zero,
-    switches off early or is still running at the last reading."""
+    """Report when each finish countdown first appears and whether it reaches zero,
+    switches off early or is still on at the last reading.
+    Only a later reading with the flag on and zero ticks left counts as reaching zero.
+    FACTS is a run's list of [second, reading] rows, each reading a dictionary from read_facts.
+    Return one line of text for each countdown."""
     out, on = [], None
+    reported_zero = False
     for at, f in facts:
         finish = f.get("finish")
         if finish is None:
             continue
         if finish[0] and on is None:
             on = (at, f.get("tick"), finish[1])
-        elif finish[0] and finish[1] == 0 and on is not None and len(on) == 3:
+            reported_zero = False
+        elif finish[0] and finish[1] == 0 and not reported_zero:
             out.append("finish countdown: on at %.1f s (tick %s, %d ticks left), ran out at %.1f s (tick %s): "
                        "%.1f s" % (on[0], on[1], on[2], at, f.get("tick"), at - on[0]))
-            # A fourth field marks a countdown already reported at zero.
-            on = on + (at,)
+            reported_zero = True
         elif not finish[0]:
-            if on is not None and len(on) == 3:
+            if on is not None and not reported_zero:
                 out.append("finish countdown: on at %.1f s (tick %s, %d ticks left), off again at %.1f s" % (
                     on[0], on[1], on[2], at))
             on = None
-    if on is not None and len(on) == 3:
+    if on is not None and not reported_zero:
         out.append("finish countdown: on at %.1f s (tick %s, %d ticks left), still on at the last reading" % on)
     return out
 

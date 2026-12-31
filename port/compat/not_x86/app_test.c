@@ -3,44 +3,29 @@
    The host also checks that the game leaves its memory and other state intact.
    check_java_range tests how the game borrows and returns Java heap pages. */
 #define _GNU_SOURCE
-#include "app.h"
+#include "app_test_library.h"
 #include "app_space.h"
 #include <dirent.h>
-#include <dlfcn.h>
 #include <pthread.h>
 #include <limits.h>
 #include <malloc.h>
 #include <signal.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define CHECK(test) do { if (!(test)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #test); exit(1); } } while (0)
-
-/* the library, and its calls as the host finds them */
-static struct
-{
-	void *handle;
-	__typeof__(&port_start) start;
-	__typeof__(&port_status) status;
-	__typeof__(&port_pause) pause;
-	__typeof__(&port_resume) resume;
-	__typeof__(&port_stop) stop;
-	__typeof__(&port_last) last;
-} game;
-
 /* Settings from the command line. With TEST_FRAMES zero or absent,
-   wait for both frame 150 and a mention of mainmenu.map in the log. */
+   wait for both frame 150 and a mention of mainmenu.map in the log.
+   With TEST_PICTURE=N the driver also waits, before it pauses the game, until the picture
+   file shows frame N or a later one. This needs HALO2_PORT_FRAME_FILE.
+   TEST_PAUSE_FRAME names a separate file for periodic pictures on the second start. */
 static struct
 {
 	struct port_setting_pair *settings;
 	size_t count;
-	const char *frame, *sound; /* the files that the settings name */
-	unsigned frames;
-	int moved;
+	const char *frame, *sound, *pause_frame; /* the files that the settings name */
+	unsigned frames, picture_frame;
+	int force_image_below_2gb;
 } wanted;
 
 static const int signals[] = {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT, SIGTERM, SIGINT, SIGHUP, SIGPIPE};
@@ -129,6 +114,7 @@ static void release_java_range(unsigned char *range)
    zeroed and writable. */
 static void check_java_range(void)
 {
+	unsigned *const borrowed_write_probe = (unsigned *)0x83000000;
 	static const struct { uintptr_t start, used; int runs; const char *name; } cases[] = {
 		{0x78000000, 0x81000000, 0, JAVA_HEAP_NAME},
 		{0x7e000000, 0, 0, JAVA_HEAP_NAME},
@@ -159,7 +145,8 @@ static void check_java_range(void)
 			CHECK(*range == 42 && (!used || *used == 43));
 			for (uintptr_t at = PORT_GAME_PLACE; at < PORT_GAME_PLACE_END; at += TEST_PAGE_BYTES)
 				CHECK(at == cases[i].used || !*(unsigned *)at);
-			*(unsigned *)0x83000000 = 1;
+			/* A returned page must be writable again. */
+			*borrowed_write_probe = 1;
 		}
 		release_java_range(range);
 	}
@@ -179,6 +166,7 @@ static struct
 	int files;
 } host;
 
+enum { HOST_LOW_WORD = 0x12345678, HOST_ADJACENT_WORD = 17 };
 #define HEAP_BYTES 0x40000000
 #define CODE_START 0x6f000000
 #define CODE_BYTES 0x6000000
@@ -234,7 +222,7 @@ static void remember_calls(void)
    The caller handles SCATTERED separately in both layouts. */
 static void visit_gap_pages(void (*visit)(uintptr_t))
 {
-	if (wanted.moved)
+	if (wanted.force_image_below_2gb)
 		for (uintptr_t at = FIRST_GAP; at <= LAST_GAP; at += GAP_STEP)
 			if (at != SCATTERED)
 				visit(at);
@@ -252,22 +240,32 @@ static void release_gap_page(uintptr_t at)
 	munmap((void *)at, TEST_PAGE_BYTES);
 }
 
-/* The two starting addresses seen for a 1 GB Java heap. Hold code
-   and scattered pages too, including the image's first choice. */
+/* Reserve the host's memory before loading the game and save the counts
+   of low mappings and open descriptors for the shutdown checks.
+   Use one of two starting addresses seen for a 1 GB Java heap.
+   Reserve space for code and scattered pages, including the image's
+   first choice. One layout leaves no room for the image above 2 GB. */
 static void hold_memory(void)
 {
 	host.low = hold(0x200000, TEST_PAGE_BYTES, PROT_READ | PROT_WRITE);
-	*host.low = 0x12345678;
-	host.heap = wanted.moved ? 0x02000000 : 0x12c00000;
+	*host.low = HOST_LOW_WORD;
+	host.heap = wanted.force_image_below_2gb ? 0x02000000 : 0x12c00000;
 	hold(host.heap, HEAP_BYTES, PROT_NONE);
 	hold(CODE_START, CODE_BYTES, PROT_NONE);
 	host.beside = hold(PORT_GAME_PLACE_END, TEST_PAGE_BYTES, PROT_READ | PROT_WRITE);
 	hold_gap_page(SCATTERED);
 	visit_gap_pages(hold_gap_page);
 	printf("PASS reserved Java heap at %#lx, code and scattered pages before dlopen\n", host.heap);
-	*host.beside = 17;
+	*host.beside = HOST_ADJACENT_WORD;
 	host.maps = low_maps();
 	host.files = descriptors();
+}
+
+/* Check that the host kept its low word and recovered its mapping and descriptor counts. */
+static void check_host_resources(void)
+{
+	CHECK(low_maps() == host.maps && *host.low == HOST_LOW_WORD);
+	CHECK(descriptors() == host.files);
 }
 
 static void check_host(void)
@@ -276,8 +274,8 @@ static void check_host(void)
 	CHECK(!strcmp(host.block, "host"));
 	free(host.block);
 	CHECK(!strcmp(getenv("HALO2_PORT_ROOT"), "host only"));
-	CHECK(low_maps() == host.maps && *host.low == 0x12345678 && descriptors() == host.files);
-	CHECK(*host.beside == 17);
+	check_host_resources();
+	CHECK(*host.beside == HOST_ADJACENT_WORD);
 }
 
 static void let_memory_go(void)
@@ -292,21 +290,13 @@ static void let_memory_go(void)
 
 /* ---- the game's side ---- */
 
-#define FIND(name) CHECK((game.name = dlsym(game.handle, "port_" #name)))
-
-static void open_library(const char *path)
+/* Returns the number of frames that a test option names. */
+static unsigned frames_of(const char *value)
 {
-	game.handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-	if (!game.handle)
-		fprintf(stderr, "%s\n", dlerror());
-	CHECK(game.handle);
-	FIND(start);
-	FIND(status);
-	FIND(pause);
-	FIND(resume);
-	FIND(stop);
-	FIND(last);
-	CHECK(game.status().state == PORT_IDLE);
+	char *end;
+	unsigned long frames = strtoul(value, &end, 10);
+	CHECK(*value >= '0' && *value <= '9' && !*end && frames <= UINT_MAX);
+	return frames;
 }
 
 /* Reads the game settings and test options by splitting each NAME=value argument in place.
@@ -318,23 +308,20 @@ static void read_words(int count, char **words)
 	wanted.count = count;
 	for (int i = 0; i < count; i++)
 	{
-		char *value = strchr(words[i], '=');
-		CHECK(value);
-		*value++ = 0;
-		wanted.settings[i] = (struct port_setting_pair){words[i], value};
+		wanted.settings[i] = split_setting(words[i]);
+		const char *value = wanted.settings[i].value;
 		if (!strcmp(words[i], "HALO2_PORT_FRAME_FILE"))
 			wanted.frame = value;
 		if (!strcmp(words[i], "HALO2_PORT_SOUND_WAV"))
 			wanted.sound = value;
+		if (!strcmp(words[i], "TEST_PAUSE_FRAME"))
+			wanted.pause_frame = value;
 		if (!strcmp(words[i], "TEST_FRAMES"))
-		{
-			char *end;
-			unsigned long frames = strtoul(value, &end, 10);
-			CHECK(*value >= '0' && *value <= '9' && !*end && frames <= UINT_MAX);
-			wanted.frames = frames;
-		}
+			wanted.frames = frames_of(value);
+		if (!strcmp(words[i], "TEST_PICTURE"))
+			wanted.picture_frame = frames_of(value);
 		if (!strcmp(words[i], "HALO2_PORT_TEST_OCCUPY"))
-			wanted.moved = !strcmp(value, "1");
+			wanted.force_image_below_2gb = !strcmp(value, "1");
 	}
 }
 
@@ -344,10 +331,25 @@ static void wait_for_end(void)
 		usleep(20000);
 }
 
+/* The frame that the picture file shows, by the notes beside it. 0 while there is none. */
+static unsigned frame_of_picture(void)
+{
+	char name[PATH_MAX], line[256];
+	unsigned frame = 0;
+	snprintf(name, sizeof(name), "%s.txt", wanted.frame ? wanted.frame : "");
+	FILE *notes = fopen(name, "r");
+	while (notes && fgets(line, sizeof(line), notes) && sscanf(line, "frame\t%u", &frame) != 1)
+		;
+	if (notes)
+		fclose(notes);
+	return frame;
+}
+
 static void first_start(void)
 {
 	char log[4096];
 	struct port_progress p;
+	int asked_for_map = 0; /* The log is short and may drop the map's line again. */
 	CHECK(!game.start(wanted.settings, wanted.count));
 	do
 	{
@@ -355,7 +357,9 @@ static void first_start(void)
 		p = game.status();
 		game.last(log, sizeof(log));
 		CHECK(p.state != PORT_ENDED);
-	} while (wanted.frames ? p.frames < wanted.frames : p.frames < 150 || !strstr(log, "mainmenu.map"));
+		asked_for_map |= strstr(log, "mainmenu.map") != NULL;
+	} while ((wanted.frames ? p.frames < wanted.frames : p.frames < 150 || !asked_for_map) ||
+		frame_of_picture() < wanted.picture_frame);
 	CHECK(low_maps() > host.maps && p.stacks > 1 && p.mappings > 1);
 	CHECK(host.allocation == dlsym(RTLD_DEFAULT, "malloc") && host.release == dlsym(RTLD_DEFAULT, "free"));
 	CHECK(host.creation == dlsym(RTLD_DEFAULT, "pthread_create"));
@@ -374,7 +378,7 @@ static void check_pause(void)
 		CHECK(!stat(wanted.frame, &picture) && picture.st_size > BMP_HEADER_BYTES);
 	if (wanted.sound)
 		CHECK(!stat(wanted.sound, &audio) && audio.st_size > WAV_HEADER_BYTES);
-	usleep(400000);
+	usleep(400000); /* No output or clock change across two picture intervals. */
 	if (wanted.frame)
 		CHECK(!stat(wanted.frame, &after) && !memcmp(&picture.st_mtim, &after.st_mtim, sizeof(after.st_mtim)));
 	if (wanted.sound)
@@ -385,6 +389,11 @@ static void check_pause(void)
 	CHECK(p.frames == game.status().frames && p.nanoseconds == game.status().nanoseconds);
 	printf("PASS pause at frame %lu, %lu ns, %u stacks, %u mappings\n",
 		p.frames, p.nanoseconds, p.stacks, p.mappings);
+}
+
+static void check_resume(void)
+{
+	const struct port_progress p = game.status();
 	CHECK(!game.resume());
 	while (game.status().frames < p.frames + 3)
 	{
@@ -414,26 +423,47 @@ static void check_stop(void)
 		p.result, p.stacks, p.mappings, low_maps(), host.maps, descriptors(), host.files);
 	CHECK(p.state == PORT_ENDED && !p.result && !p.stacks && !p.mappings);
 	CHECK(strstr(log, "ended with status 0"));
-	CHECK(low_maps() == host.maps && *host.low == 0x12345678);
-	CHECK(descriptors() == host.files);
+	check_host_resources();
 	puts("PASS ended, low mappings, stacks and files released");
+}
 
-	/* Disable output to the first run's picture and sound files. */
+static void configure_second_start(void)
+{
+	/* Keep the numbered picture and sound intact. The pause check on
+	   the second start needs a picture the running game would replace. */
 	for (size_t i = 0; i < wanted.count; i++)
-		if (wanted.settings[i].value == wanted.frame || wanted.settings[i].value == wanted.sound)
-			wanted.settings[i].value = "";
+	{
+		struct port_setting_pair *setting = &wanted.settings[i];
+		if (setting->value == wanted.sound)
+			setting->value = "";
+		if (setting->value == wanted.frame)
+			setting->value = wanted.pause_frame ? wanted.pause_frame : "";
+		if (wanted.pause_frame && !strcmp(setting->name, "HALO2_PORT_FRAME_NUMBER"))
+			setting->value = "";
+	}
+	wanted.frame = wanted.pause_frame;
+	wanted.sound = NULL;
 }
 
 static void check_stop_while_paused(void)
 {
 	CHECK(!game.start(wanted.settings, wanted.count));
-	while (game.status().frames < 2)
+	while (game.status().frames < 2 || (wanted.pause_frame && frame_of_picture() < 2))
 	{
 		CHECK(game.status().state != PORT_ENDED);
 		usleep(20000);
 	}
-	CHECK(!game.pause());
+	if (wanted.pause_frame)
+		check_pause();
+	else
+		CHECK(!game.pause());
 	CHECK(!game.stop());
+	if (wanted.pause_frame)
+	{
+		for (size_t i = 0; i < wanted.count; i++)
+			if (wanted.settings[i].value == wanted.pause_frame)
+				wanted.settings[i].value = "";
+	}
 	CHECK(game.status().state == PORT_ENDED && !game.status().result);
 	puts("PASS second start, stop while paused");
 }
@@ -454,12 +484,13 @@ static void check_end_by_itself(void)
    The diagnostic must name the file, while the low map must omit its name and permissions. */
 static void check_taken_page(void)
 {
-	char log[4096];
+	const uintptr_t graphics_page = 0x83144000;
+	char log[4096], expected[sizeof("ffffffff+")];
 	int file = memfd_create("occupied-by-host", MFD_CLOEXEC);
 	CHECK(file >= 0 && !ftruncate(file, TEST_PAGE_BYTES));
-	unsigned *fixed = mmap((void *)0x83144000, TEST_PAGE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE, file, 0);
+	unsigned *fixed = mmap((void *)graphics_page, TEST_PAGE_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE, file, 0);
 	close(file);
-	CHECK(fixed == (void *)0x83144000);
+	CHECK(fixed == (void *)graphics_page);
 	*fixed = 42;
 	CHECK(!game.start(wanted.settings, wanted.count));
 	wait_for_end();
@@ -467,7 +498,8 @@ static void check_taken_page(void)
 	game.last(log, sizeof(log));
 	CHECK(game.status().result == 2 && strstr(log, "fixed place") && *fixed == 42);
 	char *map = strstr(log, "low map");
-	CHECK(strstr(log, "occupied-by-host") && map && strstr(map, "83144000+"));
+	snprintf(expected, sizeof(expected), "%lx+", (unsigned long)graphics_page);
+	CHECK(strstr(log, "occupied-by-host") && map && strstr(map, expected));
 	CHECK(!strstr(map, "occupied-by-host") && !strstr(map, "rw-"));
 	munmap(fixed, TEST_PAGE_BYTES);
 	puts("PASS occupied graphics page preserved, no exec");
@@ -484,9 +516,11 @@ int main(int argc, char **argv)
 	open_library(argv[1]);
 	first_start();
 	check_pause();
+	check_resume();
 	check_host_thread();
 	check_signals();
 	check_stop();
+	configure_second_start();
 	check_stop_while_paused();
 	check_end_by_itself();
 	check_taken_page();

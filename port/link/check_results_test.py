@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
-"""Report checks in the link tests. Run this file to check the output and failure lists."""
+"""CheckResults prints the results of a test's checks and keeps the names of those that failed.
+loops_test.py, name_report_test.py and saved_state_test.py import it from here.
+
+Run this file to test it, and to test that check_given_up in first_start_tests/damaged.py
+shows the lines it looked at when a check fails."""
 
 import contextlib
 import io
+import sys
 import unittest
+from pathlib import Path
 
 
 class CheckResults:
@@ -39,7 +45,8 @@ class TestCheckResults(unittest.TestCase):
             "FAIL first: (1, 'two')", "ok   second", "FAIL third: ()", "FAILED: 2", "all checks passed"])
 
     def test_failure_shows_the_lines_that_were_checked(self):
-        import first_start_test as first
+        sys.path.append(str(Path(__file__).resolve().parents[1]))
+        from first_start_tests import damaged
 
         reports, evidence = {}, []
 
@@ -52,8 +59,8 @@ class TestCheckResults(unittest.TestCase):
             self.assertFalse(good)
             evidence.append(seen[-1])
 
-        first.check_given_up(check, "test", said)
-        self.assertEqual(len(reports), len(first.GIVEN_UP) + 1)
+        damaged.check_given_up(check, "test", said)
+        self.assertEqual(len(reports), len(damaged.GIVEN_UP) + 1)
         self.assertEqual(evidence, list(reports.values()))
 
 

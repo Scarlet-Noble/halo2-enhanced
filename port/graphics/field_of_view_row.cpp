@@ -36,9 +36,9 @@
 
 /* pause_game.cpp */
 void pause_game_list_choose_revert(c_ui_widget *screen);
-void pause_game_list_choose_restart_level(c_ui_widget *screen, s_controller_reference **controller);
-void pause_game_list_choose_settings(c_ui_screen *screen, s_controller_reference **controller);
-void pause_game_list_choose_quit(c_ui_widget *screen, s_controller_reference **controller);
+void pause_game_list_choose_restart_level(c_ui_widget *screen, s_widget_event_header **controller);
+void pause_game_list_choose_settings(c_ui_screen *screen, s_widget_event_header **controller);
+void pause_game_list_choose_quit(c_ui_widget *screen, s_widget_event_header **controller);
 
 /* menu_screens.cpp's own names for the screen's labels and texts */
 enum
@@ -73,7 +73,7 @@ static inline bool is_view_row(long row)
 class c_port_pause_row : public c_pause_game_list_item
 {
 public:
-	virtual bool handle_event(s_widget_event *event);
+	virtual bool on_event(s_widget_event *event);
 };
 
 class c_port_pause_list : public c_ui_item_list
@@ -85,7 +85,7 @@ public:
 	virtual long get_item_count() { return k_pause_game_item_count + (port_view_degrees() != 0); }
 	virtual void bind_item_row(c_ui_widget *widget, long unused);
 
-	void handle_item(s_controller_reference **controller, long *item);
+	void handle_item(s_widget_event_header **controller, long *item);
 
 	c_port_pause_row items[k_most_rows];
 	c_list_item_handler handler;
@@ -97,7 +97,7 @@ public:
 	c_port_pause_screen(long channel, long window_slot, word user_flags);
 
 	virtual void update_tree();
-	virtual bool handle_event(s_widget_event *event);
+	virtual bool on_event(s_widget_event *event);
 	virtual void load(void *parameters);
 	virtual screen_load_proc get_load_proc();
 
@@ -107,7 +107,7 @@ public:
 
 /* ---- the rows ---- */
 
-bool c_port_pause_row::handle_event(s_widget_event *event)
+bool c_port_pause_row::on_event(s_widget_event *event)
 {
 	if ((event->type == _widget_event_left || event->type == _widget_event_right) &&
 		is_view_row(datum_index & k_record_pool_index_mask))
@@ -116,14 +116,14 @@ bool c_port_pause_row::handle_event(s_widget_event *event)
 		((c_port_pause_list *)parent)->bind_item_row(this, 0);
 		return true;
 	}
-	return c_pause_game_list_item::handle_event(event);
+	return c_pause_game_list_item::on_event(event);
 }
 
 c_port_pause_list::c_port_pause_list(word user_flags) :
 	c_ui_item_list(user_flags),
 	handler(this, (list_item_method)&c_port_pause_list::handle_item)
 {
-	data = user_interface_data_new("pause game list", get_item_count(), sizeof(s_list_item_datum));
+	data = user_interface_data_new("pause game list", get_item_count(), sizeof(s_list_item_record));
 	record_pool_activate(data);
 	for (long i = 0; i < data->maximum_count; i++)
 		record_pool_allocate(data);
@@ -148,7 +148,7 @@ static void view_row_text(word out[k_short_ui_text_capacity])
 void c_port_pause_list::bind_item_row(c_ui_widget *widget, long unused)
 {
 	c_label_widget_base *text = (c_label_widget_base *)widget->find_child(_ui_widget_label, 0, false);
-	long const row = (short)widget_item(widget)->datum_index;
+	long const row = (short)widget_as_list_row(widget)->datum_index;
 	long string_handle = NONE;
 	if (!text)
 		return;
@@ -156,7 +156,7 @@ void c_port_pause_list::bind_item_row(c_ui_widget *widget, long unused)
 	{
 		word words[k_short_ui_text_capacity];
 		view_row_text(words);
-		text->widget_get_text_buffer()->set_text(words);
+		text->widget_get_text()->set_text(words);
 		return;
 	}
 	switch (row)
@@ -182,7 +182,7 @@ void c_port_pause_list::bind_item_row(c_ui_widget *widget, long unused)
 	text->widget_text_set_from_screen(string_handle);
 }
 
-void c_port_pause_list::handle_item(s_controller_reference **controller, long *item)
+void c_port_pause_list::handle_item(s_widget_event_header **controller, long *item)
 {
 	c_ui_screen *screen = get_screen();
 	long const row = *item & k_record_pool_index_mask;
@@ -245,14 +245,14 @@ screen_load_proc c_port_pause_screen::get_load_proc()
 	return campaign_pause_screen_create;
 }
 
-bool c_port_pause_screen::handle_event(s_widget_event *event)
+bool c_port_pause_screen::on_event(s_widget_event *event)
 {
 	if (event->type == _widget_event_button && (event->param == _gamepad_button_back || event->param == _gamepad_button_b))
 	{
 		start_animation(_widget_animation_close);
 		return true;
 	}
-	return c_ui_screen::handle_event(event);
+	return c_ui_screen::on_event(event);
 }
 
 void c_port_pause_screen::load(void *parameters)
@@ -276,7 +276,7 @@ void c_port_pause_screen::load(void *parameters)
 /* the level's objectives, one a line behind a box */
 static void write_objectives(c_ui_widget *label, word *buffer)
 {
-	c_ui_text_base *const text = label->widget_get_text_buffer();
+	c_ui_text_base *const text = label->widget_get_text();
 	long const strings = g_scenario->objectives_string_list_index;
 	if (!text)
 		return;

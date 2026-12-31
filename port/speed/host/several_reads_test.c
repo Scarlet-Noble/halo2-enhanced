@@ -1,24 +1,30 @@
-/* port/speed/host/several_reads_test.c: a texture read several times along a
-   pixel's longer side (the anisotropic filter) and the alpha state of a stage
-   of mode 6, in the software path (graphics_samplers.c, "the anisotropic
-   filter"), a host C test of port/speed/test.py's.
+/* port/speed/host/several_reads_test.c: a host C test of port/speed/test.py's
+   for two things in the software path. One is a texture read several times
+   along a pixel's longer side (graphics_samplers.c, "the anisotropic
+   filter"). The other is the alpha kill of a stage of texture mode 6
+   (PORT_MODE_BUMP): it leaves out a pixel whose texel has an alpha of 0.
+   Mode 6 moves a stage's read by an earlier stage's texel. Here nothing
+   moves it.
 
    Start at test_one to see how the test sets up a draw. In main, the test
-   checks its pixels against test_colour for the filter or test_nearest
-   for the alpha test.
+   checks its pixels against test_color for the filter or test_nearest
+   for the alpha kill.
 
    Each draw covers the target with two triangles or a mesh of small ones, on a
-   plane seen at a slant or straight on. Its pixels give one stage's texel, or
-   two stages' product with the first stage's alpha, the textures random colours with all their levels; a
-   stage asks for up to four reads, for two, or for one. A pixel's colour is
-   worked out here from the rule alone, in double precision, with this file's
-   own texel reads. Each channel may differ by at most 1 on a scale of 0 to
-   255. The test skips and counts pixels near a change in the number of reads
-   or in which side is longer. For the alpha test it skips pixels near a
-   texel edge. Every
-   seventh draw is of the other kind: a stage of mode 6 that is not moved,
-   whose texels' alpha is 0 or not, with the stage's alpha state on or off:
-   with it on, a pixel of alpha 0 must be left as it was.
+   plane seen at a slant or straight on. The textures have random colors and
+   all their levels except in mode 6, which uses only level 0.
+   A pixel gives one stage's texel, or the product of two
+   stages' texels with the first stage's alpha. A stage asks for up to four
+   reads, for two, or for one. The expected color is worked out here from the
+   rule alone, in double precision, with this file's own texel reads. Each
+   channel may differ by at most 1 on a scale of 0 to 255. The test skips and
+   counts pixels near a change in the number of reads or in which side is
+   longer.
+
+   Every seventh draw is for the alpha kill instead: one stage of mode 6 that
+   is not moved, whose texels' alpha is 0 or not, with the kill on or off.
+   With it on, a pixel of alpha 0 must be left as it was. Here the test skips
+   and counts pixels near a texel edge.
 
    Prints "several_reads: <draws> draws, <pixels> pixels, <passed> passed over,
    <several> of several reads, <killed> left out, <wrong> wrong, sum <a
@@ -36,11 +42,16 @@
 #define TEST_MEMORY (TEST_WAITING * 2 * TEST_ROOM)
 #include "test_video_memory.h"
 
+/* Format holds the level count and the base-two exponents of the dimensions. */
+enum { TEST_LEVELS_SHIFT = 16, TEST_WIDTH_SHIFT = 20, TEST_HEIGHT_SHIFT = 24, TEST_FIELD_MASK = 15 };
+
 int port_container_level(struct D3DPixelContainer const *container, DWORD face, UINT level, struct port_level *out)
 {
-	DWORD across = (container->Format >> 20) & 15, down = (container->Format >> 24) & 15, i;
+	DWORD const across = (container->Format >> TEST_WIDTH_SHIFT) & TEST_FIELD_MASK;
+	DWORD const down = (container->Format >> TEST_HEIGHT_SHIFT) & TEST_FIELD_MASK;
+	DWORD i;
 	DWORD offset = 0, width = 0, height = 0;
-	if (face || level >= ((container->Format >> 16) & 15))
+	if (face || level >= ((container->Format >> TEST_LEVELS_SHIFT) & TEST_FIELD_MASK))
 		return 0;
 	for (i = 0; i <= level; i++)
 	{
@@ -60,6 +71,9 @@ int port_container_level(struct D3DPixelContainer const *container, DWORD face, 
 
 #define TEST_WIDTH 96
 #define TEST_HEIGHT 64
+#define TEST_MIN_STEP 4
+#define TEST_MESH_COLUMNS ((TEST_WIDTH + TEST_MIN_STEP - 1) / TEST_MIN_STEP)
+#define TEST_MESH_ROWS ((TEST_HEIGHT + TEST_MIN_STEP - 1) / TEST_MIN_STEP)
 #define TEST_NEAR 0.002
 #define TEST_BEFORE 0x40302010u      /* what a pixel holds before its draw */
 
@@ -117,9 +131,9 @@ static void test_read(struct test_stage const *s, double u, double v, double lev
 	}
 }
 
-/* a stage's colour at a pixel, 0 to 255 a part; the number of its reads,
+/* a stage's color at a pixel, 0 to 255 a part; the number of its reads,
    or 0 near a change of count or of longer side */
-static unsigned test_colour(struct test_draw const *d, struct test_stage const *s, double x, double y, double out[4])
+static unsigned test_color(struct test_draw const *d, struct test_stage const *s, double x, double y, double out[4])
 {
 	double q = test_plane_at(&d->q, x, y), at[2], across[2], down[2], longer, shorter, level;
 	double const *along;
@@ -199,14 +213,13 @@ static void test_corner(struct test_draw const *d, struct port_triangle *t, unsi
 				(double)(1u << (c ? d->stage[k].down : d->stage[k].across)));
 }
 
-/* stage K of the draw: its texture of random colours in the slot's memory, its
-   places at any slant and size, and the settings of the device's stage OF */
-static void test_random_stage(struct test_draw *d, unsigned k, unsigned slot, unsigned of)
+/* Fill DRAW_STAGE with random texels and coordinates and bind its texture to DEVICE_STAGE. */
+static void test_random_stage(struct test_draw *d, unsigned draw_stage, unsigned slot, unsigned device_stage)
 {
-	struct test_stage *s = &d->stage[k];
-	struct D3DPixelContainer *t = &test_textures[slot][k];
-	DWORD *state = D3D__TextureState[of];
-	BYTE *memory = test_memory + (slot * 2 + k) * TEST_ROOM;
+	struct test_stage *s = &d->stage[draw_stage];
+	struct D3DPixelContainer *t = &test_textures[slot][draw_stage];
+	DWORD *state = D3D__TextureState[device_stage];
+	BYTE *memory = test_memory + (slot * 2 + draw_stage) * TEST_ROOM;
 	int const mode6 = d->mode != TEST_FILTERED;
 	double turn = 6.2831853 * test_part(), first = pow(2.0, 5.0 * test_part() - 1.0), second = first * pow(2.0, 6.0 * test_part() - 3.0);
 	unsigned i, levels;
@@ -233,7 +246,7 @@ static void test_random_stage(struct test_draw *d, unsigned k, unsigned slot, un
 	s->place[0].at = 100.0 * test_part() - 50.0;
 	s->place[1].at = 100.0 * test_part() - 50.0;
 	/* a stage at the other's own places, its texture the same size */
-	if (k && test_next(2))
+	if (draw_stage && test_next(2))
 	{
 		memcpy(s->place, d->stage[0].place, sizeof(s->place));
 		s->across = d->stage[0].across;
@@ -244,8 +257,9 @@ static void test_random_stage(struct test_draw *d, unsigned k, unsigned slot, un
 	levels = (s->across > s->down ? s->across : s->down) + 1;
 	memset(t, 0, sizeof(*t));
 	t->Data = TEST_PHYSICAL + (DWORD)(memory - test_memory);
-	t->Format = D3DFMT_A8R8G8B8 << 8 | 2u << 4 | (mode6 ? 1 : levels) << 16 | s->across << 20 | s->down << 24;
-	port_graphics.textures[of] = (struct D3DBaseTexture *)t;
+	t->Format = D3DFMT_A8R8G8B8 << 8 | 2u << 4 | (mode6 ? 1 : levels) << TEST_LEVELS_SHIFT |
+		s->across << TEST_WIDTH_SHIFT | s->down << TEST_HEIGHT_SHIFT;
+	port_graphics.textures[device_stage] = (struct D3DBaseTexture *)t;
 	state[D3DTSS_ADDRESSU] = state[D3DTSS_ADDRESSV] = D3DTADDRESS_WRAP;
 	state[D3DTSS_MAGFILTER] = state[D3DTSS_MINFILTER] = mode6 ? D3DTEXF_POINT :
 		s->most > 1 ? TEST_ANISOTROPIC : D3DTEXF_LINEAR;
@@ -256,8 +270,10 @@ static void test_random_stage(struct test_draw *d, unsigned k, unsigned slot, un
 		memcpy(&state[D3DTSS_MIPMAPLODBIAS], &bias, sizeof(bias));
 }
 
-/* the target covered by squares of STEP pixels, two triangles each, or by one
-   rectangle (0); the triangles */
+/* Fills TRIANGLES with a mesh that covers the target and returns the
+   triangle count. Each square has sides of STEP pixels and takes two
+   triangles. The last row and column stop at the target's edges.
+   A STEP of zero gives one rectangle of two triangles. */
 static unsigned test_mesh(struct test_draw const *d, struct port_triangle *triangles, unsigned step, unsigned const at[2])
 {
 	unsigned const wide = step ? step : TEST_WIDTH, high = step ? step : TEST_HEIGHT;
@@ -280,9 +296,9 @@ static unsigned test_mesh(struct test_draw const *d, struct port_triangle *trian
 static void test_one(struct test_draw *d, unsigned slot, unsigned number)
 {
 	static struct port_pixel_state pixel;
-	static struct port_triangle triangles[2 * 24 * 16];
+	static struct port_triangle triangles[2 * TEST_MESH_COLUMNS * TEST_MESH_ROWS];
 	struct port_target target = test_target_of(d->target, TEST_WIDTH, TEST_HEIGHT);
-	unsigned at[2], k, step = test_next(2) ? 0 : 4 + 4 * test_next(3);
+	unsigned at[2], k, step = test_next(2) ? 0 : TEST_MIN_STEP * (1 + test_next(3));
 	int slanted = test_next(4) != 0;
 	int const mode6 = number % 7 == 6;
 	D3DPIXELSHADERDEF *program = &port_graphics.pixel_shader_program;
@@ -345,28 +361,28 @@ int main(int argc, char **argv)
 			unsigned bad = 0, first = 0;
 			for (k = 0; k < TEST_WIDTH * TEST_HEIGHT; k++)
 			{
-				double x = k % TEST_WIDTH + 0.5, y = k / TEST_WIDTH + 0.5, colour[2][4], part;
+				double x = k % TEST_WIDTH + 0.5, y = k / TEST_WIDTH + 0.5, stage_colors[2][4], part;
 				unsigned reads = 0, more = 0;
 				DWORD word = d->target[k];
 				int c, off = 0;
 				sum = test_sum(sum, word);
 				if (d->mode != TEST_FILTERED)
 				{
-					if (!test_nearest(d, &d->stage[0], x, y, colour[0]))
+					if (!test_nearest(d, &d->stage[0], x, y, stage_colors[0]))
 					{
 						passed++;
 						continue;
 					}
 				}
-				else if (!(reads = test_colour(d, &d->stage[0], x, y, colour[0])) ||
-					(d->stages == 2 && !(more = test_colour(d, &d->stage[1], x, y, colour[1]))))
+				else if (!(reads = test_color(d, &d->stage[0], x, y, stage_colors[0])) ||
+					(d->stages == 2 && !(more = test_color(d, &d->stage[1], x, y, stage_colors[1]))))
 				{
 					passed++;
 					continue;
 				}
 				pixels++;
 				several += reads > 1 || more > 1;
-				if (d->mode == TEST_MODE_6_KILL && colour[0][3] == 0.0)
+				if (d->mode == TEST_MODE_6_KILL && stage_colors[0][3] == 0.0)
 				{
 					killed++;
 					off = word != TEST_BEFORE;
@@ -375,9 +391,9 @@ int main(int argc, char **argv)
 				{
 					for (c = 0; c < 4; c++)
 					{
-						part = colour[0][c];
+						part = stage_colors[0][c];
 						if (d->stages == 2 && c < 3)
-							part *= colour[1][c] / 255.0;
+							part *= stage_colors[1][c] / 255.0;
 						off |= fabs(part - (double)(word >> (c == 3 ? 24 : 16 - 8 * c) & 255)) > 1.0;
 					}
 				}

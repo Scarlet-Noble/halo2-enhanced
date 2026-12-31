@@ -1,26 +1,27 @@
-// Compares the render request for an object without a depth group. Checks the
-// depth group type separately because the console code can leave it unset.
+// Compares the render request for an object without a depth group. A depth group keeps
+// transparent surfaces together in draw order. Checks the depth group type separately
+// because the console code can leave it unset.
 // @part a agree: selected fields of the render request apart from its depth group type
 // @part b differ: the depth group type
 
-#include "../../../src/visible_object_submit.cpp"
+#include "../../../src/rendering/visible_object_submit.cpp"
 #include "numbers.h"
 
 s_render_view_storage g_render_view_storage;
 s_record_pool *g_object_headers;
 s_tag_instance *g_tag_instances;
 real g_render_object_screen_size_scale = 0.75f;
-static s_visibility_query port_pool;
+static s_visibility_query port_query;
 static s_object_render_request port_object;
 static bool port_seen;
 
 void visibility_move_lit_models_first(s_visibility_query *) {}
 dword visibility_get_geometry_flags(s_visibility_query const *, word flags) { return flags * 3; }
 
-void object_get_distance_fades(long, real distance, byte *level, byte *other)
+void object_get_distance_fades(long, real distance, byte *object_opacity, byte *shadow_opacity)
 {
-	*level = 1 + (byte)(distance * 0.01f);
-	*other = 0;
+	*object_opacity = 1 + (byte)(distance * 0.01f);
+	*shadow_opacity = 0;
 }
 
 /* Prepares a test batch with one first-person model and no overlays. */
@@ -45,20 +46,20 @@ static void port_test(void)
 	static s_record_pool pool;
 	static s_object_header_datum record;
 	static s_object_common_datum instance;
-	static byte list_memory[sizeof(c_entry_list)];
-	c_entry_list &list = *(c_entry_list *)list_memory;
-	static short flags, markers;
-	static long objects;
+	static byte list_memory[sizeof(c_visible_item_list)];
+	c_visible_item_list &list = *(c_visible_item_list *)list_memory;
+	static short flags, cluster_mask_index;
+	static long object_index;
 	long counter = 0;
 
 	record.object = &instance;
 	pool.data = (byte *)&record;
 	g_object_headers = &pool;
 	list.count = 1;
-	list.entry_flags = &flags;
-	list.item_indices = &objects;
-	list.cluster_mask_indices = &markers;
-	port_pool.lists[_visibility_list_objects] = &list;
+	list.item_flags = &flags;
+	list.item_indices = &object_index;
+	list.cluster_mask_indices = &cluster_mask_index;
+	port_query.lists[_visibility_list_objects] = &list;
 	for (unsigned int i = 0; i < sizeof(g_render_view_storage) / sizeof(real); i++)
 		((real *)&g_render_view_storage)[i] = port_between(-2.0f, 2.0f);
 	for (int i = 0; i < 20000; i++)
@@ -68,11 +69,11 @@ static void port_test(void)
 		instance.bounds_center.z = port_between(-50.0f, 50.0f);
 		instance.bounds_radius = port_between(0.1f, 5.0f);
 		flags = (short)(port_step() >> 16);
-		markers = (short)(port_step() >> 30) - 1;
-		port_pool.mode = modes[i % NUMBEROF(modes)];
+		cluster_mask_index = (short)(port_step() >> 30) - 1;
+		port_query.mode = modes[i % NUMBEROF(modes)];
 		port_seen = false;
 		port_dirty((long)port_step());
-		visibility_submit_object(&port_pool, 0, false, &counter, i, true);
+		visibility_submit_object(&port_query, 0, false, &counter, i, true);
 		s_object_render_request const &o = port_object;
 		long const found[] = { port_seen, o.object_index, port_bits(o.bounds_radius), (long)o.geometry_flags, (long)o.part_visibility_flags,
 			port_bits(o.projected_diameter), port_bits(o.camera_distance), o.distance_opacity, o.cluster_mask_index, o.depth_group_index, o.has_depth_group,

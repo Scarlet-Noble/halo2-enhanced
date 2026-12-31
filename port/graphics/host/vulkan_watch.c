@@ -11,15 +11,12 @@
 
 #define X(name, result, arguments) result (*real_##name) arguments;
 PORT_VULKAN_CALLS(X)
+PORT_VULKAN_CALLS_ASKED(X)
 #undef X
 VkResult (*real_version)(uint32_t *);
 VkResult (*real_layers)(uint32_t *, VkLayerProperties *);
 void (*real_props2)(VkPhysicalDevice, port_vk_physical_device_properties2 *);
 void (*real_features2)(VkPhysicalDevice, port_vk_physical_device_features2 *);
-VkResult (*real_image_most)(VkPhysicalDevice, uint32_t, uint32_t, uint32_t, VkFlags, VkFlags,
-	VkImageFormatProperties *);
-VkResult (*real_flush)(VkDevice, uint32_t, const mapped_range *),
-	(*real_invalidate)(VkDevice, uint32_t, const mapped_range *);
 pthread_mutex_t watch_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 pthread_mutex_t commands_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 /* held while the report or the failures asked for are read or changed: the program's threads come to both side by side,
@@ -32,7 +29,7 @@ int option_no_draw;
 int option_joins;
 unsigned long driver_pipelines;
 double driver_time, driver_longest;
-int family_computes[16], family_open;
+int family_computes[FAMILY_LIMIT], family_open;
 int card_played, option_not_coherent;
 char const *families_played;
 struct memory_kind memory_kinds[8];
@@ -40,6 +37,7 @@ uint32_t memory_kind_count, heap_count, image_kinds, buffer_kinds;
 double heap_mb[4], heap_live[4];
 VkBool32 features_on[PORT_VK_FEATURE_WORDS], last_features_on[PORT_VK_FEATURE_WORDS];
 int order_on, last_order_on;
+VkFlags order_parts, last_order_parts;
 uint32_t asked_version = VK_API_VERSION_1_0;
 unsigned long serials_given, samplers_live;
 double option_memory_mb, option_seen_mb;
@@ -61,7 +59,8 @@ static int report_count;
 
 /* ---- the report ---- */
 
-/* the whole report, written anew each time: what the program came to at the last write */
+/* Write the whole report to the file that WATCH_LOG names, or do nothing without that setting. Each call replaces the
+   file, so it holds what the program came to at the last write. */
 void write_log(void)
 {
 	char const *path = getenv("WATCH_LOG");
@@ -92,7 +91,8 @@ void write_log(void)
 	pthread_mutex_unlock(&lists_lock);
 }
 
-/* a broken rule: a line of the report for each text, and how many times it came */
+/* Record a broken rule. The report has one line for each different text, with how many times it came.
+   A new text also writes the report out. After REPORTS_MOST different texts, new ones are dropped. */
 void report(char const *format, ...)
 {
 	char text[sizeof(reports[0].text)];
@@ -137,7 +137,8 @@ void device_lose(void)
 	device_is_lost = 1;
 }
 
-/* one more call of this name: 1 when it is one of those to fail, and with which result */
+/* Count one more call of this name. Return 1 and set *result if it is one of those to fail, else return 0.
+   A result of VK_ERROR_DEVICE_LOST also loses the open device. */
 int call_fails(char const *name, int *result)
 {
 	int i, hit = 0;
@@ -193,8 +194,9 @@ int device_silent(void)
 	return device_hangs && !(v && milliseconds() - device_hangs_from >= atof(v));
 }
 
-/* a wait of T nanoseconds on a device that hangs: a second of it at the most, as nothing will come. One of over a minute
-   is meant to have no end, and is reported */
+/* Simulate a wait of t nanoseconds on a device that does not answer.
+   Sleep for at most one second because no answer will come.
+   Treat a wait longer than a minute as unlimited. Report it and return without sleeping. */
 void wait_that_hangs(char const *name, uint64_t t)
 {
 	struct timespec const rest = { t < 1000000000u ? 0 : 1, t < 1000000000u ? (long)t : 0 };
@@ -207,8 +209,10 @@ void wait_that_hangs(char const *name, uint64_t t)
 int devices_opened;
 long device_submits;
 
-/* the open device's number in a setting that lists one for each device in turn, WATCH_LOST or WATCH_HANG: which of its
-   submissions is meant; 0: it has none */
+/* Returns the submission number that WATCH_LOST or WATCH_HANG selects for the open device.
+   The setting lists one number per device in opening order, separated by commas.
+   Only devices for which the backend calls vkGetDeviceQueue count.
+   Returns zero if the setting gives no number for this device. */
 long submission_asked(char const *setting)
 {
 	char const *v = getenv(setting);
@@ -221,13 +225,15 @@ long submission_asked(char const *setting)
 
 /* ---- WATCH_NODRAW: what the driver is not asked ---- */
 
-/* in the place of any call that has nothing to give back: it reads none of its arguments */
+/* Skip a driver call that has no output to fill. Ignore all arguments.
+   Calls that expect a result get VK_SUCCESS. */
 static VkResult driver_not_asked(void)
 {
 	return 0;
 }
 
-/* in the place of any call that makes an object: a name that no other one has */
+/* Give a simulated fence, image, image view, framebuffer or memory allocation
+   a unique handle and return VK_SUCCESS. */
 static VkResult own_handle(VkDevice d, const void *i, const void *a, uint64_t *handle)
 {
 	static uint64_t last;
@@ -235,8 +241,8 @@ static VkResult own_handle(VkDevice d, const void *i, const void *a, uint64_t *h
 	return 0;
 }
 
-/* the commands, the submissions, the images and the memory are this library's own; the shaders and pipelines stay the
-   driver's */
+/* Replace the driver's vkCmd calls and the calls listed here for WATCH_NODRAW. The commands, the submissions, the images
+   and the memory are then this library's own. The shaders and pipelines stay the driver's. */
 static void driver_ask_less(void)
 {
 #define X(name, result, arguments) \
@@ -267,6 +273,9 @@ static void driver_ask_less(void)
 	OWN(vkBindBufferMemory, driver_not_asked);
 	OWN(vkGetImageMemoryRequirements, own_image_size);
 	OWN(vkMapMemory, own_bytes);
+	/* check_ranges still tracks visibility when there is no driver call. */
+	real_vkFlushMappedMemoryRanges = NULL;
+	real_vkInvalidateMappedMemoryRanges = NULL;
 	OWN(vkGetQueryPoolResults, own_counts);
 #undef OWN
 }
@@ -276,8 +285,13 @@ static void driver_ask_less(void)
 /* the host's loader opened, and the settings read */
 __attribute__((constructor)) static void watch_start(void)
 {
-	/* where hosts keep a 32-bit program's loader (opened by its whole path: the bare name is this library's) */
-	static char const *const places[] = { "/usr/lib/i386-linux-gnu/", "/usr/lib32/", "/lib/i386-linux-gnu/",
+	/* Use the system loader's full name. The bare name is this library's. */
+	static char const *const places[] = {
+#if defined(__x86_64__)
+		"/usr/lib/x86_64-linux-gnu/", "/usr/lib64/", "/lib/x86_64-linux-gnu/",
+#else
+		"/usr/lib/i386-linux-gnu/", "/usr/lib32/", "/lib/i386-linux-gnu/",
+#endif
 		"/usr/lib/", "/lib/" };
 	void *loader = NULL;
 	char *v;
@@ -297,15 +311,13 @@ __attribute__((constructor)) static void watch_start(void)
 	}
 #define X(name, result, arguments) real_##name = (result (*) arguments)dlsym(loader, #name);
 	PORT_VULKAN_CALLS(X)
+	PORT_VULKAN_CALLS_ASKED(X)
 #undef X
 	real_version = (VkResult (*)(uint32_t *))dlsym(loader, "vkEnumerateInstanceVersion");
 	*(void **)&real_layers = dlsym(loader, "vkEnumerateInstanceLayerProperties");
 	real_props2 = (void (*)(VkPhysicalDevice, port_vk_physical_device_properties2 *))dlsym(loader,
 		"vkGetPhysicalDeviceProperties2");
 	*(void **)&real_features2 = dlsym(loader, "vkGetPhysicalDeviceFeatures2");
-	*(void **)&real_image_most = dlsym(loader, "vkGetPhysicalDeviceImageFormatProperties");
-	*(void **)&real_flush = dlsym(loader, "vkFlushMappedMemoryRanges");
-	*(void **)&real_invalidate = dlsym(loader, "vkInvalidateMappedMemoryRanges");
 	/* the settings (README.md) */
 	option_lazy = getenv("WATCH_LAZY") != NULL;
 	option_one_lock = getenv("WATCH_LOCK") != NULL;
@@ -358,8 +370,9 @@ static void driver_data_goes(void)
 	__atomic_store_n(&driver_data_gone, 1, __ATOMIC_SEQ_CST);
 }
 
-/* the driver's data, made at the first graphics pipeline asked for. What destroys it is registered then, as a layer or a
-   driver does, so it runs before every exit-time function registered earlier; those must leave the driver alone */
+/* Stand in for the data that a layer or a driver makes at the first graphics pipeline asked for. There is no real data:
+   the first call registers driver_data_goes, which marks it as gone at exit. That runs before every exit-time function
+   registered earlier, so those must leave the driver alone. */
 void driver_data_make(void)
 {
 	if (!__atomic_exchange_n(&driver_data_made, 1, __ATOMIC_SEQ_CST))
@@ -372,7 +385,8 @@ void check_driver_data(char const *call)
 		report("%s in an exit-time function, after the library's own data is gone", call);
 }
 
-/* what is still open or under way once the exit-time functions have run (a device that hangs is left so on purpose) */
+/* Report what is still open or under way once the exit-time functions have run, and write the report for the last time.
+   A device that hangs is left open on purpose, so neither it nor its commands are reported. */
 __attribute__((destructor)) static void watch_finish(void)
 {
 	if (open_device && !device_hangs)
@@ -388,7 +402,8 @@ __attribute__((destructor)) static void watch_finish(void)
 
 int backend_ended, instances_making;
 
-/* the backend's end is over */
+/* A test program calls this when the backend's end is over. It reports a thread that is still in vkCreateInstance.
+   From then on, every call of vkCreateInstance is reported. */
 EXPORT void watch_ended(void)
 {
 	__atomic_store_n(&backend_ended, 1, __ATOMIC_SEQ_CST);
@@ -401,7 +416,9 @@ EXPORT void watch_ended(void)
    "asked" counts graphics pipeline requests so far and "inside" counts threads now creating pipelines or
    requesting memory.
    "seen" counts buffers bound so far to simulated device memory the CPU can also write (WATCH_SEEN).
-   "silent" tells whether the device still hangs and "unanswered" counts fence waits that time out during a hang.
+   "silent" returns 1 while the simulated hang makes fence waits time out.
+   After WATCH_HANG_MS it returns 0, but the watch still holds back submissions and reports fences as not ready.
+   "unanswered" counts fence waits that time out during a hang.
    "rest" waits for the host driver to finish work it received before the hang, since its compiler can crash at
    exit. It returns the driver's result or 0 if no device is open. */
 EXPORT long watch_ask(char const *what)
@@ -438,11 +455,11 @@ EXPORT void watch_fail(char const *name, long count, int result)
 		{
 			snprintf(failures_asked[i].name, sizeof(failures_asked[i].name), "%s", name);
 			failures_asked[i].seen = 0;
+			failure_count++;
 		}
 		failures_asked[i].first = failures_asked[i].seen + 1;
 		failures_asked[i].count = count;
 		failures_asked[i].result = result;
-		failure_count += i == failure_count;
 	}
 	pthread_mutex_unlock(&lists_lock);
 }

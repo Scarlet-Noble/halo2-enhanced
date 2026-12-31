@@ -1,5 +1,6 @@
-"""port/window/demo_library.py: find a 32-bit x86 SDL 2 library for the Linux game before the build.
-A 64-bit desktop may have only the 64-bit library (docs/demo.md, "Whether the window opened")."""
+"""Find a 32-bit x86 SDL 2 library for the Linux game before the build.
+A 64-bit desktop may have only the 64-bit library (docs/demo.md, "Whether the window opened").
+On Wayland, also check for 32-bit libEGL. If it is missing, warn about possible mouse trouble under X."""
 
 import os
 import shutil
@@ -83,12 +84,16 @@ def find_32_bit(name, environment, cache=None, dirs=LIBRARY_DIRS):
     candidates += loader_cache(name) if cache is None else list(cache)
     candidates += [os.path.join(d, name) for d in dirs]
     others = []
+    resolved = set()
     for path in candidates:
         kind = elf_kind(path)
         if kind == ELF_32_X86:
             return path, []
+        if not kind:
+            continue
         real = os.path.realpath(path)
-        if kind and real not in [os.path.realpath(p) for p, _ in others]:
+        if real not in resolved:
+            resolved.add(real)
             others.append((path, kind))
     return None, others
 
@@ -121,7 +126,7 @@ def window_library(environment, cache=None, dirs=LIBRARY_DIRS):
 
 
 def opengl_note(environment, cache=None, dirs=LIBRARY_DIRS):
-    """what a player on a Wayland desktop is told who has no 32-bit OpenGL; None where there is nothing to tell"""
+    """Return a warning if the search finds no 32-bit x86 libEGL on a Wayland desktop. Otherwise return None."""
     if not environment.get("WAYLAND_DISPLAY") or find_32_bit(OPENGL_LIBRARY_NAME, environment, cache, dirs)[0]:
         return None
     return "OpenGL is not on this host in its 32-bit form (%s). The game opens an X server's window instead of a " \

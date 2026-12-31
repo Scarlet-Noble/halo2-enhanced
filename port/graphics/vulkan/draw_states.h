@@ -71,7 +71,8 @@ static uint32_t port_vk_blend_operation(DWORD operation)
    the same order; any other passes always, as port_compare has it */
 static uint32_t port_vk_compare(DWORD function)
 {
-	return function >= 0x200 && function <= 0x207 ? function - 0x200 : VK_COMPARE_OP_ALWAYS;
+	return function >= PORT_SHADER_COMPARE_NEVER && function <= D3DCMP_ALWAYS ?
+		function - PORT_SHADER_COMPARE_NEVER : VK_COMPARE_OP_ALWAYS;
 }
 
 /* Translates the game's stencil operation to Vulkan's. Unknown operations keep the
@@ -92,17 +93,21 @@ static uint32_t port_vk_stencil_operation(DWORD operation)
 }
 
 /* Builds a pipeline from module and the states in key. Returns 1 on success and
-   puts the pipeline in *out. The shader field in key is ignored. depth_read means
-   the shape uses the early depth test.
-   Any thread may call this once the pixel stage's vertex shader and layout and
+   puts the pipeline in *out. The shader field in key is ignored. The lighter vertex shader uses the same
+   shape as the fragment shader, including for pipelines made ahead.
+   Any thread may call this once the pixel stage's layouts and
    the device's render passes are ready. */
-static int port_vk_make_key_pipeline(VkShaderModule module, int depth_read, struct port_vulkan_pipeline_key const *key,
-	VkPipeline *out)
+static int port_vk_make_key_pipeline(VkShaderModule module, struct port_shader_key const *shape,
+	struct port_vulkan_pipeline_key const *key, VkPipeline *out)
 {
+	VkShaderModule vertex = port_vk_pixel_vertex;
+	int made;
 	VkPipelineColorBlendAttachmentState blend_state;
 	VkPipelineDepthStencilStateCreateInfo depth_state;
-	VkRenderPass const pass = key->pass == 3 ? port_vk_stencil_pass :
-		port_vk_passes[key->pass == 2 ? PORT_VK_ABSENT : PORT_VK_KEPT][key->pass ? PORT_VK_KEPT : PORT_VK_ABSENT];
+	int const has_color = key->pass != PORT_VK_PASS_DEPTH;
+	int const has_depth = key->pass != PORT_VK_PASS_COLOR;
+	VkRenderPass const pass = key->pass == PORT_VK_PASS_STENCIL_BYTES ? port_vk_stencil_pass :
+		port_vk_passes[has_color ? PORT_VK_KEPT : PORT_VK_ABSENT][has_depth ? PORT_VK_KEPT : PORT_VK_ABSENT];
 	memset(&blend_state, 0, sizeof(blend_state));
 	blend_state.blendEnable = key->blend;
 	blend_state.srcColorBlendFactor = blend_state.srcAlphaBlendFactor = key->source;
@@ -123,8 +128,24 @@ static int port_vk_make_key_pipeline(VkShaderModule module, int depth_read, stru
 	depth_state.maxDepthBounds = 1.0f;
 	/* a shader with the early depth test reads the depth
 	   buffer's input attachment in the order the pixels are drawn */
-	if (key->pass != 2 && key->pass && depth_read)
+	if (has_color && has_depth && shape->depth_read)
 		depth_state.flags = VK_PIPELINE_DEPTH_STENCIL_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_DEPTH_ACCESS_BIT_EXT;
-	return port_vk_make_pipeline_with(port_vk_pixel_vertex, module, port_vk_pixel_layout, 0, &blend_state,
-		key->pass ? &depth_state : NULL, pass, 1, out);
+	if (shape->light)
+	{
+		/* A worker can be here too. Keep this module local and leave the
+		   drawing thread's time counters alone. */
+		size_t count = 0;
+		uint32_t *words = port_shader_light_vertex(shape, &count, port_vk_corner_mode == PORT_VK_CHIP);
+		VkShaderModuleCreateInfo info = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+			.codeSize = count * sizeof(*words), .pCode = words };
+		made = words && vkCreateShaderModule(port_vk_device, &info, NULL, &vertex) == VK_SUCCESS;
+		free(words);
+		if (!made)
+			return 0;
+	}
+	made = port_vk_make_pipeline_with(vertex, module, port_vk_pixel_layout, 0, &blend_state,
+		has_depth ? &depth_state : NULL, pass, 1, out);
+	if (shape->light)
+		vkDestroyShaderModule(port_vk_device, vertex, NULL);
+	return made;
 }

@@ -2,16 +2,19 @@
    texture updates fail and control whether the window reports keyboard
    focus. This simulates a renderer that loses its graphics device while
    the screen is locked or after the PC sleeps.
-   On Linux the real SDL 2 library is linked behind this file. These two
+   On Linux test.py builds this file as a shared library, linked to the
+   real SDL 2, and has the window load it in SDL's place. These two
    functions answer first and pass calls through to SDL as needed. */
 
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stdint.h>
 
-/* set and read by the test (window_test_picture.h, mode_lost): the next frames that
-   fail (-1: every one from now on) and those that did; and what the library's flags of
-   the window lack, or have in addition (the keyboard's focus) */
+/* mode_lost in window_test_picture.h controls texture updates and keyboard focus.
+   window_test_lost_frames counts the updates still to fail. Set it to -1
+   to fail every update from now on. window_test_lost_failed counts failures
+   so far. SDL_GetWindowFlags adds the bits in window_test_lost_more_flags,
+   then removes the bits in window_test_lost_flags. */
 int window_test_lost_frames, window_test_lost_failed;
 uint32_t window_test_lost_flags, window_test_lost_more_flags;
 

@@ -50,9 +50,11 @@ static inline __attribute__((always_inline)) void port_plan_lods_check(unsigned 
 	}
 }
 
-/* Packs the triangle's planes once for port_pixel_plan_lods_at to use
-   at each pixel. The u and v vectors hold one stage per lane, and
-   need_p holds one coordinate per lane. */
+/* Pack the triangle's planes for the band's pixel and span calculations.
+   The u and v vectors hold one stage per lane. Each vector in need_p
+   holds one coordinate per lane. The plain rasterizer packs the planes
+   once per triangle in the band. port_wide_alone packs them for each
+   group of pixels it handles when it has planes. */
 void port_pixel_plan_lods_triangle(struct port_pixel_plan *plan, unsigned band, struct port_lod_planes const *planes)
 {
 	struct port_plan_band *b = &port_plan_bands[band];
@@ -67,8 +69,8 @@ void port_pixel_plan_lods_triangle(struct port_pixel_plan *plan, unsigned band, 
 			b->lod_p1[k][stage] = on ? planes->p[stage][k][1] : 0.0f;
 			b->lod_p2[k][stage] = on ? planes->p[stage][k][2] : 0.0f;
 		}
-		b->lod_n0[stage] = plan->textures[stage].numbers[0];
-		b->lod_n1[stage] = plan->textures[stage].numbers[1];
+		b->lod_n0[stage] = plan->textures[stage].numbers[PORT_LOD_U_SCALE];
+		b->lod_n1[stage] = plan->textures[stage].numbers[PORT_LOD_V_SCALE];
 		if (planes->needs & (1u << stage))
 			for (k = 0; k < 3; k++)
 				for (c = 0; c < 4; c++)
@@ -97,7 +99,9 @@ static inline __attribute__((always_inline)) void port_save_pixel_points(struct 
 }
 
 /* Return the larger of the squared changes in texels across and down
-   for each flat stage. Each lane takes the same steps in the same order
+   for each flat stage. A flat stage is one in planes->stages: its level
+   comes from the changes of its own u and v, not from a direction in a
+   cube map or from dot products. Each lane takes the same steps in the same order
    as port_pixel_lods_at. Unused lanes read zero planes supplied by
    port_pixel_plan_lods_triangle and their results are discarded. */
 static inline __attribute__((always_inline)) port_vec port_measure_flat_rho(struct port_plan_band const *b,
@@ -237,7 +241,7 @@ static inline __attribute__((always_inline)) port_ivec port_span_points(struct p
 
 /* Compute one flat stage's level for four pixels. The first two rows
    of plane describe u/w and v/w. */
-static inline __attribute__((always_inline)) port_ivec port_span_flat(float const plane[][3], float const numbers[8],
+static inline __attribute__((always_inline)) port_ivec port_span_flat(float const plane[][3], float const numbers[PORT_LOD_FIELDS],
 	struct port_span_place const *at, float lods[PORT_SPAN])
 {
 	struct port_wide4_footprint f;
@@ -267,6 +271,14 @@ static int port_plan_span_levels(struct port_pixel_plan *plan, unsigned band, un
 	return !(odd[0] | odd[1] | odd[2] | odd[3]);
 }
 
+/* Read one saved pixel's textures with the levels just set for its lane. */
+static inline __attribute__((always_inline)) void port_span_saved_pixel(struct port_pixel_plan *plan, unsigned band,
+	struct port_pixel_state const *state, struct port_plan_wait const *w, unsigned lane)
+{
+	port_pixel_plan_span_pixel(plan, band, lane, state, w->diffuse[lane], w->specular[lane],
+		w->texture[lane], w->fog[lane]);
+}
+
 void port_pixel_plan_span_lods(struct port_pixel_plan *plan, unsigned band, unsigned lanes,
 	struct port_pixel_state *state, struct port_lod_planes const *planes, long const columns[], long row)
 {
@@ -282,8 +294,7 @@ void port_pixel_plan_span_lods(struct port_pixel_plan *plan, unsigned band, unsi
 		for (lane = 0; lane < lanes; lane++)
 		{
 			port_pixel_plan_lods_at(plan, band, state, planes, (float)columns[lane], (float)row, state->lods);
-			port_pixel_plan_span_pixel(plan, band, lane, state, w->diffuse[lane], w->specular[lane],
-				(float const (*)[4])w->texture[lane], w->fog[lane]);
+			port_span_saved_pixel(plan, band, state, w, lane);
 		}
 		return;
 	}
@@ -304,8 +315,7 @@ void port_pixel_plan_span_lods(struct port_pixel_plan *plan, unsigned band, unsi
 		}
 		if (plan->check)
 			port_plan_lods_check(band, state, planes, (float)columns[lane], (float)row, state->lods);
-		port_pixel_plan_span_pixel(plan, band, lane, state, w->diffuse[lane], w->specular[lane],
-			(float const (*)[4])w->texture[lane], w->fog[lane]);
+		port_span_saved_pixel(plan, band, state, w, lane);
 	}
 }
 
@@ -316,7 +326,8 @@ static inline __attribute__((always_inline)) float port_most(float a, float b)
 	return a > b ? a : b;
 }
 
-/* Take the second value on a tie or an unordered comparison, as port_most does. */
+/* Return the smaller value. Take the second value on a tie or an
+   unordered comparison, as port_most does. */
 static inline __attribute__((always_inline)) float port_least(float a, float b)
 {
 	return a < b ? a : b;
@@ -327,30 +338,56 @@ static inline __attribute__((always_inline)) float port_size(float a)
 	return __builtin_fabsf(a);
 }
 
-/* Return 1 if the cube map's squared change in texels stays within the limit (most) both across and
+/* Return |P'Q - Q'P| at one edge of the box for each component of a cube map's direction.
+   A component is P/Q: P is its plane over w (p) and Q the plane of 1/w (q). P' and Q' are their
+   changes across or down one pixel (dp, dq). port_pixel_plan_near says why the edges are enough. */
+static inline __attribute__((always_inline)) __m128 port_cube_change_at(__m128 dp, float q, __m128 dq, __m128 p,
+	__m128 absolute_value_mask)
+{
+	__m128 change = _mm_sub_ps(_mm_mul_ps(dp, _mm_set1_ps(q)), _mm_mul_ps(dq, p));
+	return _mm_and_ps(change, absolute_value_mask);
+}
+
+/* The box as port_cube_near takes it, in pixels relative to the plane origin.
+   x and y hold the two edges each way, far_x and far_y the greatest distance each way.
+   over is the reciprocal of the least 1/w in the box after subtracting a rounding margin.
+   No w in the box is larger. allowance times the sizes of a change's terms is what rounding
+   can add to that change. */
+struct port_cube_box
+{
+	float x[2], y[2], far_x, far_y, over, allowance;
+};
+
+/* Return 1 if the cube map's squared change in texels stays within the stage's limit both across and
    down throughout the box. For a face coordinate u/a, a is the largest absolute direction component, so
    the change is bounded by (|u'| + |a'|) / a. The largest component change bounds |a'| for both
    face coordinates. The largest of the three minimum absolute component values bounds a from below.
    A component that crosses zero contributes no positive lower bound. */
-static int port_cube_near(float const p[4][3], float const q[3], float const x[2], float const y[2], float far_x,
-	float far_y, float over, float k, float half, float most)
+static inline __attribute__((always_inline)) int port_cube_near(float const p[4][3], float const q[3],
+	struct port_plan_texture const *t, struct port_cube_box const *box)
 {
-	__m128 const sizes = _mm_castsi128_ps(_mm_setr_epi32(0x7fffffff, 0x7fffffff, 0x7fffffff, 0));
+	float const *x = box->x, *y = box->y;
+	float const half_face_size = 0.5f * port_most(t->numbers[PORT_LOD_U_SCALE], t->numbers[PORT_LOD_V_SCALE]);
+	__m128 const absolute_value_mask = _mm_castsi128_ps(_mm_setr_epi32(0x7fffffff, 0x7fffffff, 0x7fffffff, 0));
 	__m128 p0 = _mm_setr_ps(p[0][0], p[1][0], p[2][0], 0.0f), p1 = _mm_setr_ps(p[0][1], p[1][1], p[2][1], 0.0f);
-	__m128 p2 = _mm_setr_ps(p[0][2], p[1][2], p[2][2], 0.0f), overs = _mm_set1_ps(over), ks = _mm_set1_ps(k);
-	__m128 q1 = _mm_set1_ps(q[1]), q2 = _mm_set1_ps(q[2]), sq1 = _mm_and_ps(q1, sizes), sq2 = _mm_and_ps(q2, sizes);
+	__m128 p2 = _mm_setr_ps(p[0][2], p[1][2], p[2][2], 0.0f);
+	__m128 overs = _mm_set1_ps(box->over), allowance = _mm_set1_ps(box->allowance);
+	__m128 q1 = _mm_set1_ps(q[1]), q2 = _mm_set1_ps(q[2]);
+	__m128 size_q1 = _mm_and_ps(q1, absolute_value_mask), size_q2 = _mm_and_ps(q2, absolute_value_mask);
 	__m128 x0 = _mm_mul_ps(p1, _mm_set1_ps(x[0])), x1 = _mm_mul_ps(p1, _mm_set1_ps(x[1]));
 	__m128 at_y0 = _mm_add_ps(p0, _mm_mul_ps(p2, _mm_set1_ps(y[0]))),
 		at_y1 = _mm_add_ps(p0, _mm_mul_ps(p2, _mm_set1_ps(y[1])));
 	__m128 at_x0 = _mm_add_ps(p0, x0), at_x1 = _mm_add_ps(p0, x1);
+	/* a to d: the direction's components over w at the box's four corners; then the least and the greatest of the four */
 	__m128 a = _mm_add_ps(at_y0, x0), b = _mm_add_ps(at_y0, x1), c = _mm_add_ps(at_y1, x0), d = _mm_add_ps(at_y1, x1);
 	__m128 low = _mm_min_ps(_mm_min_ps(a, b), _mm_min_ps(c, d)), high = _mm_max_ps(_mm_max_ps(a, b), _mm_max_ps(c, d));
-	__m128 size1 = _mm_and_ps(p1, sizes), size2 = _mm_and_ps(p2, sizes), far, part, across, down;
+	__m128 size1 = _mm_and_ps(p1, absolute_value_mask), size2 = _mm_and_ps(p2, absolute_value_mask);
+	__m128 far, part, across, down;
 	float __attribute__((aligned(16))) minimum_magnitudes[4], change_bounds[2][4];
 	float least, bound;
 	int i;
-	far = _mm_add_ps(_mm_add_ps(_mm_and_ps(p0, sizes), _mm_mul_ps(size1, _mm_set1_ps(far_x))),
-		_mm_mul_ps(size2, _mm_set1_ps(far_y)));
+	far = _mm_add_ps(_mm_add_ps(_mm_and_ps(p0, absolute_value_mask), _mm_mul_ps(size1, _mm_set1_ps(box->far_x))),
+		_mm_mul_ps(size2, _mm_set1_ps(box->far_y)));
 	/* each part's least size over w, less what rounding can take */
 	part = _mm_sub_ps(_mm_max_ps(low, _mm_sub_ps(_mm_setzero_ps(), high)), _mm_mul_ps(far, _mm_set1_ps(2e-6f)));
 	_mm_store_ps(minimum_magnitudes, part);
@@ -359,18 +396,20 @@ static int port_cube_near(float const p[4][3], float const q[3], float const x[2
 		return 0;
 	/* the parts' changes, by the flat stages' steps below */
 	across = _mm_max_ps(
-		_mm_and_ps(_mm_sub_ps(_mm_mul_ps(p1, _mm_set1_ps(q[0] + q[2] * y[0])), _mm_mul_ps(q1, at_y0)), sizes),
-		_mm_and_ps(_mm_sub_ps(_mm_mul_ps(p1, _mm_set1_ps(q[0] + q[2] * y[1])), _mm_mul_ps(q1, at_y1)), sizes));
+		port_cube_change_at(p1, q[0] + q[2] * y[0], q1, at_y0, absolute_value_mask),
+		port_cube_change_at(p1, q[0] + q[2] * y[1], q1, at_y1, absolute_value_mask));
 	down = _mm_max_ps(
-		_mm_and_ps(_mm_sub_ps(_mm_mul_ps(p2, _mm_set1_ps(q[0] + q[1] * x[0])), _mm_mul_ps(q2, at_x0)), sizes),
-		_mm_and_ps(_mm_sub_ps(_mm_mul_ps(p2, _mm_set1_ps(q[0] + q[1] * x[1])), _mm_mul_ps(q2, at_x1)), sizes));
+		port_cube_change_at(p2, q[0] + q[1] * x[0], q2, at_x0, absolute_value_mask),
+		port_cube_change_at(p2, q[0] + q[1] * x[1], q2, at_x1, absolute_value_mask));
 	far = _mm_mul_ps(far, overs);
-	across = _mm_add_ps(_mm_mul_ps(across, overs), _mm_mul_ps(ks, _mm_add_ps(size1, _mm_mul_ps(far, sq1))));
-	down = _mm_add_ps(_mm_mul_ps(down, overs), _mm_mul_ps(ks, _mm_add_ps(size2, _mm_mul_ps(far, sq2))));
+	across = _mm_add_ps(_mm_mul_ps(across, overs), _mm_mul_ps(allowance, _mm_add_ps(size1, _mm_mul_ps(far, size_q1))));
+	down = _mm_add_ps(_mm_mul_ps(down, overs), _mm_mul_ps(allowance, _mm_add_ps(size2, _mm_mul_ps(far, size_q2))));
 	_mm_store_ps(change_bounds[0], across);
 	_mm_store_ps(change_bounds[1], down);
-	/* (one over w at the pixel divides both, and so leaves the quotient) */
-	bound = half * 1.00001f / least;
+	/* The loop adds the largest change to each of the other two and sums the two squares, multiplied
+	   out. That is never less than (|u'| + |a'|)^2 + (|v'| + |a'|)^2.
+	   (One over w at the pixel divides both, and so leaves the quotient.) */
+	bound = half_face_size * 1.00001f / least;
 	bound *= bound;
 	for (i = 0; i < 2; i++)
 	{
@@ -378,10 +417,54 @@ static int port_cube_near(float const p[4][3], float const q[3], float const x[2
 		float largest = port_most(port_most(change[0], change[1]), change[2]);
 		float sum = change[0] + change[1] + change[2];
 		float squares = change[0] * change[0] + change[1] * change[1] + change[2] * change[2];
-		if (!((squares + largest * (2.0f * sum - largest)) * bound <= most))
+		if (!((squares + largest * (2.0f * sum - largest)) * bound <= t->near_most))
 			return 0;
 	}
 	return 1;
+}
+
+/* The box and its 1/w plane, shared by all flat stages. The first two lanes are for the
+   changes of u and v across one pixel, the last two for their changes down one pixel.
+   A lane's own way is across in the first two and down in the last two.
+   along: the change of 1/w along the lane's way.
+   at0, at1: 1/w at the box's two edges the other way, without the part along the lane's way.
+   d0, d1: the distances of these two edges from the plane origin.
+   far1, far2: the greatest distance along the lane's way, and the other way.
+   overs, allowance: those of struct port_cube_box, in every lane. */
+struct port_flat_box
+{
+	__m128 along, at0, at1, d0, d1, far1, far2, overs, allowance;
+};
+
+/* Return 1 when both squared changes in texels stay within the stage's limit throughout the box. */
+static inline __attribute__((always_inline)) int port_flat_near(float const p[4][3],
+	struct port_plan_texture const *t, struct port_flat_box const *box)
+{
+	__m128 const absolute_value_mask = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
+	if (!(t->near_most > 0.0f))
+		return 0;
+	/* u's three numbers and v's: at the corner, along the lane's
+	   way (P1) and the other way (P2) */
+	__m128 u = _mm_loadu_ps(p[0]), v = _mm_loadu_ps(p[1]);
+	__m128 low = _mm_unpacklo_ps(u, v), high = _mm_unpackhi_ps(u, v);
+	__m128 p0 = _mm_movelh_ps(low, low), p1 = _mm_shuffle_ps(low, high, _MM_SHUFFLE(1, 0, 3, 2));
+	__m128 p2 = _mm_shuffle_ps(high, low, _MM_SHUFFLE(3, 2, 1, 0)), far_t, change0, change1, change;
+	far_t = _mm_mul_ps(box->overs, _mm_add_ps(_mm_add_ps(_mm_and_ps(p0, absolute_value_mask),
+		_mm_mul_ps(_mm_and_ps(p1, absolute_value_mask), box->far1)),
+		_mm_mul_ps(_mm_and_ps(p2, absolute_value_mask), box->far2)));
+	change0 = _mm_sub_ps(_mm_mul_ps(p1, box->at0), _mm_mul_ps(box->along, _mm_add_ps(p0, _mm_mul_ps(p2, box->d0))));
+	change1 = _mm_sub_ps(_mm_mul_ps(p1, box->at1), _mm_mul_ps(box->along, _mm_add_ps(p0, _mm_mul_ps(p2, box->d1))));
+	change = _mm_max_ps(_mm_and_ps(change0, absolute_value_mask), _mm_and_ps(change1, absolute_value_mask));
+	change = _mm_mul_ps(change, box->overs);
+	change = _mm_add_ps(change, _mm_mul_ps(box->allowance, _mm_add_ps(_mm_and_ps(p1, absolute_value_mask),
+		_mm_mul_ps(far_t, _mm_and_ps(box->along, absolute_value_mask)))));
+	change = _mm_mul_ps(_mm_mul_ps(change, box->overs),
+		_mm_setr_ps(t->numbers[PORT_LOD_U_SCALE], t->numbers[PORT_LOD_V_SCALE],
+			t->numbers[PORT_LOD_U_SCALE], t->numbers[PORT_LOD_V_SCALE]));
+	change = _mm_mul_ps(change, change);
+	/* across and down, each u's square plus v's */
+	change = _mm_add_ps(change, _mm_shuffle_ps(change, change, _MM_SHUFFLE(2, 3, 0, 1)));
+	return _mm_movemask_ps(_mm_cmple_ps(change, _mm_set1_ps(t->near_most))) == 15;
 }
 
 /* Return a mask of stages that can use level 0 throughout the box,
@@ -394,11 +477,10 @@ static int port_cube_near(float const p[4][3], float const q[3], float const x[2
    the plane of 1/w. Its change across is (p1 Q - q1 P) / Q^2. The
    numerator is independent of the column, so its greatest magnitude is
    on the top or bottom row; for the change down it is on the left or
-   right column. Q reaches its minimum at a corner. The factor k allows
+   right column. Q reaches its minimum at a corner. The allowance accounts
    for rounding. */
 DWORD port_pixel_plan_near(struct port_pixel_plan const *plan, struct port_lod_planes const *planes,
-	long left, long right,
-	long top, long bottom)
+	long left, long right, long top, long bottom)
 {
 	float const *q = planes->q, rounds = 1e-6f;
 	float x0 = (float)left - q[3], x1 = (float)right - q[3], y0 = (float)top - q[4], y1 = (float)bottom - q[4];
@@ -407,62 +489,36 @@ DWORD port_pixel_plan_near(struct port_pixel_plan const *plan, struct port_lod_p
 	float whole = port_size(q[0]) + port_size(q[1]) * far_x + port_size(q[2]) * far_y;
 	float least = port_least(port_least(at_y0 + q[1] * x0, at_y0 + q[1] * x1),
 		port_least(at_y1 + q[1] * x0, at_y1 + q[1] * x1)) - rounds * whole;
-	float over;
-	/* a lane: u's change across, v's, u's change down, v's */
-	__m128 const sizes = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
-	__m128 along, at0, at1, d0, d1, far1, far2, overs, k;
+	float over, allowance;
+	struct port_flat_box box;
 	DWORD stage, near = 0, cubes = plan->cube_lods & planes->needs;
 	if (!(planes->stages | cubes) || !(least > 0.0f))
 		return 0;
 	over = 1.0f / least;
-	overs = _mm_set1_ps(over);
-	k = _mm_set1_ps(4.0f * rounds * whole * over);
-	along = _mm_setr_ps(q[1], q[1], q[2], q[2]);
-	at0 = _mm_setr_ps(at_y0, at_y0, at_x0, at_x0);
-	at1 = _mm_setr_ps(at_y1, at_y1, at_x1, at_x1);
-	d0 = _mm_setr_ps(y0, y0, x0, x0);
-	d1 = _mm_setr_ps(y1, y1, x1, x1);
-	far1 = _mm_setr_ps(far_x, far_x, far_y, far_y);
-	far2 = _mm_setr_ps(far_y, far_y, far_x, far_x);
+	allowance = 4.0f * rounds * whole * over;
+	struct port_cube_box const cube = { {x0, x1}, {y0, y1}, far_x, far_y, over, allowance };
+	box.overs = _mm_set1_ps(over);
+	box.allowance = _mm_set1_ps(allowance);
+	box.along = _mm_setr_ps(q[1], q[1], q[2], q[2]);
+	box.at0 = _mm_setr_ps(at_y0, at_y0, at_x0, at_x0);
+	box.at1 = _mm_setr_ps(at_y1, at_y1, at_x1, at_x1);
+	box.d0 = _mm_setr_ps(y0, y0, x0, x0);
+	box.d1 = _mm_setr_ps(y1, y1, x1, x1);
+	box.far1 = _mm_setr_ps(far_x, far_x, far_y, far_y);
+	box.far2 = _mm_setr_ps(far_y, far_y, far_x, far_x);
 	for (stage = 0; stage < PORT_TEXTURE_STAGES; stage++)
 	{
 		struct port_plan_texture const *t = &plan->textures[stage];
 		if (cubes & (1u << stage))
 		{
-			float const x[2] = { x0, x1 }, y[2] = { y0, y1 };
-			if (t->any_level || (t->near_most > 0.0f && port_cube_near(planes->p[stage], q, x, y, far_x, far_y, over,
-				4.0f * rounds * whole * over, 0.5f * port_most(t->numbers[0], t->numbers[1]), t->near_most)))
+			if (t->any_level || (t->near_most > 0.0f && port_cube_near(planes->p[stage], q, t, &cube)))
 				near |= 1u << (stage + PORT_LOD_NEAR_CUBES);
 			continue;
 		}
 		if (!(planes->stages & (1u << stage)))
 			continue;
-		if (!t->any_level)
-		{
-			/* u's three numbers and v's: at the corner, along the lane's
-			   way (P1) and the other way (P2) */
-			__m128 u = _mm_loadu_ps(planes->p[stage][0]), v = _mm_loadu_ps(planes->p[stage][1]);
-			__m128 low = _mm_unpacklo_ps(u, v), high = _mm_unpackhi_ps(u, v);
-			__m128 p0 = _mm_movelh_ps(low, low), p1 = _mm_shuffle_ps(low, high, _MM_SHUFFLE(1, 0, 3, 2));
-			__m128 p2 = _mm_shuffle_ps(high, low, _MM_SHUFFLE(3, 2, 1, 0)), far_t, change0, change1, change;
-			if (!(t->near_most > 0.0f))
-				continue;
-			far_t = _mm_mul_ps(overs, _mm_add_ps(_mm_add_ps(_mm_and_ps(p0, sizes), _mm_mul_ps(_mm_and_ps(p1, sizes), far1)),
-				_mm_mul_ps(_mm_and_ps(p2, sizes), far2)));
-			change0 = _mm_sub_ps(_mm_mul_ps(p1, at0), _mm_mul_ps(along, _mm_add_ps(p0, _mm_mul_ps(p2, d0))));
-			change1 = _mm_sub_ps(_mm_mul_ps(p1, at1), _mm_mul_ps(along, _mm_add_ps(p0, _mm_mul_ps(p2, d1))));
-			change = _mm_mul_ps(_mm_max_ps(_mm_and_ps(change0, sizes), _mm_and_ps(change1, sizes)), overs);
-			change = _mm_add_ps(change, _mm_mul_ps(k, _mm_add_ps(_mm_and_ps(p1, sizes),
-				_mm_mul_ps(far_t, _mm_and_ps(along, sizes)))));
-			change = _mm_mul_ps(_mm_mul_ps(change, overs),
-				_mm_setr_ps(t->numbers[0], t->numbers[1], t->numbers[0], t->numbers[1]));
-			change = _mm_mul_ps(change, change);
-			/* across and down, each u's square plus v's */
-			change = _mm_add_ps(change, _mm_shuffle_ps(change, change, _MM_SHUFFLE(2, 3, 0, 1)));
-			if (_mm_movemask_ps(_mm_cmple_ps(change, _mm_set1_ps(t->near_most))) != 15)
-				continue;
-		}
-		near |= 1u << stage;
+		if (t->any_level || port_flat_near(planes->p[stage], t, &box))
+			near |= 1u << stage;
 	}
 	return near;
 }

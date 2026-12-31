@@ -36,17 +36,14 @@
    The adapter keeps reporting when the pad is off and sets bit 2 of
    byte 31 in report 1.
 
-   The motors. They have no general use, so they take a report of the
-   maker's own form too: its number, a mark that only the motors are meant,
+   The motors have no usage number, so they take a report of the maker's
+   own form too: its number, a mark that only the motors are meant,
    the weak motor (on the right) and the strong one, 0 to 255 each. The
    lights, the sound and the rest of the pad stay as they are. Without a
    cable the report is longer and ends in a checksum, without which the pad
    does nothing. A pad gets none before the game first asks for a rumble.
    Speeds that are held are sent again every two seconds, since some pads
-   stop by themselves.
-
-   The forms are the ones open drivers for these pads use. No real pad was
-   tried on Windows. */
+   stop by themselves. */
 
 #ifdef _WIN32
 
@@ -58,11 +55,14 @@
 #define PORT_PSPAD_CABLE 64         /* maximum wired input report length in bytes */
 #define PORT_PSPAD_WIRED_MOTOR_MIN 32 /* minimum wired motor report length in bytes */
 #define PORT_PSPAD_WIRELESS 78      /* wireless motor report bytes including the checksum, before padding */
+#define PORT_PSPAD_PS5_WIRELESS_TAG 0x10
+#define PORT_PSPAD_PS5 0x054c0ce6ul
+#define PORT_PSPAD_PS5_EDGE 0x054c0df2ul
 #define PORT_PSPAD_ADAPTER 0x054c0ba0ul
 
 static int port_pspad_is_five(const struct port_report_pad *pad)
 {
-	return pad->model == 0x054c0ce6ul || pad->model == 0x054c0df2ul;
+	return pad->model == PORT_PSPAD_PS5 || pad->model == PORT_PSPAD_PS5_EDGE;
 }
 
 /* ---- a report in the game's terms ---- */
@@ -75,9 +75,11 @@ static short port_pspad_stick(unsigned long value, int turned)
 	return (short)(turned ? -1 - scaled : scaled);
 }
 
-/* Decodes a long wireless report into the control values in usage order
-   and a button mask with the first button in the lowest bit. Returns 0
-   if the report ID differs or the report is too short, otherwise 1. */
+/* Decodes a long wireless report. VALUES gets the left stick, the right
+   stick, the left trigger, the right trigger and the direction pad, in the
+   order of uses[] in port_pspad_read. BUTTONS gets a mask with the first
+   button in the lowest bit. Returns 0 if the report ID differs or the
+   report is too short, otherwise 1. */
 static int port_pspad_read_own(const struct port_report_pad *pad, const unsigned char *report, unsigned long got,
 	unsigned long values[7], unsigned long *buttons)
 {
@@ -165,15 +167,15 @@ static unsigned long port_pspad_motors(struct port_report_pad *pad, unsigned spe
 	int i;
 	if (length < least)
 		return 0;
+	at = report + (wireless ? 3 : 1);
 	if (five)
 	{
 		report[0] = wireless ? 0x31 : 0x02;
 		if (wireless)
 		{
 			report[1] = (unsigned char)(pad->turn++ << 4);
-			report[2] = 0x10;
+			report[2] = PORT_PSPAD_PS5_WIRELESS_TAG;
 		}
-		at = report + (wireless ? 3 : 1);
 		at[0] = 3; /* the motors as such, and not as part of the sound */
 		at += 2;
 	}
@@ -182,7 +184,6 @@ static unsigned long port_pspad_motors(struct port_report_pad *pad, unsigned spe
 		report[0] = wireless ? 0x11 : 0x05;
 		if (wireless)
 			report[1] = 0xc4; /* a checksum follows; the pad reports every 4 ms */
-		at = report + (wireless ? 3 : 1);
 		at[0] = 1;
 		at += 3;
 	}

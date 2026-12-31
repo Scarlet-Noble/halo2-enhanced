@@ -23,7 +23,7 @@
    the clock all copies share, the game time, what changed (NOTE_* below) and
    its value. The last line has -1 for what changed, and the clock when the copy
    stopped looking. The script compares each list with the leader's (who writes
-   NAME-leads). When somebody leaves or comes back, the lists begin anew: a copy
+   NAME-leads). The lists begin anew for the second stretch of play: a copy
    that joins the running game has to learn all of it too, and whoever stayed
    must keep the points it had above zero.
    DIR/NAME-lies has, twice a second, where each ball, flag or bomb lies that
@@ -35,8 +35,9 @@
 #include "ctf_assault.h"
 #include "engine_object_definition.h"
 #include "full_house_test_pad.h"
-#include "game_engine_markers.h"
+#include "ctf_assault_engine.h"
 #include "game_engine_shared_rules.h"
+#include "player_slots.h"
 #include "saved_game_variant_types.h"
 
 short game_engine_find_team_designator(long team);
@@ -67,18 +68,22 @@ enum
 	NOTES = 20000,			/* the room for lines */
 	LIES = 8000,			/* and for the places of things that nobody carries */
 	TEAMS = 8,
-	THINGS = 9,			/* the slots of the balls, flags and bombs: one for each team, */
+	THINGS = 9,			/* balls use their ball numbers. Flags and bombs have one slot for each team, */
 	EVERYBODYS_THING = 8,		/* and the last for one that is no team's */
 	TERRITORIES = 8,
 
 	/* milliseconds */
 	OBJECTIVE_EVERY = 1500,		/* the host looks for somebody to put so often, */
 	OBJECTIVE_REST = 8000,		/* and waits so long to pick that player again, half as long for a duel */
-	OBJECTIVE_LIE = 5000,		/* every second thing that falls is left alone for so long */
+	OBJECTIVE_LIE = 5000,		/* milliseconds to leave an item alone on the first and each later odd fall in its slot */
 	OBJECTIVE_STILL = 9000,		/* who stands still for the kind's sake does so for so long at most, */
 	OBJECTIVE_RUN = 4000,		/* and runs for so long before the next time */
-	OBJECTIVE_CARRY = 5000,		/* who took a thing fires no shot for so long: a trigger lets it go */
+	OBJECTIVE_CARRY = 5000,		/* suppress fire for so long unless the test wants the player to drop the thing */
 
+	OBJECTIVE_FLAG_ROTATION_MS = 10000,	/* switch flags this often while all are home */
+	OBJECTIVE_CARRIER_DELAY_MS = 2500,	/* after moving a player, wait before moving them to a goal */
+
+	NEUTRAL_FLAG_TURNS_PER_GOAL = 2,
 	OBJECTIVE_LAST_TICKS = 5 * 30	/* the game's last five seconds, which a flag or a bomb can hold up */
 };
 
@@ -86,7 +91,6 @@ static const real OBJECTIVE_REACH = 1.0f;	/* a thing so near is reached for */
 static const real OBJECTIVE_FAR = 4.0f;		/* a move must be longer than 3 */
 static const real OBJECTIVE_DUEL = 6.0f;	/* an opponent so near is fought */
 static const real OBJECTIVE_AWAY = 1.0f;	/* once the time is up nobody stays so near to where a flag is fought for */
-static const real EYES = 0.62f;			/* a standing player's eyes are so high above its place */
 
 /* the bytes at which the fields read here lie in the state that each kind of
    game keeps for itself (objective_state). The records are their source files'
@@ -134,7 +138,14 @@ static byte *objective_state(void)
 	return (byte *)&game_engine_multiplayer_state()->game_type_state;
 }
 
-/* whether there is more to this game than to run about */
+/* the place of a player among the 16, from the identifier by which the game's lists name them; NONE for nobody */
+static long objective_player_of(long player_index)
+{
+	return player_index == NONE ? NONE : player_index & 15;
+}
+
+/* Returns true when the test tracks objectives and helps players reach them.
+   This includes every game except Slayer without a menu preset. */
 static bool objective_looks(void)
 {
 	return objective_kind != KIND_SLAYER || objective_ready_made;
@@ -148,8 +159,8 @@ static bool objective_carries_things(void)
 /* the game's list of its balls, flags or bombs: how many there are */
 static long objective_things(s_game_engine_object_entry **things)
 {
-	*things = game_engine_multiplayer_state()->objects;
-	long count = game_engine_multiplayer_state()->object_count;
+	*things = game_engine_multiplayer_state()->objectives;
+	long count = game_engine_multiplayer_state()->objective_count;
 	return count < 0 ? 0 : count > k_objective_item_limit ? k_objective_item_limit : count;
 }
 
@@ -170,8 +181,10 @@ static bool objective_marker(long marker, real *place)
 	return true;
 }
 
-/* whether a thing that somebody lost is left alone: every second one lies
-   for a while, so that the copies can be compared about its place */
+/* Tracks each slot separately so the copies can compare where an item lies.
+   A fall counts when a ball becomes free or a flag or bomb becomes free
+   away from home. The test leaves the item alone for a while on the first
+   fall and every other fall after that. */
 static struct { bool free; long falls; unsigned int since; } objective_fallen[THINGS];
 
 static void objective_watch_falls(const s_game_engine_object_entry *things, long count)
@@ -221,7 +234,7 @@ static bool objective_waits(const s_game_engine_object_entry *things, long count
 			first = i;
 	}
 	if (in_play >= count || !away[in_play])
-		in_play = first != NONE ? first : (long)(port_link_test_shared_milliseconds() / 10000 % count);
+		in_play = first != NONE ? first : (long)(port_link_test_shared_milliseconds() / OBJECTIVE_FLAG_ROTATION_MS % count);
 	return which != in_play;
 }
 
@@ -238,9 +251,10 @@ static bool objective_may_take(long player, const s_game_engine_object_entry *th
 	return objective_kind == KIND_FLAG ? !own : own && !(g_ctf_objective_table->flags[thing->objective_slot] & k_ctf_slot_planted_flag);
 }
 
-/* where the player has to take what it carries: a flag to its own team's
-   place, a bomb to another team's. another: a flag too, for with the one flag
-   that is no team's the host tries both */
+/* Returns true if it finds a goal for the carrier and writes its position
+   to place. A flag normally goes to the player's own goal. A bomb goes
+   to another team's goal. For a neutral flag the host tries both choices.
+   Pass true for another to try another team's goal for the flag. */
 static bool objective_goal(long player, real *place, bool another)
 {
 	long own = game_engine_find_team_designator(objective_team(player));
@@ -256,8 +270,9 @@ static bool objective_goal(long player, real *place, bool another)
 	return false;
 }
 
-/* the game's (or the round's) last seconds. Where the variant allows overtime,
-   a flag or a bomb carried, fought over or armed holds the clock at its last five seconds
+/* True in the last five seconds of the game or of its round. It is always false
+   outside scene 0 and without a PORT_TEST_TIME_LIMIT above 0. Where the variant allows overtime,
+   a carried or contested flag or bomb, or a planted bomb, holds the clock at its last five seconds
    (ctf_update_overtime_eligibility 0x2431a0, get_round_ticks_remaining
    0x241320), and it is fought over while a player who could take it is near, at
    its home too (ctf_has_eligible_player_nearby 0x244300; how near is in the
@@ -270,9 +285,25 @@ static bool objective_time_is_up(void)
 		game_engine_round_ticks_remaining(false) <= OBJECTIVE_LAST_TICKS;
 }
 
-/* the thing that a player at a place fights for, or NONE: one it could take
-   whose reach, and the margin beside it, has the place in it. apart: how far it
-   is, 1 at the end of the reach */
+/* True for a free item this player is allowed to take, even during a test-imposed wait. */
+static bool objective_available(long player, const s_game_engine_object_entry *thing)
+{
+	return thing->carrier_player_index == NONE && object_data(thing->object_index) && objective_may_take(player, thing);
+}
+
+/* Returns the distance from at to the item. The caller must check
+   availability first. It decides whether waiting rules apply. */
+static real objective_distance(const real *at, const s_game_engine_object_entry *thing)
+{
+	point3f place;
+	object_get_world_position(thing->object_index, &place);
+	return separation(at, place.n);
+}
+
+/* Returns the list index of the first free item the player can take
+   at a distance less than the pickup radius plus margin, or NONE.
+   On success, if apart is supplied, it receives the distance divided
+   by the pickup radius. A value of 1 is the edge of normal reach. */
 static long objective_fights(long player, const real *at, real margin, real *apart)
 {
 	s_game_engine_object_entry *things;
@@ -280,12 +311,9 @@ static long objective_fights(long player, const real *at, real margin, real *apa
 	real radius = mp_globals_block()->constants->pickup_radius;
 	for (long i = 0; i < count; i++)
 	{
-		if (things[i].carrier_player_index != NONE || !object_data(things[i].object_index) || !objective_may_take(player, &things[i]))
+		if (!objective_available(player, &things[i]))
 			continue;
-		point3f place;
-		object_get_world_position(things[i].object_index, &place);
-		real there[3] = {place.x, place.y, place.z};
-		real distance = separation(at, there);
+		real distance = objective_distance(at, &things[i]);
 		if (distance >= radius + margin)
 			continue;
 		if (apart)
@@ -295,7 +323,8 @@ static long objective_fights(long player, const real *at, real margin, real *apa
 	return NONE;
 }
 
-/* what holds the clock, for the output */
+/* Prints the ticks left and what can hold the clock: where each flag or bomb is, who
+   carries it, and which players are near enough to take one. */
 static void objective_says_what_holds(void)
 {
 	s_game_engine_object_entry *things;
@@ -306,7 +335,7 @@ static void objective_says_what_holds(void)
 		if (objective_kind != KIND_BALL && things[i].objective_slot >= 0 && things[i].objective_slot < THINGS)
 			printf(" thing %d %s (%x), carried by %ld;", things[i].objective_slot,
 				g_ctf_objective_table->flags[things[i].objective_slot] & k_ctf_slot_away_from_home_flag ? "away" : "at home",
-				g_ctf_objective_table->flags[things[i].objective_slot], things[i].carrier_player_index == NONE ? -1L : things[i].carrier_player_index & 15);
+				g_ctf_objective_table->flags[things[i].objective_slot], objective_player_of(things[i].carrier_player_index));
 	for (long i = 0; count && objective_kind != KIND_BALL && i < PLAYERS; i++)
 	{
 		long thing = player_unit_position(i, at) ? objective_fights(i, at, 0.0f, &apart) : NONE;
@@ -316,27 +345,28 @@ static void objective_says_what_holds(void)
 	printf("\n");
 }
 
-/* how many territories there are, */
+/* Returns how many territories there are, TERRITORIES at most. */
 static long objective_territories(void)
 {
 	long count = *(short *)(objective_state() + TERRITORY_COUNT);
 	return count < 0 ? 0 : count > TERRITORIES ? TERRITORIES : count;
 }
 
-/* the map's marker of one, */
+/* Returns the number of the map's marker for a territory, or NONE. */
 static short objective_territory_marker(long territory)
 {
 	return ((short *)(objective_state() + TERRITORY_MARKERS))[territory];
 }
 
-/* and the player who holds it, or NONE */
+/* Returns the slot of the player who holds a territory, or NONE. */
 static long objective_holder(long territory)
 {
-	long holder = ((long *)(objective_state() + TERRITORY_HOLDERS))[territory];
-	return holder == NONE ? NONE : holder & 15;
+	return objective_player_of(((long *)(objective_state() + TERRITORY_HOLDERS))[territory]);
 }
 
-/* a clear line from one player's eyes to another's body */
+/* Sets along to the direction from one player's eyes to the other's body.
+   Returns true if the ray misses or its first hit is not _collision_hit_level.
+   A hit on an instance of level geometry also returns true. */
 static bool objective_sees(const real *at, const real *there, vector3f *along)
 {
 	point3f eyes;
@@ -361,13 +391,6 @@ static bool objective_opponents(long player, long other)
 }
 
 /* ---- the gamepads ---- */
-
-/* Centre both sticks and release the analog buttons. Digital buttons stay as they are. */
-static void objective_stand_still(s_pad_state *pad)
-{
-	pad->left_x = pad->left_y = pad->right_x = pad->right_y = 0;
-	memset(pad->analog, 0, sizeof(pad->analog));
-}
 
 /* Turns the player toward the nearest opponent in sight and in reach,
    stops the player and fires or strikes a blow. These games score kills,
@@ -394,7 +417,7 @@ static void objective_duel(long local, long player, const real *at, unsigned int
 	facing.j /= length;
 	facing.k /= length;
 	player_control_point_view(local, &facing);
-	objective_stand_still(pad);
+	reset_analog_controls(pad);
 	if (now % 1000 < 800)
 		pad->analog[best < 0.9f ? PAD_BLOW : PAD_FIRE] = 255;
 }
@@ -403,7 +426,7 @@ static void objective_duel(long local, long player, const real *at, unsigned int
 static long objective_carried_by(long player, const s_game_engine_object_entry *things, long count)
 {
 	for (long i = count - 1; i >= 0; i--)
-		if (things[i].carrier_player_index != NONE && (things[i].carrier_player_index & 15) == player)
+		if (objective_player_of(things[i].carrier_player_index) == player)
 			return i;
 	return NONE;
 }
@@ -413,13 +436,10 @@ static bool objective_takes(long player, const real *at, const s_game_engine_obj
 {
 	for (long i = 0; i < count; i++)
 	{
-		if (things[i].carrier_player_index != NONE || !object_data(things[i].object_index) || !objective_may_take(player, &things[i]) ||
+		if (!objective_available(player, &things[i]) ||
 			objective_left_alone(&things[i]) || objective_waits(things, count, i))
 			continue;
-		point3f place;
-		object_get_world_position(things[i].object_index, &place);
-		real there[3] = {place.x, place.y, place.z};
-		if (separation(at, there) < OBJECTIVE_REACH)
+		if (objective_distance(at, &things[i]) < OBJECTIVE_REACH)
 			return true;
 	}
 	return false;
@@ -439,7 +459,7 @@ static bool objective_things_pad(long local, long player, const real *at, unsign
 	   trigger does (player_perform_action_requests 0x14f820), not Y */
 	if (objective_kind != KIND_BALL && objective_time_is_up())
 	{
-		objective_stand_still(pad);
+		reset_analog_controls(pad);
 		if (carried != NONE && now % 1000 < 300)
 			pad->analog[PAD_FIRE] = 255;
 		return false;
@@ -464,8 +484,9 @@ static bool objective_things_pad(long local, long player, const real *at, unsign
 	return true;
 }
 
-/* who stands still does so for OBJECTIVE_STILL at most, and then runs for
-   OBJECTIVE_RUN: whether it still stands */
+/* Returns true while the player is to stand still. still says whether it has a
+   reason to. It stands for OBJECTIVE_STILL at most, and then runs for
+   OBJECTIVE_RUN. */
 static bool objective_still_stands(long local, bool still, unsigned int now)
 {
 	if (still && !objective_still_from[local])
@@ -481,14 +502,13 @@ static bool objective_still_stands(long local, bool still, unsigned int now)
    house_pads has it */
 static void objective_pad(long local, unsigned int now, s_pad_state *pad)
 {
-	long player = g_local_player_assignments ? g_local_player_assignments->entries[local] : NONE;
+	long player = house_local_player(local);
 	real at[3];
-	if (!objective_looks() || player == NONE || !player_unit_position(player & 15, at))
+	if (!objective_looks() || player == NONE || !player_unit_position(player, at))
 	{
 		objective_still_from[local] = 0;
 		return;
 	}
-	player &= 15;
 	bool still = false, take = false;
 	if (objective_kind == KIND_JUGGERNAUT || objective_kind == KIND_SLAYER)
 	{
@@ -509,7 +529,7 @@ static void objective_pad(long local, unsigned int now, s_pad_state *pad)
 	}
 	if (!objective_still_stands(local, still, now))
 		return;
-	objective_stand_still(pad);
+	reset_analog_controls(pad);
 	if (take && now % 1700 < 1500)
 		pad->analog[PAD_USE] = 255;		/* by a player that lives */
 }
@@ -540,9 +560,10 @@ static bool objective_put(long player, const real *target)
 	return true;
 }
 
-/* puts one player at the target: the next, after the last one that was put,
-   whom takes accepts (what is for it alone). The turn goes round, so every
-   machine's players get theirs */
+/* Moves the next eligible player to the target if possible. The search
+   starts after the last player moved and wraps around so every machine's
+   players get a turn. If supplied, takes must return true for the player.
+   It receives the player number and the caller's value of what. */
 static void objective_put_somebody(const real *target, bool (*takes)(long player, long what), long what)
 {
 	static long last;
@@ -575,8 +596,10 @@ enum { SEARCH_DIRECTIONS = 16 };
 static const double SEARCH_FULL_TURN = 6.2831856;
 static const double SEARCH_ANGLE = SEARCH_FULL_TURN / SEARCH_DIRECTIONS;
 
-/* a place on the ground so far from another, and not much higher or lower, in
-   sight of it and not in a place that kills */
+/* Looks for a place on the ground at the level distance apart from middle, in sight
+   of it and not in a place that kills. Returns true if it finds one and writes it to
+   place. The place is less than height above or below middle. turn chooses the
+   direction in which the search begins. */
 static bool objective_in_sight(const real *middle, long turn, real apart, real height, real *place)
 {
 	enum { START_STRIDE = 5 };  /* advance the starting direction each turn */
@@ -627,8 +650,10 @@ static bool objective_takes_territory(long player, long what)
 	return holder == NONE || objective_team(holder) != objective_team(player);
 }
 
-/* one frame on the host: every OBJECTIVE_EVERY milliseconds it looks for
-   somebody to put where the kind of game wants a player */
+/* The host takes a turn every OBJECTIVE_EVERY milliseconds.
+   It looks for somebody to move every second turn in Juggernaut and Slayer,
+   every fourth turn in Hill and every turn in the other games.
+   In Slayer it takes turns only with a ready-made preset and no driving test. */
 static void objective_host_frame(void)
 {
 	static unsigned int last;
@@ -650,9 +675,10 @@ static void objective_host_frame(void)
 			if (things[i].carrier_player_index != NONE)
 			{
 				/* not too soon after the host's last move: every copy is to see it carried */
-				long player = things[i].carrier_player_index & 15;
-				if (now - objective_put_at[player] >= 2500 && objective_goal(player, place,
-					objective_kind == KIND_FLAG && things[i].objective_slot == EVERYBODYS_THING && turn % 4 >= 2))
+				long player = objective_player_of(things[i].carrier_player_index);
+				bool neutral_flag = objective_kind == KIND_FLAG && things[i].objective_slot == EVERYBODYS_THING;
+				bool try_other_goal = neutral_flag && turn / NEUTRAL_FLAG_TURNS_PER_GOAL % 2 == 1;
+				if (now - objective_put_at[player] >= OBJECTIVE_CARRIER_DELAY_MS && objective_goal(player, place, try_other_goal))
 					objective_put(player, place);
 			}
 			else if (object_data(things[i].object_index) && !objective_left_alone(&things[i]) && !objective_waits(things, count, i))
@@ -711,14 +737,14 @@ static void objective_note(long key, long value)
 	if (objective_note_count >= NOTES)
 		return;
 	objective_notes[objective_note_count].clock = port_link_test_shared_milliseconds();
-	objective_notes[objective_note_count].game_time = g_game_time_globals ? g_game_time_globals->game_time : NONE;
+	objective_notes[objective_note_count].game_time = game_ticks();
 	objective_notes[objective_note_count].key = key;
 	objective_notes[objective_note_count++].value = value;
 }
 
-/* whether there is ground no deeper than that below a thing, which is not in
-   its own way. It looks from 0.1 above the thing down, since a ledge that it falls
-   past is above it (ground_at looks from one above) */
+/* Returns true if there is ground at most depth below the place x, y, z. The ray
+   ignores the object thing. It looks from 0.1 above the place down, since a ledge
+   that a thing falls past is above it (ground_at looks from one above) */
 static bool ground_below(long thing, real x, real y, real z, real depth)
 {
 	point3f from;
@@ -761,7 +787,7 @@ static void objective_frame(void)
 			carrier[i] = -2;
 		for (long i = 0; i < count; i++)
 			if (things[i].objective_slot >= 0 && things[i].objective_slot < THINGS)
-				carrier[things[i].objective_slot] = things[i].carrier_player_index == NONE ? NONE : things[i].carrier_player_index & 15;
+				carrier[things[i].objective_slot] = objective_player_of(things[i].carrier_player_index);
 		for (long i = 0; i < THINGS; i++)
 			if (carrier[i] != -2 || objective_known[NOTE_CARRIER + i])
 				objective_note(NOTE_CARRIER + i, carrier[i]);
@@ -799,8 +825,6 @@ static void objective_frame(void)
 
 /* ---- the teams ---- */
 
-enum { SLOT_TEAM = 0x1fc };	/* s_player_slot_view's team (include/player_slots.h) */
-
 /* this copy's players share themselves out over two teams, as confirming a
    choice on the lobby's screen does it (set_team_choice_open 0x250cda), once the
    session has teams */
@@ -811,10 +835,9 @@ static void objective_take_teams(void)
 	if (done || !objective_teams || !data || !(data[k_game_variant_rule_flags_offset] & k_variant_teams_flag))
 		return;
 	done = true;
-	long machine = who[1] == 'h' ? 0 : port_link_test_setting_number("PORT_TEST_CLIENT", 1);
 	for (long i = 0; i < locals; i++)
 	{
-		*(long *)((byte *)&g_player_slots[i] + SLOT_TEAM) = (machine * locals + i) % 2;
+		((s_player_slot_view *)g_player_slots)[i].team = (original_machine * locals + i) % 2;
 		player_slot_send_session_record(i);
 	}
 	step("this copy's players take their teams");
@@ -823,11 +846,17 @@ static void objective_take_teams(void)
 /* ---- the game begins, and it is over ---- */
 
 static long objective_before[NOTE_CARRIER];	/* the points when the list began anew */
-static dword objective_stayed = ~0u;	/* the players who were here all the time: one that comes back begins at 0 (0x157be0) */
+/* A bit for each player slot whose score objective_ends checks for lost points. It also checks the teams.
+   All bits start set. Only play_on_without_one clears bits for players missing from the voice session.
+   One that comes back has the points from before
+   (player_rejoin), but the copy that comes in sees 0 for everybody until the host's numbers are there. */
+static dword objective_stayed = ~0u;
 
-/* the list begins anew: somebody left, this copy joined again, or it is the
-   next game. stayed: this copy was in the game all the time, so nobody who
-   was too may have fewer points at the end than now */
+/* Starts a new list when somebody leaves, this copy rejoins or a new game
+   begins. Pass true for stayed if this copy remains in the game throughout.
+   In that case the test saves the current scores. At the end it checks
+   that previously positive scores still known for teams and for players
+   who stayed have not fallen. */
 static void objective_anew(bool stayed)
 {
 	for (long i = 0; i < NOTE_CARRIER; i++)

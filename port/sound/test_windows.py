@@ -6,7 +6,8 @@ import subprocess
 
 import probe            # port/probe.py: how the port builds for Windows
 import test_settings
-from test_build import OUT, ROOT, SOUND, WINDOWS_STAND_IN, WINDOWS_STAND_IN_EXPORTS, fresh_folder
+from test_bench import c_source_names
+from test_build import OUT, ROOT, WINDOWS_STAND_IN, WINDOWS_STAND_IN_EXPORTS, fresh_folder
 from test_runs import NotRun, Started
 
 NO_DRIVER = {"WINEDLLOVERRIDES": "winepulse.drv,winealsa.drv,wineoss.drv,winecoreaudio.drv=d",
@@ -15,7 +16,8 @@ LINUX_FILES = ("alsa", "pulse")
 
 
 class WindowsBench:
-    """Build and run the Windows sound tests under Wine. The device links with the runtime's host layer
+    """Build and run the Windows sound tests under Wine. The parts of the test use this class like Bench in
+    test_bench.py, which explains drive and jobs. The device links with the runtime's host layer
     and startup code. One DLL stands in for the system's sound libraries and music decoder.
     Starting the bench clears the Windows build folder."""
     system = "windows"
@@ -70,7 +72,7 @@ class WindowsBench:
         WRAP names the calls to intercept. Build even if Wine is unavailable, then report NotRun."""
         if name not in self.programs:
             if files is None:
-                files = [path.stem for path in sorted(SOUND.glob("*.c")) if "_test" not in path.stem]
+                files = c_source_names()
             objects = [self.compile(f"port/sound/{file}.c") for file in [*files, name] if file not in LINUX_FILES]
             made = self.folder / (name + ".exe")
             self.build([self.tools["lld"]] + probe.WINDOWS_LINK_FLAGS +
@@ -91,6 +93,6 @@ class WindowsBench:
         return {name: value for name, value in every.items() if value is not None}
 
     def start(self, name, arguments, **settings):
-        """Starts a program, which goes on while others are checked"""
+        """Start a program in the background. Call finish() on the result to collect its output."""
         return Started([self.wine, self.programs[name], *arguments], self.folder,
                        f"{name}-{next(self.numbers)}", settings, self.settings, self.log, self.drive)

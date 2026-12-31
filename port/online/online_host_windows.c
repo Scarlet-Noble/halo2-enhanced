@@ -1,7 +1,8 @@
 /* port: the host side of the native networking on Windows
    (online_host_system.h; online_host.c has the part that every host shares,
    and online_host_posix.c is this file's twin): the game's socket calls on
-   the system's socket library, its error numbers, the network cards and the
+   the system's socket library (ws2_32.dll, hence ws_ and WS_ in the names),
+   its error numbers, the network cards and the
    random source. Host code. Built only with PORT_ONLINE_NATIVE, and empty on
    every other host.
 
@@ -25,8 +26,8 @@
    - a socket cannot be asked whether it waits, so the answer is kept here
      for every socket port_net_socket opened, 256 at once; one more is refused,
      as by a system that has no more sockets;
-   - a read has no flag for not waiting: the socket is asked first whether
-     something is there;
+   - a read has no flag for not waiting. When a datagram read sets
+     no_wait, the socket is asked first whether something is there;
    - a datagram longer than the room for it is an error (with the room
      filled); here it is cut off, as on a POSIX host;
    - a datagram that could not be delivered (nothing held the far port, or
@@ -35,11 +36,11 @@
      never count as a failure of the socket. The port asks to turn both kinds
      off for each datagram socket it hands out. One that comes at a read is passed
      over, and a send that got one in place of its own answer is made again.
-     At the 65th in a row a read says that nothing is there now (a blocking
-     read goes on reading), and a send that it would have to wait;
+     On the 65th consecutive notice, a nonblocking read or a send reports
+     that it would block. A blocking read pauses and tries again.
    - a send for which the system has no room for the moment has an error of
-     its own; here it is a call that would have to wait, as on a POSIX
-     host. A cable pulled out, a network adapter that is off after a sleep
+     its own. Here it is a call that would have to wait.
+     A cable pulled out, a network adapter that is off after a sleep
      and a far host that is known to be down have errors of their own too,
      which are no route here;
    - two programs may hold one port at once unless the first said that it
@@ -90,13 +91,11 @@ struct port_ws_time
 	long microseconds;
 };
 
-/* a set of sockets for a wait: a count and that many sockets; three sets
-   of 64 is the most the game's side hands over (xtl_net.h) */
-#define PORT_WS_SET_MAX (3 * 64)
+/* a set of sockets for a wait: a count and that many sockets */
 struct port_ws_set
 {
 	unsigned int count;
-	port_ws_socket sockets[PORT_WS_SET_MAX];
+	port_ws_socket sockets[PORT_NET_WAIT_MAX];
 };
 
 #define PORT_WS_IPV4 2
@@ -293,19 +292,22 @@ static int ws_failed(void)
 	return ws_failed_with(ws_last_error());
 }
 
-/* a send's failure: no room for the moment is a send that would wait */
+/* Records a send failure and returns -1. If the system temporarily
+   has no room for the data, the reason is WOULD_BLOCK. */
 static int ws_send_failed_with(int detail)
 {
 	return detail == PORT_WS_NO_ROOM ? port_net_record(PORT_NET_ERROR_WOULD_BLOCK, detail) : ws_failed_with(detail);
 }
 
-/* the library could not be loaded or started: every call fails */
+/* Records that the socket library is not started and returns -1. The
+   game's socket calls use this when they need the library and it
+   fails to load or start. */
 static int ws_down(void)
 {
 	return port_net_record(PORT_NET_ERROR_OTHER, PORT_WS_NOT_STARTED);
 }
 
-static port_ws_socket ws_of(int s)
+static port_ws_socket ws_socket_of(int s)
 {
 	return (port_ws_socket)(unsigned int)s;
 }
@@ -351,6 +353,7 @@ static int ws_to_host(const struct port_net_address *address, union ws_address *
 	return 0;
 }
 
+/* Decode a Windows socket address. Return -1 for an unknown family. */
 static int ws_from_host(const union ws_address *host, struct port_net_address *address)
 {
 	unsigned short family;
@@ -418,7 +421,7 @@ static int ws_remember(port_ws_socket s)
 	return place >= 0;
 }
 
-static void ws_note(port_ws_socket s, int no_wait)
+static void ws_record_nonblocking(port_ws_socket s, int no_wait)
 {
 	int place;
 	pthread_mutex_lock(&ws_lock);
@@ -442,7 +445,7 @@ int port_net_host_is_nonblocking(int s)
 {
 	int place, no_wait;
 	pthread_mutex_lock(&ws_lock);
-	place = ws_place(ws_of(s), 0);
+	place = ws_place(ws_socket_of(s), 0);
 	/* a socket that is not known here is not waited on, as on a POSIX host */
 	no_wait = place < 0 || ws_sockets[place].no_wait;
 	pthread_mutex_unlock(&ws_lock);
@@ -480,7 +483,7 @@ int PORT_NET_CALL port_net_socket(int family, int kind)
 	}
 	if (!ws_remember(s))
 	{
-		/* one more than this file can keep the way of */
+		/* the table is full, so it could not be kept whether this socket waits */
 		ws_close(s);
 		return port_net_record(PORT_NET_ERROR_OTHER, PORT_WS_NO_SOCKETS);
 	}
@@ -504,8 +507,8 @@ int port_net_host_close(int s)
 {
 	if (!ws_ready())
 		return ws_down();
-	ws_forget(ws_of(s));
-	return ws_close(ws_of(s)) ? ws_failed() : 0;
+	ws_forget(ws_socket_of(s));
+	return ws_close(ws_socket_of(s)) ? ws_failed() : 0;
 }
 
 int port_net_host_bind(int s, const struct port_net_address *address, int choosing)
@@ -517,15 +520,18 @@ int port_net_host_bind(int s, const struct port_net_address *address, int choosi
 		return port_net_fail(PORT_NET_ERROR_OTHER);
 	if (!ws_ready())
 		return ws_down();
-	/* The game's own bind can still go ahead if the system refuses the
-	   request. A shared port would be no claim on a base. */
-	if (choosing || (!ws_get_option(ws_of(s), PORT_WS_LEVEL_SOCKET, PORT_WS_REUSE_ADDRESS,
+	/* Ask for exclusive use of the port, but not for the game's own bind
+	   when sharing is on. The game's own bind can still go ahead if the
+	   system refuses the request. When choosing a base, a refusal is a
+	   failure: a shared port would be no claim on a base. */
+	if (choosing || (!ws_get_option(ws_socket_of(s), PORT_WS_LEVEL_SOCKET, PORT_WS_REUSE_ADDRESS,
 		(char *)&shared, &shared_length) && !shared))
 	{
-		if (ws_set_option(ws_of(s), PORT_WS_LEVEL_SOCKET, PORT_WS_ALONE, (const char *)&alone, (int)sizeof(alone)) && choosing)
+		if (ws_set_option(ws_socket_of(s), PORT_WS_LEVEL_SOCKET, PORT_WS_ALONE,
+			(const char *)&alone, (int)sizeof(alone)) && choosing)
 			return ws_failed();
 	}
-	return ws_bind(ws_of(s), host.bytes, length) ? ws_failed() : 0;
+	return ws_bind(ws_socket_of(s), host.bytes, length) ? ws_failed() : 0;
 }
 
 int PORT_NET_CALL port_net_connect(int s, const struct port_net_address *address)
@@ -536,11 +542,12 @@ int PORT_NET_CALL port_net_connect(int s, const struct port_net_address *address
 		return port_net_fail(PORT_NET_ERROR_OTHER);
 	if (!ws_ready())
 		return ws_down();
-	return ws_connect(ws_of(s), host.bytes, length) ? ws_failed() : 0;
+	return ws_connect(ws_socket_of(s), host.bytes, length) ? ws_failed() : 0;
 }
 
-/* writing to a connection the peer has closed fails here and nothing
-   more: this host sends no signal for it */
+/* Sends bytes on a stream and returns the number sent, or -1 on failure.
+   After the peer closes the connection, a write can still succeed
+   until the reset arrives. A failed write raises no signal on Windows. */
 int PORT_NET_CALL port_net_send(int s, const void *buffer, int length)
 {
 	int sent;
@@ -548,7 +555,7 @@ int PORT_NET_CALL port_net_send(int s, const void *buffer, int length)
 		return port_net_fail(PORT_NET_ERROR_OTHER);
 	if (!ws_ready())
 		return ws_down();
-	sent = ws_send(ws_of(s), (const char *)buffer, length, 0);
+	sent = ws_send(ws_socket_of(s), (const char *)buffer, length, 0);
 	return sent < 0 ? ws_send_failed_with(ws_last_error()) : sent;
 }
 
@@ -559,7 +566,7 @@ int PORT_NET_CALL port_net_receive(int s, void *buffer, int length)
 		return port_net_fail(PORT_NET_ERROR_OTHER);
 	if (!ws_ready())
 		return ws_down();
-	read = ws_receive(ws_of(s), (char *)buffer, length, 0);
+	read = ws_receive(ws_socket_of(s), (char *)buffer, length, 0);
 	return read < 0 ? ws_failed() : read;
 }
 
@@ -571,25 +578,32 @@ static int ws_is_notice(int detail)
 	return detail == PORT_WS_RESET || detail == PORT_WS_NET_RESET;
 }
 
-/* a datagram is the header and the game's bytes, gathered and scattered
-   in one call each, so neither is copied */
+/* Describe a datagram without copying its bytes. Return one piece for
+   the header alone or two when the payload buffer has a nonzero length. */
+static unsigned long ws_frame_pieces(struct port_ws_piece pieces[2], const struct port_net_frame *frame,
+	const void *buffer, int length)
+{
+	pieces[0].bytes = (char *)frame;
+	pieces[0].length = PORT_NET_FRAME_SIZE;
+	pieces[1].bytes = (char *)buffer;
+	pieces[1].length = (unsigned long)length;
+	return length ? 2 : 1;
+}
+
 int port_net_host_send_frame(int s, const struct port_net_frame *frame, const void *buffer,
 	int length, const struct port_net_address *to)
 {
 	union ws_address host;
 	int host_length = ws_to_host(to, &host);
 	struct port_ws_piece pieces[2];
-	unsigned long sent = 0;
+	unsigned long count, sent = 0;
 	int notices;
 	if (!host_length)
 		return port_net_fail(PORT_NET_ERROR_OTHER);
 	if (!ws_ready())
 		return ws_down();
-	pieces[0].bytes = (char *)frame;
-	pieces[0].length = PORT_NET_FRAME_SIZE;
-	pieces[1].bytes = (char *)buffer;
-	pieces[1].length = (unsigned long)length;
-	for (notices = 0; ws_send_to(ws_of(s), pieces, length ? 2 : 1, &sent, 0, host.bytes, host_length, NULL, NULL);
+	count = ws_frame_pieces(pieces, frame, buffer, length);
+	for (notices = 0; ws_send_to(ws_socket_of(s), pieces, count, &sent, 0, host.bytes, host_length, NULL, NULL);
 		notices++)
 	{
 		/* a notice of an earlier datagram: this one has not gone yet */
@@ -632,21 +646,18 @@ int port_net_host_read_frame(int s, struct port_net_frame *frame, void *buffer,
 		union ws_address host;
 		int host_length = (int)sizeof(host.bytes);
 		struct port_ws_piece pieces[2];
-		unsigned long read = 0, flags = 0;
+		unsigned long count, read = 0, flags = 0;
 		if (no_wait)
 		{
-			int ready = ws_readable(ws_of(s));
+			int ready = ws_readable(ws_socket_of(s));
 			if (ready < 0)
 				return ws_failed();
 			if (!ready)
 				return port_net_record(PORT_NET_ERROR_WOULD_BLOCK, PORT_WS_WOULD_BLOCK);
 		}
 		memset(&host, 0, sizeof(host));
-		pieces[0].bytes = (char *)frame;
-		pieces[0].length = PORT_NET_FRAME_SIZE;
-		pieces[1].bytes = (char *)buffer;
-		pieces[1].length = (unsigned long)length;
-		if (ws_receive_from(ws_of(s), pieces, length ? 2 : 1, &read, &flags, host.bytes, &host_length, NULL, NULL))
+		count = ws_frame_pieces(pieces, frame, buffer, length);
+		if (ws_receive_from(ws_socket_of(s), pieces, count, &read, &flags, host.bytes, &host_length, NULL, NULL))
 		{
 			int detail = ws_last_error();
 			if (ws_is_notice(detail))
@@ -700,9 +711,10 @@ int PORT_NET_CALL port_net_set_option(int s, int option, int value)
 	{
 		/* shared and alone exclude each other, the later one refused */
 		int alone = 0;
-		ws_set_option(ws_of(s), PORT_WS_LEVEL_SOCKET, PORT_WS_ALONE, (const char *)&alone, (int)sizeof(alone));
+		ws_set_option(ws_socket_of(s), PORT_WS_LEVEL_SOCKET, PORT_WS_ALONE, (const char *)&alone, (int)sizeof(alone));
 	}
-	return ws_set_option(ws_of(s), PORT_WS_LEVEL_SOCKET, name, (const char *)&value, (int)sizeof(value)) ? ws_failed() : 0;
+	return ws_set_option(ws_socket_of(s), PORT_WS_LEVEL_SOCKET, name,
+		(const char *)&value, (int)sizeof(value)) ? ws_failed() : 0;
 }
 
 int PORT_NET_CALL port_net_get_option(int s, int option, int *value)
@@ -714,14 +726,14 @@ int PORT_NET_CALL port_net_get_option(int s, int option, int *value)
 	*value = 0;
 	if (!ws_ready())
 		return ws_down();
-	return ws_get_option(ws_of(s), PORT_WS_LEVEL_SOCKET, name, (char *)value, &length) ? ws_failed() : 0;
+	return ws_get_option(ws_socket_of(s), PORT_WS_LEVEL_SOCKET, name, (char *)value, &length) ? ws_failed() : 0;
 }
 
 int PORT_NET_CALL port_net_shutdown(int s)
 {
 	if (!ws_ready())
 		return ws_down();
-	return ws_shutdown(ws_of(s), PORT_WS_BOTH) ? ws_failed() : 0;
+	return ws_shutdown(ws_socket_of(s), PORT_WS_BOTH) ? ws_failed() : 0;
 }
 
 int PORT_NET_CALL port_net_set_nonblocking(int s, int on)
@@ -729,16 +741,16 @@ int PORT_NET_CALL port_net_set_nonblocking(int s, int on)
 	unsigned long value = on != 0;
 	if (!ws_ready())
 		return ws_down();
-	if (ws_control(ws_of(s), PORT_WS_NO_WAIT, &value))
+	if (ws_control(ws_socket_of(s), PORT_WS_NO_WAIT, &value))
 		return ws_failed();
-	ws_note(ws_of(s), on != 0);
+	ws_record_nonblocking(ws_socket_of(s), on != 0);
 	return 0;
 }
 
 int port_net_host_is_datagram(int s)
 {
 	int type = 0, length = (int)sizeof(type);
-	return ws_ready() && ws_get_option(ws_of(s), PORT_WS_LEVEL_SOCKET, PORT_WS_TYPE, (char *)&type, &length) == 0 &&
+	return ws_ready() && ws_get_option(ws_socket_of(s), PORT_WS_LEVEL_SOCKET, PORT_WS_TYPE, (char *)&type, &length) == 0 &&
 		type == PORT_WS_DATAGRAM;
 }
 
@@ -758,26 +770,25 @@ static int ws_in(const struct port_ws_set *set, port_ws_socket s)
 int port_net_host_wait(int count, const int *sockets, const unsigned char *wanted,
 	unsigned char *ready, int milliseconds)
 {
-	/* read, write, failed: a socket is in the third set when the game
-	   wants to know of a failure, or of a connection made (a connection
-	   attempt that failed shows there and nowhere else) */
-	struct port_ws_set sets[3];
+	/* A socket goes in failed_set when the game asks about failure
+	   or a completed connection. A failed attempt shows there alone. */
+	struct port_ws_set read_set, write_set, failed_set;
 	struct port_ws_time limit;
 	int i, found = 0;
-	if (count < 0 || count > PORT_WS_SET_MAX)
+	if (count < 0 || count > PORT_NET_WAIT_MAX)
 		return port_net_fail(PORT_NET_ERROR_OTHER);
-	sets[0].count = sets[1].count = sets[2].count = 0;
+	read_set.count = write_set.count = failed_set.count = 0;
 	for (i = 0; i < count; i++)
 	{
 		ready[i] = 0;
 		if (wanted[i] & PORT_NET_READ)
-			sets[0].sockets[sets[0].count++] = ws_of(sockets[i]);
+			read_set.sockets[read_set.count++] = ws_socket_of(sockets[i]);
 		if (wanted[i] & PORT_NET_WRITE)
-			sets[1].sockets[sets[1].count++] = ws_of(sockets[i]);
+			write_set.sockets[write_set.count++] = ws_socket_of(sockets[i]);
 		if (wanted[i] & (PORT_NET_WRITE | PORT_NET_ERROR))
-			sets[2].sockets[sets[2].count++] = ws_of(sockets[i]);
+			failed_set.sockets[failed_set.count++] = ws_socket_of(sockets[i]);
 	}
-	if (!sets[0].count && !sets[1].count && !sets[2].count)
+	if (!read_set.count && !write_set.count && !failed_set.count)
 	{
 		/* nothing to look at: the wait is a pause (the library would call
 		   it an error); one without an end is refused */
@@ -790,20 +801,20 @@ int port_net_host_wait(int count, const int *sockets, const unsigned char *wante
 		return ws_down();
 	limit.seconds = milliseconds / 1000;
 	limit.microseconds = (long)(milliseconds % 1000) * 1000L;
-	if (ws_select(0, sets[0].count ? &sets[0] : NULL, sets[1].count ? &sets[1] : NULL,
-		sets[2].count ? &sets[2] : NULL, milliseconds < 0 ? NULL : &limit) < 0)
+	if (ws_select(0, read_set.count ? &read_set : NULL, write_set.count ? &write_set : NULL,
+		failed_set.count ? &failed_set : NULL, milliseconds < 0 ? NULL : &limit) < 0)
 		return ws_failed();
 	for (i = 0; i < count; i++)
 	{
-		port_ws_socket s = ws_of(sockets[i]);
-		if ((wanted[i] & (PORT_NET_WRITE | PORT_NET_ERROR)) && ws_in(&sets[2], s))
+		port_ws_socket s = ws_socket_of(sockets[i]);
+		if ((wanted[i] & (PORT_NET_WRITE | PORT_NET_ERROR)) && ws_in(&failed_set, s))
 		{
 			if (wanted[i] & PORT_NET_ERROR)
 				ready[i] |= PORT_NET_ERROR;
 		}
-		else if ((wanted[i] & PORT_NET_WRITE) && ws_in(&sets[1], s))
+		else if ((wanted[i] & PORT_NET_WRITE) && ws_in(&write_set, s))
 			ready[i] |= PORT_NET_WRITE;
-		if ((wanted[i] & PORT_NET_READ) && ws_in(&sets[0], s))
+		if ((wanted[i] & PORT_NET_READ) && ws_in(&read_set, s))
 			ready[i] |= PORT_NET_READ;
 		found += ready[i] != 0;
 	}
@@ -817,6 +828,7 @@ int port_net_host_wait(int count, const int *sockets, const unsigned char *wante
    broadcast address, its mask), laid out as the addresses above. */
 
 #define WS_INTERFACE_SIZE 76
+#define WS_INTERFACE_MASK_OFFSET 48     /* from the interface address to its mask */
 #define WS_INTERFACES 64
 #define WS_INTERFACE_UP 0x1
 #define WS_INTERFACE_BROADCAST 0x2
@@ -856,28 +868,28 @@ static const unsigned char *ws_interface(const union ws_interface_list *list, in
 	return family == PORT_WS_IPV4 ? entry + 8 : NULL;
 }
 
-/* Finds the local IPv4 address the host uses to reach to. Returns 0
-   with that address in from, or -1 on failure. Connecting a datagram
-   socket lets the host choose the address without sending anything. */
+/* Finds the local IPv4 address the host uses to reach the address in to.
+   Returns 0 with that address in from, or -1 on failure. Connecting a
+   datagram socket lets the host choose the address without sending
+   anything. */
 int port_net_host_way_to(const unsigned char *to, unsigned char *from)
 {
-	static const unsigned char far_port[2] = { 0, 9 };        /* any port does */
-	const unsigned short family = PORT_WS_IPV4;
+	struct port_net_address destination = { .family = PORT_NET_FAMILY_IPV4, .port = { 0, 9 } };  /* any port does */
+	struct port_net_address local;
 	union ws_address host;
-	int length = (int)sizeof(host.bytes), result = -1;
+	int destination_length, length = (int)sizeof(host.bytes), result = -1;
 	port_ws_socket s;
 	if (!ws_ready())
 		return -1;
 	s = ws_socket(PORT_WS_IPV4, PORT_WS_DATAGRAM, 0);
 	if (s == PORT_WS_NONE)
 		return -1;
-	memset(&host, 0, sizeof(host));
-	memcpy(host.bytes, &family, 2);
-	memcpy(host.bytes + 2, far_port, 2);
-	memcpy(host.bytes + 4, to, 4);
-	if (!ws_connect(s, host.bytes, 16) && !ws_own_address(s, host.bytes, &length) && !memcmp(host.bytes, &family, 2))
+	memcpy(destination.address, to, 4);
+	destination_length = ws_to_host(&destination, &host);
+	if (!ws_connect(s, host.bytes, destination_length) && !ws_own_address(s, host.bytes, &length) &&
+		!ws_from_host(&host, &local) && local.family == PORT_NET_FAMILY_IPV4)
 	{
-		memcpy(from, host.bytes + 4, 4);
+		memcpy(from, local.address, 4);
 		result = 0;
 	}
 	ws_close(s);
@@ -897,7 +909,7 @@ int port_net_host_cards(struct port_net_card *cards, int room)
 		if (!own || !(flags & WS_INTERFACE_UP) || (flags & WS_INTERFACE_LOOPBACK) || port_net_is_zero(own))
 			continue;
 		memcpy(cards[found].address, own, 4);
-		memcpy(cards[found].mask, own + 48, 4);
+		memcpy(cards[found].mask, own + WS_INTERFACE_MASK_OFFSET, 4);
 		port_net_card_broadcast(&cards[found++], (flags & WS_INTERFACE_BROADCAST) != 0);
 	}
 	return found;
@@ -908,24 +920,27 @@ int port_net_host_cards(struct port_net_card *cards, int room)
    with a pointer to the next. The hardware address's length is 400 bytes in,
    and the address follows it. A call with too little room says how much it
    takes. */
-#define WS_ADAPTER_LENGTH 400
-#define WS_ADAPTER_ADDRESS 404
+#define WS_ADAPTER_ADDRESS_LENGTH_OFFSET 400
+#define WS_ADAPTER_ADDRESS_OFFSET 404
 #define WS_ADAPTER_MORE 111                       /* too little room */
-#define WS_ADAPTER_MOST 0x100000
+#define WS_ADAPTER_INITIAL_BYTES 0x4000
+#define WS_ADAPTER_MAX_TRIES 4
+#define WS_ADAPTER_MAX_BYTES 0x100000             /* the largest list asked for, in bytes */
 
 int port_net_host_hardware(unsigned char *addresses, int room)
 {
 	unsigned long (PORT_WS_CALL *list_adapters)(void *first, unsigned long *size) = NULL;
 	void *library = dlopen("iphlpapi.dll", RTLD_NOW | RTLD_LOCAL), *found, *list = NULL;
 	const unsigned char *entry;
-	unsigned long size = 0x4000, result = WS_ADAPTER_MORE;
+	unsigned long size = WS_ADAPTER_INITIAL_BYTES, result = WS_ADAPTER_MORE;
 	int count = 0, tries;
 	if (!library)
 		return 0;
 	found = dlsym(library, "GetAdaptersInfo");
 	if (found)
 		memcpy(&list_adapters, &found, sizeof(found));
-	for (tries = 0; list_adapters && result == WS_ADAPTER_MORE && size <= WS_ADAPTER_MOST && tries < 4; tries++)
+	for (tries = 0; list_adapters && result == WS_ADAPTER_MORE &&
+		size <= WS_ADAPTER_MAX_BYTES && tries < WS_ADAPTER_MAX_TRIES; tries++)
 	{
 		free(list);
 		list = calloc(1, size);
@@ -937,9 +952,9 @@ int port_net_host_hardware(unsigned char *addresses, int room)
 	{
 		const unsigned char *next;
 		unsigned int length;
-		memcpy(&length, entry + WS_ADAPTER_LENGTH, 4);
+		memcpy(&length, entry + WS_ADAPTER_ADDRESS_LENGTH_OFFSET, 4);
 		if (length == 6)
-			memcpy(addresses + 6 * count++, entry + WS_ADAPTER_ADDRESS, 6);
+			memcpy(addresses + 6 * count++, entry + WS_ADAPTER_ADDRESS_OFFSET, 6);
 		memcpy(&next, entry, sizeof(next));
 		entry = next;
 	}

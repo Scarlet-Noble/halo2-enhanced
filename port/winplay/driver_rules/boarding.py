@@ -3,9 +3,10 @@
 The ninth level ends with an opponent that floats round the hall on a car of its own, and guards come without an end as long
 as it is there. By the level's script the fight is won when a player sits on the car and the opponent has no strength left
 but what it cannot lose; the script looks every 30 ticks, for 150 after it has seen the player there. Then the player is
-thrown off, and a new opponent comes, whole again. So it is won in one ride or not at all. The car comes first here: as long
-as it is low and near the unit goes to it, through its guards and with a falling shield, and strikes only at one at arm's
-length; on the car it strikes as fast as the game takes it. While the car is away the driver fights as it does elsewhere."""
+thrown off, and a new opponent comes, whole again. So it is won in one ride or not at all. When the car is low and near,
+the unit tries to board it even with a falling shield. A guard at arm's length allows an ordinary fight. The driver
+pauses this priority between attempts. On the car it strikes as fast as the game takes it. While the car is away the
+driver fights as it does elsewhere."""
 
 import math
 
@@ -18,6 +19,10 @@ GOAL, STEP = "board9", "board"  # the driver's name for its last fight, and the 
 # after the volume before it, leads round them
 BEFORE, FOOT = 6080, "foot9"
 FOOT_AT = (-9.0, 128.4, 18.4)
+FOOT_APPROACH_RADIUS = 1.5      # target radius passed to the route planner
+FOOT_GOAL_RADIUS = 0.5
+FOOT_PASSED_ABOVE = 1.0         # height above the ramp's foot beyond which the unit skips that goal
+FOOT_TIMEOUT_TICKS = 600
 
 # the car is in reach
 REACH_FAR = 9.0                 # when it is no farther off than this,
@@ -75,14 +80,19 @@ class Boarding(Rule):
 
     @classmethod
     def begin(cls, parts):
-        """The goal at the ramp's foot put into the driver's list of the ninth level."""
+        """Add a goal at the foot of the ninth level's ramp if the preceding goal exists and the new one is missing.
+        Its one step, "fall", walks to FOOT_AT until the unit is near it or the time is over.
+        The driver skips the goal if the unit is more than FOOT_PASSED_ABOVE above the foot.
+        port/play/driver/levels/later.py lists the words of the steps.
+        Return True to include the boarding rule even when the list needs no change or the level is absent."""
         later = parts.levels.later
         level = later.LEVELS.get(LEVEL)
         if level is not None and FOOT not in level["goals"] and BEFORE in level["goals"]:
             i = level["goals"].index(BEFORE) + 1
             level["goals"] = level["goals"][:i] + (FOOT,) + level["goals"][i:]
             later.ALL_GOALS = tuple(goal for one in later.LEVELS.values() for goal in one["goals"])
-            level["waits"][FOOT] = (("fall", FOOT_AT + (1.5,), ("near", FOOT_AT, 0.5), ("ticks", 600)),)
+            approach = FOOT_AT + (FOOT_APPROACH_RADIUS,)
+            level["waits"][FOOT] = (("fall", approach, ("near", FOOT_AT, FOOT_GOAL_RADIUS), ("ticks", FOOT_TIMEOUT_TICKS)),)
         return True
 
     def later_sample(self, seconds, tick, reads, scripts, pos, fw):
@@ -103,8 +113,8 @@ class Boarding(Rule):
                 tick, left, math.dist(place[:2], pos[:2]), place[2] - pos[2], ", the unit on it" if s.get("seat") else ""))
 
     def later_walk(self, seconds, tick, reads, pos, fw, goal):
-        if goal == FOOT and pos[2] > FOOT_AT[2] + 1.0:
-            self.later_stop()                   # (up the ramp after the last of them)
+        if goal == FOOT and pos[2] > FOOT_AT[2] + FOOT_PASSED_ABOVE:
+            self.later_stop()                   # (the unit is up the ramp already, where it followed the last enemy)
             self.passed(seconds, tick, pos, "it is up already")
         else:
             super().later_walk(seconds, tick, reads, pos, fw, goal)
@@ -130,13 +140,15 @@ class Boarding(Rule):
         return super().fight(seconds, tick, pos, fw, *more, **named)
 
     def shield(self, seconds, tick, pos, fw):
-        # (the way back leads through the same guards, and the car is gone when the unit comes again)
+        # Cancel the shield retreat and return False so the driver can keep boarding or striking from the car.
+        # A retreat leads through the same guards, and the car is gone by the time the unit returns.
         if car_first(self, tick, pos) or step_now(self) and self.s.get("seat"):
             return no_way_back(self)
         return super().shield(seconds, tick, pos, fw)
 
     def restored(self, seconds, tick, pos):
-        # (after a set back before the hall it stands until its shield is full, as anywhere)
+        # Cancel the wait after a checkpoint restore and return False while boarding takes priority.
+        # Before the hall the driver waits for a full shield as usual.
         if car_first(self, tick, pos):
             self.s.pop("restored", None)
             return False

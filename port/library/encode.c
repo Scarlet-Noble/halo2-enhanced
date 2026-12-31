@@ -38,8 +38,9 @@ static void write_bits(struct writer *writer, unsigned value, unsigned width)
 	}
 }
 
-/* Deflate sends codes most significant bit first, other fields lowest
-   bit first. Reverse only the codes before packing them. */
+/* Writes a Huffman code with its most significant bit first.
+   Deflate sends other fields with their least significant bit first,
+   so only the codes need their bits reversed before packing. */
 static void write_code(struct writer *writer, unsigned code, unsigned width)
 {
 	unsigned reversed = 0;
@@ -179,7 +180,7 @@ static void store_blocks(byte *output, const byte *input, size_t size)
 	} while (size);
 }
 
-/* Two bytes stand before the blocks and the checksum's four behind them. */
+/* A two-byte header precedes the blocks and a four-byte checksum follows them. */
 enum { header_bytes = 2, checksum_bytes = 4, container_bytes = header_bytes + checksum_bytes };
 
 /* Pack source_size bytes into destination. *destination_size gives the

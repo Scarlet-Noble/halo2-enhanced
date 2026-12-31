@@ -8,8 +8,9 @@
    Its first steps are in g_script. Later tests add lines to the file.
 
    The test advances its own clock (test_clock.h) and reads the pad between
-   timed steps. The script's thread finishes the steps due before the test
-   reads. The test controls the read count by making each read itself.
+   timed steps. The script's thread and the test's thread run the due steps.
+   Only the test's thread runs steps timed in reads, just before it reads
+   the first pad. The test controls the read count by making each read itself.
    On Linux, HALO2_PORT_TEST_MODE set to "never" selects run_never, a
    separate run with a step that never comes. */
 
@@ -44,23 +45,27 @@ static int close(int fd) { return _close(fd); }
    not a host call; the C convention) */
 extern "C" unsigned __cdecl port_gamepad_script_ports(void);
 
-/* the game declares the counter itself (havok_processor_clock.cpp) */
+/* the game declares the counter itself (physlib_processor_clock.cpp) */
 extern "C" int __stdcall QueryPerformanceCounter(__int64 *count);
 extern "C" int __stdcall QueryPerformanceFrequency(__int64 *frequency);
 
-/* the game's time globals (include/globals.h): the script reads the first
-   byte (a level runs) and the tick count at +8, through the game's own name
-   for the pointer to them */
+/* the game's time globals (include/main/globals.h). The script reads them through
+   the game's own name for the pointer to them: the first byte (a level runs),
+   the tick count at +8, and the ticks a second and the speed scale, from which
+   it estimates how many ticks the game can have run */
 s_game_time_globals *g_game_time_globals;
 static s_game_time_globals g_time;
 
-/* game_screens.h against the game's own headers */
+/* Checks the offsets of game_screens.h against the game's own headers while
+   this file compiles. A false WHAT gives an array of a negative size, which is
+   an error. X adds "&& the offset is right" for each window in
+   PORT_GAME_WINDOWS, so the first check has no && before that list. */
 #define HOLDS(name, what) typedef char holds_##name[(what) ? 1 : -1];
 #define X(offset, member) && offsetof(c_window_manager, member) == offset
-HOLDS(windows, sizeof(c_window_channel) + offsetof(c_window_manager, keyboard_window) == PORT_GAME_WINDOWS_SIZE PORT_GAME_WINDOWS(X))
+HOLDS(windows, sizeof(c_channel_window) + offsetof(c_window_manager, keyboard_window) == PORT_GAME_WINDOWS_SIZE PORT_GAME_WINDOWS(X))
 #undef X
-HOLDS(window, offsetof(c_window_channel, current) == PORT_GAME_WINDOW_SCREEN && offsetof(c_window_channel, next) == PORT_GAME_WINDOW_NEXT &&
-	offsetof(c_window_channel, focus) == PORT_GAME_WINDOW_FOCUS)
+HOLDS(window, offsetof(c_channel_window, current) == PORT_GAME_WINDOW_SCREEN && offsetof(c_channel_window, next) == PORT_GAME_WINDOW_NEXT &&
+	offsetof(c_channel_window, focus) == PORT_GAME_WINDOW_FOCUS)
 HOLDS(widget, offsetof(c_ui_widget, type) == PORT_GAME_WIDGET_TYPE && offsetof(c_ui_widget, parent) == PORT_GAME_WIDGET_PARENT &&
 	offsetof(c_ui_widget, child) == PORT_GAME_WIDGET_CHILD && offsetof(c_ui_widget, next) == PORT_GAME_WIDGET_NEXT)
 HOLDS(moves, offsetof(c_ui_widget, animation) + offsetof(s_ui_transition_state, flags) == PORT_GAME_WIDGET_MOVES &&
@@ -84,12 +89,20 @@ struct s_test_widget
 };
 static s_test_widget g_screen, g_dialog, g_list, g_item, g_pool, g_label, g_buttons[3];
 static unsigned g_used;
-enum { WINDOW_SHARED = 0x194, WINDOW_FRONT = 0x404 }; /* menu_windows[4], where the menus are, and priority_dialog_window */
+enum
+{
+	WINDOW_SHARED = offsetof(c_window_manager, menu_windows[4]),
+	WINDOW_FRONT = offsetof(c_window_manager, priority_dialog_window)
+};
 
 /* Sets up a screen in a window and puts the focus on row ROW of a list
    of ROWS records, or on the screen itself if ROW is zero. A screen
    number of zero clears the window. The transition flag used here marks
-   the screen as closing. The script waits during either transition. */
+   the screen as closing: it is bit 1 of the short at
+   PORT_GAME_WIDGET_MOVES, the upper half of the word written here. The
+   script waits during either transition. The item names its record in the
+   low half of a word. The 0xabcd in the upper half is filler that the
+   script must ignore. */
 static void show(unsigned window, s_test_widget *screen, unsigned number, bool closing, unsigned row, unsigned rows)
 {
 	*(unsigned *)(g_windows + window + PORT_GAME_WINDOW_SCREEN) = number ? (unsigned)screen : 0;
@@ -110,7 +123,7 @@ static void show(unsigned window, s_test_widget *screen, unsigned number, bool c
 	g_pool.put(PORT_GAME_ROWS_USED, (unsigned)&g_used);
 }
 
-/* a screen of three buttons behind a label, open; its focus on button ROW */
+/* Open a screen with a label followed by three buttons and focus button ROW. */
 static void show_buttons(unsigned number, unsigned row)
 {
 	show(WINDOW_SHARED, &g_screen, number, false, 0, 0);
@@ -125,11 +138,17 @@ static void show_buttons(unsigned number, unsigned row)
 	}
 }
 
-/* a folder's path and a name (the root is far shorter than the buffers) */
-static void join(char *path, const char *folder, const char *name)
+/* As much room as test_root_marked has for the root and its marker. */
+typedef char script_path[1200];
+
+static bool join(script_path &path, const char *folder, const char *name)
 {
+	const unsigned long length = test_length(folder);
+	if (length >= sizeof(path) || test_length(name) >= sizeof(path) - length)
+		return false;
 	test_copy(path, folder);
-	test_copy(path + test_length(path), name);
+	test_copy(path + length, name);
+	return true;
 }
 
 /* Return true if the whole text was written in one call. */
@@ -183,6 +202,8 @@ static bool read_state(HANDLE pad)
 	return SUCCEEDED(XInputGetState(pad, &g_state));
 }
 
+/* Whether the state that read_state took has exactly these values.
+   ANALOG_INDEX is the one analog button that is down, or -1 for none. */
 static bool state_is(unsigned short buttons, int analog_index, BYTE analog_value, short lx, short ly, short rx, short ry)
 {
 	for (int i = 0; i < 8; i++)
@@ -238,9 +259,11 @@ static const char g_script[] =
 	"+2r   up dpad-left           # two reads after that\n"
 	"900   pad 2 mark             # names pad 2, so a claim skips its port (never made)\n";
 
-/* a script with lines it cannot read: 16 good lines (19 steps), times in
-   reads, ticks and levels, from the line's own read, pads and screens among
-   them */
+/* a script with lines it cannot read among 16 good ones (19 steps). The good
+   ones are: 1 press, 6 down, +1 release, 9 unplug, 10r tap, +2r press,
+   3t pad 2 press, level mark, level2 pad 3 unplug, 4r pad 2 plug, now tap,
+   now+0.5 tap, now+3r tap, now+2t pad 2 tap, maybe:9:3 tap and
+   screen:0x9 focus 4. test_reading says what is wrong with the others */
 static const char g_bad_script[] =
 	"1 press a-button\n"
 	"2 press a-buton\n"
@@ -293,16 +316,37 @@ static const char g_bad_script[] =
 	"players:2:1 mark\n";
 
 /* static: a frame past 4 KB would call _chkstk, which this test does not link */
-static char g_path[1024], g_bad_path[1024], g_missing[1024];
+static script_path g_path, g_bad_path, g_missing;
 static DWORD g_insertions, g_removals;
+
+static bool script_paths(const char *root)
+{
+	if (!join(g_path, root, "/script.txt") || !join(g_bad_path, root, "/bad_script.txt") ||
+		!join(g_missing, root, "/no_such_script.txt"))
+		return false;
+#ifndef __ELF__
+	/* test.h's setenv must also fit the setting name and '='. */
+	if (test_length(g_missing) + sizeof("HALO2_PORT_GAMEPAD_SCRIPT=") > 1200)
+		return false;
+#endif
+	return true;
+}
+
+static void test_script_paths()
+{
+	static char folder[1200];
+	test_fill(folder, 'a', sizeof(folder) - 1);
+	TEST_CHECK("port_gamepad_script_check", "a script path too long for its buffer is refused", !script_paths(folder));
+	folder[1100] = 0;
+	TEST_CHECK("port_gamepad_script_check", "a long root leaves room for all three script names",
+		script_paths(folder) && test_same(g_path + 1100, "/script.txt") && test_same(g_bad_path + 1100, "/bad_script.txt") &&
+		test_same(g_missing + 1100, "/no_such_script.txt"));
+}
 
 /* the scripts written, and read without running */
 static void test_reading()
 {
 	const char *root = getenv("HALO2_PORT_ROOT");
-	join(g_path, root ? root : ".", "/script.txt");
-	join(g_bad_path, root ? root : ".", "/bad_script.txt");
-	join(g_missing, root ? root : ".", "/no_such_script.txt");
 	bool written = write_file(g_path, g_script) && write_file(g_bad_path, g_bad_script);
 	TEST_CHECK("port_gamepad_script_check", "the test's scripts are written", written);
 
@@ -315,11 +359,12 @@ static void test_reading()
 		"row that is none, a focus on row 0 or on none, no players, and a word before the : that says nothing)",
 		port_gamepad_script_check(g_bad_path) == 19);
 	TEST_CHECK("port_gamepad_script_check", "a file that cannot be read gives -1", port_gamepad_script_check(g_missing) == -1);
-	TEST_CHECK("port_gamepad_script_check", "and so does a folder, which Linux opens like a file", port_gamepad_script_check(root ? root : ".") == -1);
+	TEST_CHECK("port_gamepad_script_check", "and so does a folder, which Linux opens like a file", port_gamepad_script_check(root) == -1);
 }
 
-/* the port the script will take, asked before it starts (host_input.h, for the window): none for no name or a file
-   that cannot be opened, whose port a claim gets then */
+/* the port the script will take, asked before it starts, as the window does (host_input.h). The answer is -1 when no
+   script is named or its file cannot be opened, and a claim then gets the first port. Leaves g_path set as the script,
+   and as a followed one, for start_replay */
 static void test_port_before_start()
 {
 	setenv("HALO2_PORT_GAMEPAD_SCRIPT", "", 1);
@@ -356,7 +401,7 @@ static HANDLE start_replay()
 	XDEVICE_PREALLOC_TYPE device_types[] = { { XDEVICE_TYPE_GAMEPAD, 4 } };
 	g_game_time_globals = &g_time;
 	g_time.ticks_per_second = 30;
-	g_time.scale = 1.0f; /* the four bytes behind game_time, no part of the count */
+	g_time.scale = 1.0f; /* Normal speed. These four bytes follow game_time and are separate from the tick count. */
 	QueryPerformanceFrequency(&g_frequency);
 	test_clock_take(1); /* the script's thread, from here on */
 	QueryPerformanceCounter(&g_start);
@@ -376,7 +421,7 @@ static HANDLE start_replay()
 static void test_steps(HANDLE pad)
 {
 	wait_until(0.2);
-	TEST_CHECK("XInputGetState", "before the first step: nothing pressed, sticks centred", nothing_down(pad));
+	TEST_CHECK("XInputGetState", "before the first step: nothing pressed, sticks centered", nothing_down(pad));
 	wait_until(0.6);
 	TEST_CHECK("XInputGetState", "down a-button: analog button 0 at 255", analog_down(pad, A));
 	wait_until(1.0);
@@ -392,7 +437,7 @@ static void test_steps(HANDLE pad)
 	TEST_CHECK("XInputGetState", "the right stick left and up, the left trigger half down (128)",
 		read_state(pad) && state_is(UP, LEFT_TRIGGER, 128, 16384, -32767, -32767, 32767));
 	wait_until(3.0);
-	TEST_CHECK("XInputGetState", "release: every button up, the sticks centred", nothing_down(pad));
+	TEST_CHECK("XInputGetState", "release: every button up, the sticks centered", nothing_down(pad));
 }
 
 /* the pad taken out and put in again: closes the old handle and gives the game's handle of the new one */
@@ -470,6 +515,17 @@ static void test_times_in_reads(HANDLE pad)
 	TEST_CHECK("XInputGetState", "then up", nothing_down(pad));
 }
 
+/* Adds TEXT to the followed script and waits until DELAY seconds after the
+   moment just before that. Returns that moment, for checks that need a
+   second deadline. */
+static double append_and_wait(const char *text, double delay)
+{
+	const double added = now();
+	append_file(g_path, text);
+	wait_until(added + delay);
+	return added;
+}
+
 /* the followed file: lines added while it runs */
 static void test_followed_file(HANDLE pad)
 {
@@ -480,9 +536,7 @@ static void test_followed_file(HANDLE pad)
 		appended && nothing_down(pad));
 	wait_until(added + 0.7);
 	TEST_CHECK("XInputGetState", "and the pad right down (bit 0x08) at 0.7 s", digital_down(pad, RIGHT));
-	added = now();
-	append_file(g_path, "+0 tap left-thumb");
-	wait_until(added + 0.3);
+	added = append_and_wait("+0 tap left-thumb", 0.3);
 	TEST_CHECK("XInputGetState", "a line without its end of line is not read yet",
 		digital_down(pad, RIGHT));
 	append_file(g_path, "   # its end comes\n");
@@ -490,9 +544,7 @@ static void test_followed_file(HANDLE pad)
 	TEST_CHECK("XInputGetState", "with its end: +0 tap at once (left thumb 0x40, seen once)",
 		digital_down(pad, RIGHT | LEFT_THUMB));
 	TEST_CHECK("XInputGetState", "and up at the next read", digital_down(pad, RIGHT));
-	added = now();
-	append_file(g_path, "1.0 up dpad-right   # long passed\n+0r tap start-button\n");
-	wait_until(added + 0.3);
+	append_and_wait("1.0 up dpad-right   # long passed\n+0r tap start-button\n", 0.3);
 	TEST_CHECK("XInputGetState", "a time that has passed is made at once, and +0r tap at the next read (start 0x10)",
 		digital_down(pad, START));
 	TEST_CHECK("XInputGetState", "then up", nothing_down(pad));
@@ -505,9 +557,7 @@ static void test_followed_file(HANDLE pad)
    button does not wait */
 static void test_press_after_tap(HANDLE pad)
 {
-	double added = now();
-	append_file(g_path, "+0r tap b-button\n+1r press b-button 3r\n");
-	wait_until(added + 0.3);
+	append_and_wait("+0r tap b-button\n+1r press b-button 3r\n", 0.3);
 	TEST_CHECK("XInputGetState", "a tap of B, and a press of it one read later: B at the first read", analog_down(pad, B));
 	TEST_CHECK("XInputGetState", "up at the second, the tap's release", nothing_down(pad));
 	bool held = true;
@@ -515,9 +565,7 @@ static void test_press_after_tap(HANDLE pad)
 		held = held && analog_down(pad, B);
 	TEST_CHECK("XInputGetState", "then the press, down at its three reads", held);
 	TEST_CHECK("XInputGetState", "and up", nothing_down(pad));
-	added = now();
-	append_file(g_path, "+0 tap x-button\n+0.1 press x-button 0.6\n");
-	wait_until(added + 1.0);
+	append_and_wait("+0 tap x-button\n+0.1 press x-button 0.6\n", 1.0);
 	TEST_CHECK("XInputGetState", "the same in seconds, with no read before the press's end: X at the first read", analog_down(pad, X));
 	TEST_CHECK("XInputGetState", "then up", nothing_down(pad));
 	double pressed = now();
@@ -525,20 +573,42 @@ static void test_press_after_tap(HANDLE pad)
 	TEST_CHECK("XInputGetState", "0.3 s later the press, which lasts 0.6 s", analog_down(pad, X));
 	wait_until(pressed + 0.9);
 	TEST_CHECK("XInputGetState", "and up at 0.9 s", nothing_down(pad));
-	added = now();
-	append_file(g_path, "+0r tap a-button\n+1r press y-button 1r\n");
-	wait_until(added + 0.3);
+	append_and_wait("+0r tap a-button\n+1r press y-button 1r\n", 0.3);
 	TEST_CHECK("XInputGetState", "a tap of A, and a press of Y one read later: A", analog_down(pad, A));
 	TEST_CHECK("XInputGetState", "and Y at the next read", analog_down(pad, Y));
 	TEST_CHECK("XInputGetState", "then up", nothing_down(pad));
 }
 
+/* The tap of B waits for A's release. The press of X due with B waits too. */
+static void test_delayed_group(HANDLE pad)
+{
+	append_and_wait("+0r tap a-button\n+1r tap b-button\n+0r press x-button 2r\n", 0.3);
+	TEST_CHECK("XInputGetState", "A alone, then its release", analog_down(pad, A) && nothing_down(pad));
+	TEST_CHECK("XInputGetState", "the delayed tap and press start together",
+		read_state(pad) && g_state.Gamepad.bAnalogButtons[B] == 255 && g_state.Gamepad.bAnalogButtons[X] == 255);
+	TEST_CHECK("XInputGetState", "X keeps its second read after B goes up", analog_down(pad, X));
+	TEST_CHECK("XInputGetState", "then X goes up", nothing_down(pad));
+}
+
+/* Checks that a script's gamepad plays on while another program is in front of the game's window. The window then says that
+   the player is away from every port but its own (window_player.c). 13 has the bits of ports 0, 2 and 3, and 0 says that the
+   player is back. Nobody is away from a script's gamepad, so it keeps its held button and its unread tap. */
+static void test_other_program_in_front(HANDLE pad)
+{
+	append_and_wait("+0 down a-button\n+0 tap b-button\n", 0.3);
+	port_gamepad_away(13);
+	port_gamepad_away(0);
+	TEST_CHECK("port_gamepad_away", "a script's button that is held, and its tap that the game has not read, are the game's all the same",
+		read_state(pad) && g_state.Gamepad.bAnalogButtons[A] && g_state.Gamepad.bAnalogButtons[B]);
+	TEST_CHECK("port_gamepad_away", "and the button stays down", analog_down(pad, A));
+	append_and_wait("+0 up a-button\n", 0.3);
+	TEST_CHECK("XInputGetState", "until the script lets it go", nothing_down(pad));
+}
+
 /* a second pad: out until its first step */
 static void test_second_pad(HANDLE pad)
 {
-	double added = now();
-	append_file(g_path, "+0 pad 2 tap a-button\n");
-	wait_until(added + 0.3);
+	append_and_wait("+0 pad 2 tap a-button\n", 0.3);
 	TEST_CHECK("XGetDeviceChanges", "pad 2's first step plugs a gamepad into the second port (an insertion there alone)",
 		XGetDeviceChanges(XDEVICE_TYPE_GAMEPAD, &g_insertions, &g_removals) && g_insertions == 2 && g_removals == 0);
 	TEST_CHECK("port_gamepad_script_ports", "once started: the first port and pad 2's", port_gamepad_script_ports() == 3);
@@ -546,15 +616,11 @@ static void test_second_pad(HANDLE pad)
 	TEST_CHECK("XInputGetState", "pad 2's tap: A down on the second port", pad2 != NULL && analog_down(pad2, A));
 	TEST_CHECK("XInputGetState", "the first pad untouched", nothing_down(pad));
 	TEST_CHECK("XInputGetState", "and pad 2's A up at its next read", nothing_down(pad2));
-	added = now();
-	append_file(g_path, "+0 tap b-button\n+0 pad 2 tap x-button\n");
-	wait_until(added + 0.3);
+	append_and_wait("+0 tap b-button\n+0 pad 2 tap x-button\n", 0.3);
 	TEST_CHECK("XInputGetState", "taps at one time on two pads: B on the first", analog_down(pad, B));
 	TEST_CHECK("XInputGetState", "and X on the second", analog_down(pad2, X));
 	TEST_CHECK("XInputGetState", "each up at its own pad's next read", nothing_down(pad) && nothing_down(pad2));
-	added = now();
-	append_file(g_path, "+0 pad 2 unplug\n");
-	wait_until(added + 0.3);
+	append_and_wait("+0 pad 2 unplug\n", 0.3);
 	TEST_CHECK("XGetDeviceChanges", "pad 2's unplug: a removal of the second port alone",
 		XGetDeviceChanges(XDEVICE_TYPE_GAMEPAD, &g_insertions, &g_removals) && g_insertions == 0 && g_removals == 2);
 	XInputClose(pad2);
@@ -564,9 +630,7 @@ static void test_second_pad(HANDLE pad)
    wait for the read, which cannot come */
 static void test_tap_unplugged(HANDLE pad)
 {
-	double added = now();
-	append_file(g_path, "+0 pad 2 plug\n+0.2 pad 2 tap a-button\n+0.2 pad 2 unplug\n+0.1 pad 2 tap b-button\n+0 tap y-button\n");
-	wait_until(added + 0.8);
+	append_and_wait("+0 pad 2 plug\n+0.2 pad 2 tap a-button\n+0.2 pad 2 unplug\n+0.1 pad 2 tap b-button\n+0 tap y-button\n", 0.8);
 	TEST_CHECK("XInputGetState", "pad 2 is taken out with a tap unread, and tapped again: the first pad's Y all the same", analog_down(pad, Y));
 	TEST_CHECK("XInputGetState", "then up", nothing_down(pad));
 	TEST_CHECK("XGetDeviceChanges", "of pad 2 the game sees that it is out", XGetDeviceChanges(XDEVICE_TYPE_GAMEPAD, &g_insertions, &g_removals) &&
@@ -579,9 +643,7 @@ static void test_levels(HANDLE pad)
 	g_time.game_time = 0;
 	g_time.active = true; /* level 1 begins */
 	TEST_CHECK("XInputGetState", "a level begins: nothing pressed", nothing_down(pad));
-	double added = now();
-	append_file(g_path, "level mark\n+3t tap y-button\nlevel1 tap dpad-up\n");
-	wait_until(added + 0.3);
+	append_and_wait("level mark\n+3t tap y-button\nlevel1 tap dpad-up\n", 0.3);
 	TEST_CHECK("XInputGetState", "level1, which has begun: its tap made at once (pad up 0x01)", digital_down(pad, UP));
 	TEST_CHECK("XInputGetState", "then up", nothing_down(pad));
 	g_time.game_time = 40;
@@ -606,9 +668,7 @@ static void test_ticks_replayed(HANDLE pad)
 {
 	g_time.game_time = 1000;
 	TEST_CHECK("XInputGetState", "level 2's tick 1,000: nothing", nothing_down(pad));
-	double added = now();
-	append_file(g_path, "+5t tap a-button\n");
-	wait_until(added + 0.3);
+	append_and_wait("+5t tap a-button\n", 0.3);
 	g_time.game_time = 1003;
 	TEST_CHECK("XInputGetState", "+5t: three ticks on, not yet", nothing_down(pad));
 	g_time.game_time = 1001;
@@ -625,9 +685,7 @@ static void test_ticks_replayed(HANDLE pad)
    count back to the few ticks the game runs between two looks */
 static void test_start_unseen(HANDLE pad)
 {
-	double added = now();
-	append_file(g_path, "level tap x-button\n");
-	wait_until(added + 0.3);
+	append_and_wait("level tap x-button\n", 0.3);
 	TEST_CHECK("XInputGetState", "a step at the next level: not yet", nothing_down(pad));
 	g_time.game_time = 2; /* level 3 begins, level 2's end not seen */
 	TEST_CHECK("XInputGetState", "the tick count back to 2 from 1,003 with the byte set throughout: level 3, X down",
@@ -642,9 +700,7 @@ static void test_start_unseen(HANDLE pad)
    ticks after its mark counts from that level's tick 0 */
 static void test_after_opening_scene(HANDLE pad)
 {
-	double added = now();
-	append_file(g_path, "level mark\n+11t tap y-button\n");
-	wait_until(added + 0.3);
+	append_and_wait("level mark\n+11t tap y-button\n", 0.3);
 	TEST_CHECK("XInputGetState", "a mark at the next level and a tap 11 ticks after it: not yet", nothing_down(pad));
 	g_time.game_time = 9; /* the state saved at the level's start restored */
 	TEST_CHECK("XInputGetState", "the tick count back to 9 from 2,000 (a level's first ticks): level 4, its mark "
@@ -662,9 +718,7 @@ static void test_after_opening_scene(HANDLE pad)
 /* a later saved state restored (a checkpoint): far past a level's first ticks on any host, so no new level */
 static void test_checkpoint(HANDLE pad)
 {
-	double added = now();
-	append_file(g_path, "level tap y-button\n");
-	wait_until(added + 0.3);
+	append_and_wait("level tap y-button\n", 0.3);
 	g_time.game_time = 600; /* a state restored, 1,400 ticks back */
 	TEST_CHECK("XInputGetState", "the tick count back to 600 from 2,000, past a level's first ticks: no new level, Y "
 		"not down", nothing_down(pad));
@@ -678,9 +732,7 @@ static void test_checkpoint(HANDLE pad)
    for the next level when this test starts. */
 static void test_drop(HANDLE pad)
 {
-	double added = now();
-	append_file(g_path, "+0 press b-button 0.5\n+1.0 down x-button\n");
-	wait_until(added + 0.25);
+	double added = append_and_wait("+0 press b-button 0.5\n+1.0 down x-button\n", 0.25);
 	TEST_CHECK("XInputGetState", "a press held while a later step and a step at the next level wait: B down",
 		analog_down(pad, B));
 	append_file(g_path, "+0 drop\n");
@@ -690,9 +742,7 @@ static void test_drop(HANDLE pad)
 	TEST_CHECK("XInputGetState", "the later step dropped: X not down at its time", nothing_down(pad));
 	g_time.game_time = 0; /* the next level (level 5) begins */
 	TEST_CHECK("XInputGetState", "the next level begins: the dropped tap of Y not made", nothing_down(pad));
-	added = now();
-	append_file(g_path, "+0.4 tap a-button\n");
-	wait_until(added + 0.15);
+	added = append_and_wait("+0.4 tap a-button\n", 0.15);
 	append_file(g_path, "+0 pad 2 drop\n");
 	wait_until(added + 0.6);
 	TEST_CHECK("XInputGetState", "pad 2's drop leaves the first pad's steps: its tap of A at 0.4 s", analog_down(pad, A));
@@ -704,9 +754,7 @@ static void test_drop(HANDLE pad)
 /* times from the moment the line is read */
 static void test_from_now(HANDLE pad)
 {
-	double added = now();
-	append_file(g_path, "+0.4 down dpad-left\n+0.8 up dpad-left\nnow press white-button 0.8\n+0.4 mark\n");
-	wait_until(added + 0.25);
+	double added = append_and_wait("+0.4 down dpad-left\n+0.8 up dpad-left\nnow press white-button 0.8\n+0.4 mark\n", 0.25);
 	TEST_CHECK("XInputGetState", "two lots of lines read together, the second begun with now: made at once, the first "
 		"still to come", analog_down(pad, WHITE));
 	wait_until(added + 0.65);
@@ -721,24 +769,18 @@ static void test_from_now(HANDLE pad)
 /* the same with reads, ticks and a level's start after it */
 static void test_now_and_more(HANDLE pad)
 {
-	double added = now();
-	append_file(g_path, "+30 mark\nnow+2r tap x-button\n");
-	wait_until(added + 0.3);
+	append_and_wait("+30 mark\nnow+2r tap x-button\n", 0.3);
 	bool waited = nothing_down(pad) && nothing_down(pad);
 	TEST_CHECK("XInputGetState", "now+2r after a line half a minute away: X at the third read after the line was read",
 		waited && analog_down(pad, X));
 	TEST_CHECK("XInputGetState", "then up", nothing_down(pad));
-	added = now();
-	append_file(g_path, "+30 mark\nnow+3t tap y-button\n");
-	wait_until(added + 0.3);
+	append_and_wait("+30 mark\nnow+3t tap y-button\n", 0.3);
 	g_time.game_time += 2;
 	waited = nothing_down(pad);
 	g_time.game_time += 1;
 	TEST_CHECK("XInputGetState", "now+3t: Y at the third tick after it", waited && analog_down(pad, Y));
 	TEST_CHECK("XInputGetState", "then up", nothing_down(pad));
-	added = now();
-	append_file(g_path, "+30 mark\nnow mark\nlevel tap b-button\n");
-	wait_until(added + 0.3);
+	append_and_wait("+30 mark\nnow mark\nlevel tap b-button\n", 0.3);
 	g_time.active = false; /* this level ends */
 	waited = nothing_down(pad);
 	g_time.game_time = 0;
@@ -750,17 +792,15 @@ static void test_now_and_more(HANDLE pad)
 /* the steps that wait for a screen, a row of its list or players */
 static void test_screens(HANDLE pad)
 {
-	/* (a weak name that is no longer the game's would link too, and see no screen ever; volatile, since the compiler takes
-	   two names for two places) */
+	/* The script finds the window manager by a weak name. If that were no longer the game's name, the script would still
+	   link but would never see a screen. (volatile, since the compiler takes two names for two places) */
 	void *volatile game = (void *)&g_window_manager;
 	TEST_CHECK("port_gamepad_script_check", "the script's window manager is the game's by its name of today", game == (void *)g_windows);
-	double added = now();
-	append_file(g_path, "screen:0x9 tap start-button\nscreen:0xa focus 2\nscreen:0xa:2 tap a-button\nmaybe:0x14 tap b-button\n"
-		"screen:6 press x-button 2r\nplayers:2 tap y-button\n");
-	wait_until(added + 0.3);
+	append_and_wait("screen:0x9 tap start-button\nscreen:0xa focus 2\nscreen:0xa:2 tap a-button\nmaybe:0x14 tap b-button\n"
+		"screen:6 press x-button 2r\nplayers:2 tap y-button\n", 0.3);
 	TEST_CHECK("XInputGetState", "a tap for a screen: not while no screen is there", nothing_down(pad));
 	show(WINDOW_SHARED, &g_screen, 9, true, 0, 0);
-	TEST_CHECK("XInputGetState", "nor while the screen opens", nothing_down(pad));
+	TEST_CHECK("XInputGetState", "nor while the screen closes", nothing_down(pad));
 	show(WINDOW_SHARED, &g_screen, 9, false, 0, 0);
 	port_gamepad_film(1);
 	TEST_CHECK("XInputGetState", "nor while a film plays in front of it", nothing_down(pad));
@@ -788,9 +828,7 @@ static void test_screens(HANDLE pad)
 	TEST_CHECK("XInputGetState", "the second comes: Y", analog_down(pad, Y));
 	TEST_CHECK("XInputGetState", "then up", nothing_down(pad));
 	show(WINDOW_SHARED, &g_screen, 0x14, false, 0, 0);
-	added = now();
-	append_file(g_path, "maybe:0x14 tap b-button\nscreen:0x6 tap x-button\n+2r mark\nscreen:0x6 tap a-button\n");
-	wait_until(added + 0.3);
+	append_and_wait("maybe:0x14 tap b-button\nscreen:0x6 tap x-button\n+2r mark\nscreen:0x6 tap a-button\n", 0.3);
 	TEST_CHECK("XInputGetState", "screen 0x14 there this time: its B", analog_down(pad, B));
 	TEST_CHECK("XInputGetState", "then up, and nothing more on that screen", nothing_down(pad) && nothing_down(pad));
 	show(WINDOW_SHARED, &g_screen, 6, false, 0, 0);
@@ -803,6 +841,12 @@ static void test_screens(HANDLE pad)
 	*(unsigned *)(g_windows + WINDOW_FRONT + PORT_GAME_WINDOW_NEXT) = 0;
 	TEST_CHECK("XInputGetState", "with nothing in front of it: A", analog_down(pad, A));
 	TEST_CHECK("XInputGetState", "then up", nothing_down(pad));
+	append_and_wait("screen:6 tap a-button\n+0r tap b-button\n", 0.3);
+	const DWORD before = g_state.port_change_count;
+	TEST_CHECK("XInputGetState", "a screen tap and a tap at +0r arrive in one state",
+		read_state(pad) && g_state.port_change_count == before + 1 &&
+		g_state.Gamepad.bAnalogButtons[A] == 255 && g_state.Gamepad.bAnalogButtons[B] == 255);
+	TEST_CHECK("XInputGetState", "both up at the next read and neither tapped again", nothing_down(pad) && nothing_down(pad));
 }
 
 /* a screen with buttons and no list: a button's row is its place among them */
@@ -828,9 +872,7 @@ static void test_buttons(HANDLE pad)
    in front) */
 static void test_after_passed_over(HANDLE pad)
 {
-	double added = now();
-	append_file(g_path, "maybe:0x14 tap b-button\n+2r tap y-button\nscreen:0x6 tap x-button\n");
-	wait_until(added + 0.3);
+	append_and_wait("maybe:0x14 tap b-button\n+2r tap y-button\nscreen:0x6 tap x-button\n", 0.3);
 	TEST_CHECK("XInputGetState", "a line passed over, and +2r after it: not at the next two reads", nothing_down(pad) && nothing_down(pad));
 	TEST_CHECK("XInputGetState", "at the third: Y", analog_down(pad, Y));
 	TEST_CHECK("XInputGetState", "then up, and the line after that goes on: X", nothing_down(pad) && analog_down(pad, X));
@@ -845,7 +887,6 @@ extern "C" long __cdecl clock(void);
 static int run_never()
 {
 	XDEVICE_PREALLOC_TYPE device_types[] = { { XDEVICE_TYPE_GAMEPAD, 4 } };
-	join(g_path, getenv("HALO2_PORT_ROOT"), "/script.txt");
 	write_file(g_path, "0 mark\n+inf mark\n");
 	setenv("HALO2_PORT_GAMEPAD_SCRIPT", g_path, 1);
 	XInitDevices(1, device_types);
@@ -873,6 +914,8 @@ static __declspec(noinline) void run_parts()
 	test_times_in_reads(pad);
 	test_followed_file(pad);
 	test_press_after_tap(pad);
+	test_delayed_group(pad);
+	test_other_program_in_front(pad);
 	test_second_pad(pad);
 	test_tap_unplugged(pad);
 	test_levels(pad);
@@ -892,6 +935,13 @@ static __declspec(noinline) void run_parts()
 int main()
 {
 	test_own_root();
+	test_script_paths();
+	if (!script_paths(getenv("HALO2_PORT_ROOT")))
+	{
+		TEST_CHECK("port_gamepad_script_check", "the script paths fit under HALO2_PORT_ROOT", false);
+		printf("done with failures\n");
+		return 1;
+	}
 #ifdef __ELF__
 	const char *mode = getenv("HALO2_PORT_TEST_MODE");
 	if (mode && test_same(mode, "never"))

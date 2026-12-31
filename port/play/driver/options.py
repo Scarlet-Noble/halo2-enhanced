@@ -1,7 +1,7 @@
 """The driver's options (run.py's --drive-opt NAME=VALUE), and the file of ways that one of them names."""
 from driver import levels
 from driver.levels import later
-from driver.menus import MENU_LEVELS, MENU_WAYS
+from driver.menus import MENU_DIFFICULTIES, MENU_WAYS
 
 DEFAULTS = {
     # ---- where the run begins
@@ -10,8 +10,11 @@ DEFAULTS = {
     "menus": "",
     "players": 2,           # how many go the way "shared", each on a gamepad of its own: 2, 3 or 4
     "resume": -1,           # a run that begins from a kept save: the goal that it stands before (-1: none)
-    "skip": 1,              # the closing scenes and, with menus, the first scenes skipped by the A button (0: watched)
-    "level2": 1,            # the second level's hand-overs taken (0: its held lines go back to the script at once)
+    "skip": 1,              # press A to skip closing scenes through level seven, level six's opening scenes,
+                            # level seven's core and flight scenes and, with menus, the first scenes (0: watched)
+    # the driver does the second level's tests, lift and volume 3 itself. It holds the script's lines that come after
+    # each of these parts until the part is done (0: it sends them all at once and does none of the parts)
+    "level2": 1,
     # ---- saves
     # at each of these goals or soon after, once: pause, quit, save the last checkpoint and go on from it
     "save_at": "",
@@ -19,8 +22,8 @@ DEFAULTS = {
     # ---- the way
     "hints": 1,             # walk the levels' known ways (0: the search finds each way by itself)
     "ways": "",             # a file of ways that replaces the known ways for the volumes it names (read_ways)
-    "cell": 1.0,            # the search's cell
-    "avoid": ((20.7, -13.9, 2.5),),         # (x, y, radius) from the start: places the search keeps out of
+    "cell": 1.0,            # width of a search grid cell in world units
+    "avoid": ((20.7, -13.9, 2.5),),         # (x, y, radius) from the start. Avoid these cells unless they are goals.
     "jump": 43,             # from this goal on a blocked step is made again with a jump
     "face": 46,             # from this goal on the view is turned the way the walk goes
     "ride": 1,              # drive the vehicles on the way (0: skip the road's boarding rules)
@@ -38,9 +41,10 @@ DEFAULTS = {
 
 
 def read_ways(path):
-    """A file of ways in port/winplay's form (its ways/level-way.txt), as ({volume: [(x, y)...]}, [(x, y, radius)...]):
-    its `way N` lines, places as x y z in threes from the play's start, joined in the file's order for each volume, and
-    its `avoid N x y radius` lines. Its other lines are left alone."""
+    """Read a route file in the format of port/winplay's ways/level-way.txt. Return (ways, avoid).
+    Each `way N` line gives x y z triples relative to the start of play. Keep only (x, y) and append
+    the points to ways[N] in file order. Each `avoid N x y radius` line adds (x, y, radius) to one
+    list for all volumes. Ignore its N and all other kinds of lines."""
     ways, avoid = {}, []
     with open(path) as f:
         for number, raw in enumerate(f, 1):
@@ -73,8 +77,8 @@ def read_option(name, value):
     if name == "save_at":
         return ",".join(str(read_goal(x.strip())) for x in value.split(",") if x.strip())
     if name == "menus":
-        way, _, level = value.partition(":")
-        if value and (way not in MENU_WAYS or level not in ("",) + MENU_LEVELS):
+        way, _, difficulty = value.partition(":")
+        if value and (way not in MENU_WAYS or difficulty not in ("",) + MENU_DIFFICULTIES):
             raise ValueError("menus takes %s, and a difficulty after a colon" % ", ".join(MENU_WAYS))
         return value
     if name == "players" and value not in ("2", "3", "4"):

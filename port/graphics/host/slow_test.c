@@ -1,9 +1,12 @@
-/* Tests the log that graphics_slow.c writes for unusually slow frames
-   and a frame rate that stays low. Start with main for the checks.
+/* Test the slow frame log in graphics_slow.c and the frame measurements
+   in graphics_time.c. Start with main for the checks.
    test_said runs a case in a child process and collects its log through exit.
 
-   The tests check which frames get a line, how the log describes and orders
-   the causes, how often lines appear and what the final summary says. */
+   The log tests check unusually slow frames and a frame rate that stays low.
+   They check which frames get a line, how the log describes and orders
+   the causes, how often lines appear and what the final summary says.
+   The timing tests check the counts for each frame, which part accounts
+   for a nested wait and how the clocks distinguish work from sleep. */
 
 #define _GNU_SOURCE
 #include <stdint.h>
@@ -59,7 +62,8 @@ static unsigned test_lines(char const *text, char const *with)
 	return n;
 }
 
-/* a frame of so many milliseconds, all of it the game's own work */
+/* Logs a frame of so many milliseconds, all of it the game's own work.
+   second is the time into the run in seconds. */
 static void test_frame(unsigned ms, unsigned long second)
 {
 	struct port_slow_frame f;
@@ -107,7 +111,8 @@ static void test_log_one_slow_frame(void)
 	port_slow_frame(&f);
 }
 
-/* Fill all four slots and let the last one reach the reporting threshold only through overflow. */
+/* Log a frame with five reasons for waits, one more than PORT_SLOW_WHYS keeps.
+   The last slot collects the fourth and fifth and reaches the reporting threshold only with both. */
 static void test_wait_overflow(void)
 {
 	struct port_slow_frame f = { 0 };
@@ -131,7 +136,7 @@ static void test_wait_overflow(void)
 }
 
 /* Make a checkpoint frame in which the game holds back two pictures. Of the game's
-   35 ms of processor time, 21 ms go to loops waiting for reads. */
+   35 ms of processor time, 21 ms go to waiting loops. */
 static struct port_slow_frame test_checkpoint_frame(void)
 {
 	struct port_slow_frame f;
@@ -179,7 +184,8 @@ static void test_measured(void)
 	port_time_leave();
 	port_time_frame();
 
-	/* Measure one frame with graphics_time.c. Two blank waits mean one
+	/* The short frame above gives the usual time, as a first frame is never slow.
+	   Measure one more frame with graphics_time.c. Two blank waits mean one
 	   picture held back. The 40 ms of work include 15 ms on vertices. */
 	port_time_blank_wait();
 	port_time_enter(PORT_TIME_PACE);
@@ -194,15 +200,98 @@ static void test_measured(void)
 	port_time_frame();
 }
 
-/* Nest untimed parts beyond the timing stack, then check which timed part owns each wait. */
+/* Write three rows of the times file to stderr. The first two frames each have draws, triangles
+   and backend commands of their own. The third has none, so its counts must be zero. */
+static void test_frame_counts(void)
+{
+	setenv("HALO2_PORT_GRAPHICS_TIMES", "/dev/stderr", 1);
+	port_target_counts.backend_draws = 3;
+	port_target_counts.software_draws = 2;
+	port_target_counts.triangles = 17;
+	port_time_pass(1);
+	port_time_count(PORT_COUNT_COPIES);
+	port_time_frame();
+	port_target_counts.software_draws++;
+	port_target_counts.triangles += 4;
+	port_time_pass(1);
+	port_time_pass(2);
+	port_time_count(PORT_COUNT_BARRIERS);
+	port_time_frame();
+	port_time_frame();
+}
+
+/* The text of a row's count columns, with a tab before, between and after them.
+   Keep the exact tab separators in graphics_time.c's column order. */
+#define COUNT_COLUMNS(waits, draws, triangles, passes, switches, barriers, copies) \
+	"\t" #waits "\t" #draws "\t" #triangles "\t" #passes "\t" #switches "\t" #barriers "\t" #copies "\t"
+
+/* Returns true if a row of the times file has these count columns.
+   row is the start of the row: a newline, the frame number and a tab.
+   The count columns follow the frame number, duration and times for each part. */
+static int test_row_counts(char const *text, char const *row, char const *counts)
+{
+	char const *at = strstr(text, row);
+	int column;
+	for (column = 0; at && column < 2 + PORT_TIME_PARTS; column++)
+		at = strchr(at + 1, '\t');
+	return at && !strncmp(at, counts, strlen(counts));
+}
+
+/* Simulate a draw that finishes during the next tick. The second wait
+   and the draw belong to the first row. The later blank and its time
+   belong to the second, even though neither row has yet been written. */
+static void test_two_ticks(void)
+{
+	setenv("HALO2_PORT_GRAPHICS_TIMES", "/dev/stderr", 1);
+	port_time_queue_swap();
+	port_time_paced();
+	test_sleep(10);
+	port_time_blank_wait();
+	port_time_enter(PORT_TIME_PACE);
+	test_sleep(12);
+	port_time_leave();
+	port_target_counts.backend_draws++;
+	port_time_enter(PORT_TIME_SECOND);
+	test_sleep(15);
+	port_time_leave();
+	port_time_frame();
+	port_target_counts.software_draws += 2;
+	port_time_frame();
+}
+
+static long test_part_us(char const *text, char const *row, int part)
+{
+	char const *at = strstr(text, row);
+	for (int i = 0; at && i < 2 + part; i++)
+		at = strchr(at + 1, '\t');
+	return at ? strtol(at + 1, NULL, 10) : -1;
+}
+
+static void test_queued_times(void)
+{
+	char const *text = test_said(test_two_ticks);
+	test_check("the first picture owns its draw and only its final wait",
+		test_row_counts(text, "\n1\t", COUNT_COLUMNS(0, 1, 0, 0, 0, 0, 0)) &&
+		test_part_us(text, "\n1\t", PORT_TIME_SECOND) >= 15000 &&
+		test_part_us(text, "\n1\t", PORT_TIME_PACE) == 0);
+	test_check("the next tick keeps its own pace and draws",
+		test_row_counts(text, "\n2\t", COUNT_COLUMNS(0, 2, 0, 0, 0, 0, 0)) &&
+		test_part_us(text, "\n2\t", PORT_TIME_GAME) >= 10000 &&
+		test_part_us(text, "\n2\t", PORT_TIME_SECOND) == 0 &&
+		test_part_us(text, "\n2\t", PORT_TIME_PACE) >= 12000);
+}
+
+/* Nest untimed parts beyond the timing stack, then print how many waits the texture part and the game own.
+   Each must own one. */
 static void test_nested_waits(void)
 {
+	enum { TEST_NESTING_DEPTH = 32 };   /* Exceed the 16 entries of PORT_TIME_DEPTH in graphics_time.c. */
 	struct port_time_totals times;
 	int i;
 	port_time_enter(PORT_TIME_TEXTURE);
-	for (i = 0; i < 32; i++)
+	for (i = 0; i < TEST_NESTING_DEPTH; i++)
 		port_time_enter(PORT_TIME_VERTEX);
-	for (i = 0; i < 32; i++)
+	for (i = 0; i < TEST_NESTING_DEPTH; i++)
 		port_time_leave();
 	port_time_enter(PORT_TIME_WAIT);
 	port_time_leave();
@@ -250,19 +339,23 @@ static void test_log_burst(void)
 		test_frame(i % 15 ? 33 : 90, 10 + (unsigned long)i / 30);
 }
 
-static void test_slow_from_start(void)
+/* Send 400 frames of 170 ms, counting six pictures per second from the given start. */
+static void test_slow_run(unsigned long start)
 {
 	int i;
 	for (i = 0; i < 400; i++)
-		test_frame(170, (unsigned long)i / 6);
+		test_frame(170, start + (unsigned long)i / 6);
+}
+
+static void test_slow_from_start(void)
+{
+	test_slow_run(0);
 }
 
 static void test_slow_after_steady_run(void)
 {
-	int i;
 	test_steady();
-	for (i = 0; i < 400; i++)
-		test_frame(170, 10 + (unsigned long)i / 6);
+	test_slow_run(10);
 }
 
 /* A frame of ms milliseconds with 21 waits to read pictures back from
@@ -305,7 +398,8 @@ static void test_log_low_rate(void)
 		test_waiting(45, 60 + (unsigned long)i * 45 / 1000);
 }
 
-/* what is no steady fall: a second and a half of loading, some late pictures, and the pace of a 50 Hz display */
+/* Send frames that must get no rate report: a second and a half of loading, some late pictures,
+   and the pace of a 50 Hz display. */
 static void test_not_low(void)
 {
 	int i;
@@ -318,8 +412,16 @@ static void test_not_low(void)
 
 static void test_disabled_limit(void)
 {
+	struct port_time_totals times;
+	unsetenv("HALO2_PORT_GRAPHICS_TIMES");
+	unsetenv("HALO2_PORT_FRAME_FILE");
 	setenv("HALO2_PORT_SLOW_FRAMES", "0", 1);
-	/* (graphics_time.c asks for no line then) */
+	/* The first entry must see that timing is off before it counts any thread. */
+	port_time_enter(PORT_TIME_WAIT);
+	port_time_leave();
+	port_time_frame();
+	port_time_totals_get(&times);
+	fprintf(stderr, "frames %lu waits %lu other threads %lu\n", times.frames, times.waits[PORT_TIME_GAME], times.other_threads);
 	fprintf(stderr, "over %llu\n", (unsigned long long)port_slow_over());
 }
 
@@ -412,7 +514,7 @@ static void test_one_wait_omits_the_breakdown_and_pace(struct port_slow_frame *f
 		!strstr(text, "display"));
 }
 
-/* Check that one more millisecond makes the display wait a cause. */
+/* Check that a display wait over half the 100 ms frame is a cause. The 50 ms before were exactly half. */
 static void test_display_wait_over_50_ms_is_named(struct port_slow_frame *f)
 {
 	char text[TEST_LINE_ROOM];
@@ -494,7 +596,7 @@ static void test_low_rate_report_accounts_for_each_picture(char const *said)
    start of another measurement, so the count alone says nothing about spacing. */
 static void test_three_rate_reports_in_2000_pictures(char const *said)
 {
-	test_check("and again every 900 pictures while it does", test_lines(said, "graphics: ") == 3);
+	test_check("2,000 pictures produce three rate reports", test_lines(said, "graphics: ") == 3);
 }
 
 /* Check that the rate report distinguishes a sustained slowdown from other delays. */
@@ -513,7 +615,10 @@ static void test_count_lines_after_slowdown(void)
 /* Check that a zero setting disables the slow frame limit. */
 static void test_zero_disables_slow_frames(void)
 {
-	test_check("0 turns them off", strstr(test_said(test_disabled_limit), "over 0\n") != NULL);
+	char const *said = test_said(test_disabled_limit);
+	test_check("0 turns them off", strstr(said, "over 0\n") != NULL);
+	test_check("disabled timing ignores the first entry and frame",
+		strstr(said, "frames 0 waits 0 other threads 0\n") != NULL);
 }
 
 /* Check that a 100 ms limit separates the 95 ms and 105 ms frames. */
@@ -523,7 +628,7 @@ static void test_custom_limit_selects_only_the_longer_frame(void)
 	test_check("another limit", test_lines(said, "a slow frame,") == 1 && strstr(said, "105 ms, those before it") != NULL);
 }
 
-/* Check how the software path accounts for vertices, rasterising and waiting for drawing threads. */
+/* Check how the software path accounts for vertices, rasterizing and waiting for drawing threads. */
 static void test_software_drawing_separates_work_from_thread_waits(struct port_slow_frame *f)
 {
 	char text[TEST_LINE_ROOM];
@@ -634,6 +739,11 @@ int main(void)
 		"8 ms shaders were put together; 8 ms waited for the card (its commands; first; second; third)") != NULL &&
 		strstr(said, "8 ms shaders, 8 ms waiting for the card") != NULL);
 	test_waits_at_a_checkpoint();
+	said = test_said(test_frame_counts);
+	test_check("each row counts just its own draws, triangles and backend commands",
+		test_row_counts(said, "\n1\t", COUNT_COLUMNS(0, 5, 17, 1, 1, 0, 1)) &&
+		test_row_counts(said, "\n2\t", COUNT_COLUMNS(0, 1, 4, 2, 1, 1, 0)) &&
+		test_row_counts(said, "\n3\t", COUNT_COLUMNS(0, 0, 0, 0, 0, 0, 0)));
 	test_check("untimed parts beyond the timing stack unwind to the right caller",
 		strstr(test_said(test_nested_waits), "waits 1 1\n") != NULL);
 	test_rare_parts_separate_work_from_sleep();
@@ -651,6 +761,7 @@ int main(void)
 	test_zero_disables_slow_frames();
 	test_custom_limit_selects_only_the_longer_frame();
 	test_drawing_times();
+	test_queued_times();
 	printf("slow frames' lines checked\n");
 	return test_done();
 }

@@ -10,18 +10,25 @@ import sys
 import tempfile
 from zipfile import ZipFile
 
-sys.dont_write_bytecode = True
-import link
-
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+sys.dont_write_bytecode = True
+sys.path.append(str(ROOT / "port/compat/not_x86"))
+import link
+import made_of
+
 APP = HERE / "app"
+BRIDGE = [APP / name for name in ("bridge.c", "heap_loan.c", "low_map.c", "driver.c")]
+# The app looks at a disc image with the game's own reader, before the game starts.
+DISC_READER = [ROOT / "port" / name for name in
+               ("link/disc_copy.c", "link/map_file.c", "runtime/disc_image.c", "runtime/disc_files.c")]
 # zipalign takes the native library alignment in KiB and the other files' alignment in bytes.
 APK_ALIGNMENT = ["-P", str(link.PAGE_BYTES // 1024), "4"]
+NATIVE_LIB_DIR = "lib/arm64-v8a/"
 
 
 def parse_options(parser):
-    """Read the build options and prepare the output directory outside the repository."""
+    """Read the build options."""
     parser.add_argument("out", type=Path, help="build directory outside the repository")
     parser.add_argument("--sdk", type=Path, default=os.getenv("ANDROID_HOME"))
     parser.add_argument("--jdk", type=Path, default=os.getenv("JAVA_HOME"))
@@ -33,10 +40,6 @@ def parse_options(parser):
     args = parser.parse_args()
     if not args.sdk or not args.jdk:
         parser.error("give --sdk and --jdk or set ANDROID_HOME and JAVA_HOME")
-    args.out = args.out.resolve()
-    if args.out == ROOT or ROOT in args.out.parents:
-        parser.error("choose a build directory outside the repository")
-    args.out.mkdir(parents=True, exist_ok=True)
     return args
 
 
@@ -68,7 +71,8 @@ class BuildTools:
 def identify_build(parser, cc, game, decoder_dir):
     """Check the libraries and return the build ID and decoder files to package."""
     link.check(cc, game)
-    # The version name identifies the game library, optional decoder and app sources.
+    # The version name identifies the game library, optional decoder, app files outside test and DISC_READER files.
+    # It leaves out headers outside the app folder.
     digest = hashlib.sha256(game.read_bytes())
     decoder = []
     if decoder_dir:
@@ -83,8 +87,8 @@ def identify_build(parser, cc, game, decoder_dir):
         link.check(cc, codec, {util.name: util})
     else:
         print("No decoder supplied. Music and films are left out.", flush=True)
-    for source in sorted(APP.rglob("*")):
-        if source.is_file() and "test" not in source.relative_to(APP).parts:
+    for source in [*sorted(APP.rglob("*")), *DISC_READER]:
+        if source in DISC_READER or source.is_file() and "test" not in source.relative_to(APP).parts:
             digest.update(source.read_bytes())
     return digest.hexdigest()[:12], decoder
 
@@ -92,9 +96,9 @@ def identify_build(parser, cc, game, decoder_dir):
 def build_bridge(run, cc, temp, game):
     """Build the JNI bridge and check its imports against the game and Android."""
     bridge = temp / "libbridge.so"
-    run(cc, "--target=aarch64-linux-android30", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC",
+    run(cc, "--target=aarch64-linux-android" + link.MIN_API, "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC",
         "-shared", "-Wl,-z,defs,-z,max-page-size=%d" % link.PAGE_BYTES, "-I", HERE.parent / "compat/not_x86",
-        APP / "bridge.c", APP / "driver.c", game, "-landroid", "-lvulkan", "-o", bridge)
+        *BRIDGE, *DISC_READER, game, "-landroid", "-lvulkan", "-o", bridge)
     link.check(cc, bridge, {"libgame.so": game})
     return bridge
 
@@ -116,7 +120,7 @@ def compile_java(run, tools, temp):
     boot = os.pathsep.join(map(str, [tools.platform, tools.bin / "core-lambda-stubs.jar"]))
     run(tools.jdk / "bin/javac", "-source", "8", "-target", "8", "-bootclasspath", boot, "-encoding", "UTF-8",
         "-d", classes, *sorted((APP / "java").glob("*.java")), *temp.rglob("R.java"))
-    run(tools.bin / "d8", "--min-api", "30", "--lib", tools.platform, "--output", temp,
+    run(tools.bin / "d8", "--min-api", link.MIN_API, "--lib", tools.platform, "--output", temp,
         *sorted(classes.rglob("*.class")))
 
 
@@ -124,10 +128,10 @@ def add_code(base, temp, game, bridge, decoder):
     """Add the compiled Java code, native libraries and any decoder notices to the resource APK."""
     with ZipFile(base, "a") as package:
         package.write(temp / "classes.dex", "classes.dex")
-        package.write(game, "lib/arm64-v8a/libgame.so")
-        package.write(bridge, "lib/arm64-v8a/libbridge.so")
+        package.write(game, NATIVE_LIB_DIR + "libgame.so")
+        package.write(bridge, NATIVE_LIB_DIR + "libbridge.so")
         for file in decoder:
-            folder = "lib/arm64-v8a/" if file.suffix == ".so" else "assets/"
+            folder = NATIVE_LIB_DIR if file.suffix == ".so" else "assets/"
             package.write(file, folder + file.name)
 
 
@@ -159,9 +163,15 @@ def main():
     """Build and verify the Android app, then print the signed APK's path."""
     parser = argparse.ArgumentParser(description=__doc__)
     args = parse_options(parser)
-    tools = BuildTools(args)
     game = args.library.resolve()
+    # The bridge is compiled from the tree. An older library may lay out the records that its calls pass in another way.
+    made_of.require_current(game.parent, "python3 port/compat/not_x86/link_arm.py --arm64 --app --android NDK --tag " + game.parent.name)
+    args.out = args.out.resolve()
+    if args.out == ROOT or ROOT in args.out.parents:
+        parser.error("choose a build directory outside the repository")
+    tools = BuildTools(args)
     build, decoder = identify_build(parser, tools.cc, game, args.decoder)
+    args.out.mkdir(parents=True, exist_ok=True)
     run = tools.make_runner(args.out)
 
     apk = args.out / "halo2.apk"

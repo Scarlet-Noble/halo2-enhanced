@@ -1,6 +1,6 @@
 /* port/runtime/handles.c: the runtime's handles and CloseHandle. One table
    holds the objects of every kind, since the game closes files and searches
-   alike, and each entry has the routine that closes its object. A handle is a
+   alike, and each entry stores its object's close routine, if any. A handle is a
    place in that table, never NULL and never INVALID_HANDLE_VALUE (-1), the two
    values the game takes for a failure.
 
@@ -9,7 +9,8 @@
    handle from then on, but the object and its place in the table stay until
    the last call on it has ended. So no call finds its file, semaphore or
    thread freed under it, nor its host file's number given to a file that was
-   opened since. */
+   opened since. port_handle_object gives an object without a hold. It is only
+   for an object that no close frees (input.c's gamepads). */
 
 #ifdef _WIN32
 #include "host_windows.h" /* the same calls on Windows */
@@ -93,6 +94,12 @@ void *port_handle_object(HANDLE handle, enum port_handle_kind kind)
 	return object;
 }
 
+/* An open entry accepts new calls even if other calls already hold it. */
+static int port_handle_is_open(enum port_handle_kind kind)
+{
+	return kind != PORT_HANDLE_FREE && kind != PORT_HANDLE_CLOSED;
+}
+
 void *port_handle_hold_any(HANDLE handle, enum port_handle_kind *kind)
 {
 	void *object = NULL;
@@ -101,7 +108,7 @@ void *port_handle_hold_any(HANDLE handle, enum port_handle_kind *kind)
 	if (i >= 0)
 	{
 		pthread_mutex_lock(&port_handle_lock);
-		if (port_handles[i].kind != PORT_HANDLE_FREE && port_handles[i].kind != PORT_HANDLE_CLOSED)
+		if (port_handle_is_open(port_handles[i].kind))
 		{
 			*kind = port_handles[i].kind;
 			object = port_handles[i].object;
@@ -161,8 +168,7 @@ static BOOL port_handle_free(HANDLE handle, enum port_handle_kind kind)
 	if (i >= 0)
 	{
 		pthread_mutex_lock(&port_handle_lock);
-		if (port_handles[i].kind != PORT_HANDLE_FREE && port_handles[i].kind != PORT_HANDLE_CLOSED &&
-			(kind == PORT_HANDLE_FREE || port_handles[i].kind == kind))
+		if (port_handle_is_open(port_handles[i].kind) && (kind == PORT_HANDLE_FREE || port_handles[i].kind == kind))
 		{
 			if (port_handles[i].calls)
 				port_handles[i].kind = PORT_HANDLE_CLOSED;

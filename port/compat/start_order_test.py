@@ -4,8 +4,8 @@
     python3 port/compat/start_order_test.py --tag TAG
 
 The console runs global constructors in link order. The port groups them
-by source file in filename order. A constructor that reads a global from
-another file may get a different value.
+by source file in link order. With --files, the order of the patterns matters.
+A constructor that reads a global from another file may get a different value.
 
 Run the Linux image from port/link.py with the game files in their original,
 reversed and shuffled orders. Compare .data and .bss at entry to main.
@@ -34,8 +34,10 @@ from pathlib import Path
 from same_code import CONSTRUCTOR_PREFIX, elf_sections
 
 ROOT = Path(__file__).resolve().parents[2]
+# Linux's PTRACE_TRACEME, PTRACE_CONT and ADDR_NO_RANDOMIZE
 TRACE_ME, CONTINUE, NO_RANDOM_PLACES = 0, 7, 0x0040000
 BREAKPOINT = b"\xcc"
+COMPARE_BLOCK_BYTES = 4096
 LIBC = ctypes.CDLL(None, use_errno=True)
 LIBC.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
 
@@ -47,8 +49,10 @@ SMALL = {
 
 
 def start_traced(path):
-    """Starts the program with this one as its tracer, fixed addresses, no output and none of the port's settings.
-    Returns its process number; it stops at its first instruction."""
+    """Start the program under this process's control and return its process number.
+    The child stops at its first instruction. It discards output and removes the port's
+    settings from its environment. It requests fixed addresses without checking
+    whether the request succeeds."""
     process = os.fork()
     if process:
         return process
@@ -70,7 +74,7 @@ def read_at(memory, address, size):
 class Program:
     """A 32-bit Linux program: its bytes, its list of start-up functions and its variables."""
 
-    def __init__(self, path, game):
+    def __init__(self, path, constructor_pattern):
         self.data = Path(path).read_bytes()
         sections, names = elf_sections(self.data)
 
@@ -79,9 +83,9 @@ class Program:
             return self.data[start:self.data.index(b"\0", start)].decode()
 
         array = next(s for s in sections if section_name(s) == ".init_array")
-        self.at = array.offset
-        self.order = list(struct.unpack_from("<%dI" % (array.size // 4), self.data, self.at))
-        self.places = [(s.address, s.size) for s in sections if section_name(s) in (".data", ".bss")]
+        self.init_array_offset = array.offset
+        self.order = list(struct.unpack_from("<%dI" % (array.size // 4), self.data, self.init_array_offset))
+        self.data_ranges = [(s.address, s.size) for s in sections if section_name(s) in (".data", ".bss")]
         functions, self.variables = {}, []
         for line in subprocess.run(["nm", "-S", path], capture_output=True, text=True, check=True).stdout.splitlines():
             row = line.split()
@@ -93,7 +97,7 @@ class Program:
                 self.variables.append((int(row[0], 16), row[-1]))
         self.variables.sort()
         self.starts = [a for a, _ in self.variables]
-        self.slots = [i for i, a in enumerate(self.order) if re.match(game, functions.get(a, ""))]
+        self.slots = [i for i, a in enumerate(self.order) if re.match(constructor_pattern, functions.get(a, ""))]
 
     def run(self, path, turn):
         """Runs a copy of the program with the selected constructors in the order given by turn.
@@ -102,7 +106,7 @@ class Program:
         order, data = list(self.order), bytearray(self.data)
         for slot, other in zip(self.slots, turn):
             order[slot] = self.order[self.slots[other]]
-        struct.pack_into("<%dI" % len(order), data, self.at, *order)
+        struct.pack_into("<%dI" % len(order), data, self.init_array_offset, *order)
         path.write_bytes(data)
         path.chmod(0o755)
         process = start_traced(path)
@@ -117,7 +121,7 @@ class Program:
             else:
                 with open("/proc/%d/mem" % process, "rb+", 0) as memory:
                     if begun and read_at(memory, self.main, 1) == BREAKPOINT:
-                        found = [(start, read_at(memory, start, size)) for start, size in self.places]
+                        found = [(start, read_at(memory, start, size)) for start, size in self.data_ranges]
                         os.kill(process, signal.SIGKILL)
                         os.waitpid(process, 0)
                         return found
@@ -134,18 +138,22 @@ class Program:
         or to the first variable if none starts that low."""
         names = set()
         for (start, a), (_, b) in zip(one, other):
-            for i in range(0, len(a), 4096):
-                if a[i:i + 4096] != b[i:i + 4096]:
-                    names |= {self.variables[max(bisect.bisect_right(self.starts, start + j) - 1, 0)][1]
-                              for j in range(i, min(i + 4096, len(a))) if a[j] != b[j]}
+            for i in range(0, len(a), COMPARE_BLOCK_BYTES):
+                end = min(i + COMPARE_BLOCK_BYTES, len(a))
+                if a[i:end] == b[i:end]:
+                    continue
+                for j in range(i, end):
+                    if a[j] != b[j]:
+                        index = bisect.bisect_right(self.starts, start + j) - 1
+                        names.add(self.variables[max(index, 0)][1])
         return names
 
 
-def compare(path, folder, game, what):
+def compare(path, folder, constructor_pattern, what):
     """Runs the program with the selected constructors in original, reversed and shuffled order.
     Returns the names of variables that differ at main after filtering out host changes,
     along with the number of selected constructors."""
-    program = Program(str(path), game)
+    program = Program(str(path), constructor_pattern)
     count = len(program.slots)
     mixed = list(range(count))
     random.Random(1).shuffle(mixed)
@@ -175,6 +183,18 @@ def build_small(folder):
     return program
 
 
+def report_order(found, count):
+    """Report the tested orders and return 0 only if at least two constructors ran and no game variable differed."""
+    if count < 2:
+        print("FAIL: too few constructors to test the order of the files' start-up code")
+        return 1
+    if found:
+        print("FAIL: the tested orders of the files' start-up code change game variables")
+        return 1
+    print("ok: the tested orders of the files' start-up code leave game variables unchanged")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--tag", required=True, help="the folder under build/port whose program to run")
@@ -188,9 +208,7 @@ def main():
             print("FAIL: the small program's need was not found")
             return 1
         found, count = compare(path, folder, CONSTRUCTOR_PREFIX, "the game")
-    good = not found and count > 1
-    print("%s: the order of the files' start-up code %s" % (("ok", "does not matter") if good else ("FAIL", "matters")))
-    return 0 if good else 1
+    return report_order(found, count)
 
 
 if __name__ == "__main__":

@@ -19,12 +19,16 @@
 
 /* The non-PIE build keeps this static word within reach of the runner's 32-bit pointers. */
 static unsigned global_word;
-static int misses, fail_mapping;
+static int misses, fail_mapping, fail_call;
 
-/* Only the console side has a nonzero function address. Make its first few answers differ. */
+/* Simulate a call and return 1 on success or 0 on the requested failure.
+   On success, store the first stack argument or zero in call->whole.
+   The first misses calls to the console (nonzero address) answer one instead. */
 static int answer(struct call *call)
 {
-	call->whole = 0;
+	if (fail_call && !--fail_call)
+		return 0;
+	call->whole = call->count ? call->stack[0] : 0;
 	if (call->at && misses > 0)
 	{
 		misses--;
@@ -41,7 +45,8 @@ static int answer(struct call *call)
 #include "learn.h"
 #include "ways.h"
 
-/* Check every return code, including truncation and both float registers. */
+/* Check result_of for every result type code, including truncation.
+   The last argument selects xmm0 (0) or the x87 stack (1) for floats. Other results ignore it. */
 static void check_results(void)
 {
 	struct call call = {.whole = 0xabcdef12, .vector = -1.0f, .unit = 0.5};
@@ -60,24 +65,32 @@ static void check_results(void)
 	assert(!result_of(&f, &call, 0));
 }
 
-/* Float arguments leave the integer registers available to the next argument. */
+/* Check where the port passes arguments for fastcall (I), thiscall (E)
+   and stdcall (G). Float arguments leave the integer registers available
+   to the next argument. */
 static void check_port_way(void)
 {
+	static const unsigned char fastcall[] = {STACK_ARGUMENT, ECX, EDX, STACK_ARGUMENT, STACK_ARGUMENT};
+	static const unsigned char thiscall[] = {ECX, STACK_ARGUMENT, STACK_ARGUMENT};
+	static const unsigned char stdcall[] = {STACK_ARGUMENT, STACK_ARGUMENT, STACK_ARGUMENT};
 	struct function f = {.arguments = "fPifi", .convention = 'I'};
 	find_port_way(&f);
-	assert(!memcmp(port_way.where, (unsigned char[]){'S', ECX, EDX, 'S', 'S'}, 5));
+	assert(!memcmp(port_way.where, fastcall, sizeof(fastcall)));
 	f.convention = 'E';
 	f.arguments = "Pfi";
 	find_port_way(&f);
-	assert(!memcmp(port_way.where, (unsigned char[]){ECX, 'S', 'S'}, 3));
+	assert(!memcmp(port_way.where, thiscall, sizeof(thiscall)));
 	f.convention = 'G';
 	find_port_way(&f);
-	assert(!memcmp(port_way.where, "SSS", 3));
+	assert(!memcmp(port_way.where, stdcall, sizeof(stdcall)));
 }
 
-/* A global follows both pointer blocks even with scalar arguments between them. */
+/* A global follows both pointer blocks even with scalar arguments between them.
+   check_inputs in console_code_helpers_test.py compares the printed words with the ones noted there. */
 static void check_blocks(void)
 {
+	enum { PORT_SIDE = 0 };
+	enum { INTO_PROGRAM = 0, BACK_TO_TRIAL = 1 };
 	struct global global = {.port = (unsigned)&global_word, .size = sizeof(global_word)};
 	struct function f = {.arguments = "PfibP", .globals = &global, .global_count = 1};
 	struct trial t;
@@ -86,14 +99,27 @@ static void check_blocks(void)
 	{
 		make_input(&f, i, &t);
 		assert(t.arguments[0] == (unsigned)block_at(0) && t.arguments[4] == (unsigned)block_at(1));
-		printf("%08x %08x %08x\n", t.arguments[1], t.words[0], t.words[3 * NUMBERS - 1]);
+		printf("%08x %08x %08x\n", t.arguments[1], t.words[0], t.words[3 * WORDS_PER_BLOCK - 1]);
 	}
 	block_at(2)[0] = 42;
-	copy_globals(&f, 0, 0);
+	copy_globals(&f, PORT_SIDE, INTO_PROGRAM);
 	assert(global_word == 42);
 	global_word++;
-	copy_globals(&f, 0, 1);
+	copy_globals(&f, PORT_SIDE, BACK_TO_TRIAL);
 	assert(block_at(2)[0] == 43);
+}
+
+/* The next trial starts just after the argument slots and the blocks in use. */
+static void check_trial_spacing(void)
+{
+	static struct trial tests[2];
+	assert(trial_at(tests, 0) == tests);
+	shape.blocks = 0;
+	assert((void *)trial_at(tests, 1) == tests[0].words);
+	shape.blocks = 1;
+	assert((void *)trial_at(tests, 1) == &tests[0].words[WORDS_PER_BLOCK]);
+	shape.blocks = BLOCKS;
+	assert(trial_at(tests, 1) == &tests[1]);
 }
 
 /* One large difference costs three points compared with a perfect score.
@@ -116,6 +142,20 @@ static void check_scores(void)
 	assert(best.score == 2 * TRIES - 3 && best.next == best.score);
 	score(&f, tests, &way);
 	assert(best.score == 2 * TRIES && best.next == 2 * TRIES - 3);
+	/* Fail the first port call, then the first console call. Both runs have 19 changes. */
+	f.arguments = "i";
+	f.convention = 'A';
+	find_port_way(&f);
+	way.where[0] = STACK_ARGUMENT;
+	for (int i = 1; i < TRIES; i++)
+		trial_at(tests, i)->arguments[0] = i < 20 ? i : 20;
+	for (int first = 1; first <= 2; first++)
+	{
+		best.score = 0;
+		fail_call = first;
+		score(&f, tests, &way);
+		assert(best.variety == 19);
+	}
 	free(tests);
 }
 
@@ -128,6 +168,7 @@ int main(void)
 	check_results();
 	check_port_way();
 	check_blocks();
+	check_trial_spacing();
 	check_scores();
 	return 0;
 }

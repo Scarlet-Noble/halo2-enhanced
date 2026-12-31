@@ -45,11 +45,14 @@ int __stdcall XNetStartup(const XNetStartupParams *parameters)
 	return 0;
 }
 
-/* XNetCleanup also completes every QoS result still pending (the game has
-   released them all by then, qos_attempts_release_all 0x7b430) and closes the QoS
-   socket. The game may have stopped only because the port gave up its address
-   for a new one. So the next frame looks for that, and not the next second: a
-   system link list opened without a network stays empty */
+/* Stops the transport, clears the machine and key tables, finishes
+   pending QoS results, closes the QoS socket and returns 0.
+   The game already releases all its QoS results by this point
+   (qos_attempts_release_all 0x7b430).
+   The transport may stop because the port gives up its host address
+   for a new one. Reloading the settings makes the next frame look for
+   the new address without waiting for the next one-second check.
+   A system link list opened without a network stays empty. */
 int __stdcall XNetCleanup(void)
 {
 	port_transport_on = false;
@@ -60,17 +63,22 @@ int __stdcall XNetCleanup(void)
 }
 
 /* Reports the link as active when the port has a host address and the
-   game's ports are available. The first poll after a bind failure on a
-   configured base still reports the link as active if it has an address.
+   game's ports are available. Without an address it reports the link
+   as down and skips port_is_taken.
+   After a bind failure on a configured base, the first poll with an
+   address reports the link as active. The next poll with an address
+   reports it as down even if the port is free by then.
    Polled every frame, it also reads waiting QoS probes, answers and hellos
-   and sends this copy's hello when due. */
+   and sends hellos and connection probes when due. */
 DWORD __stdcall XNetGetEthernetLinkStatus(void)
 {
 	port_read_anew();
 	if (port_transport_on)
 		port_hello();
 	port_probes_run();
-	return port_net_title(NULL, NULL) == 0 && !port_is_taken() ? XNET_ETHERNET_LINK_ACTIVE : 0;
+	if (port_transport_on)
+		port_update_connections();
+	return port_net_link() == 0 && !port_is_taken() ? XNET_ETHERNET_LINK_ACTIVE : 0;
 }
 
 /* The online service's start-up and clean-up (xonline.h): the service has

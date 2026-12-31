@@ -1,5 +1,8 @@
-/* port/runtime/gamepad_reports_send.c: what the pads of gamepad_reports.c are
-   sent: their motors' speeds, their start-up and their lamps.
+/* port/runtime/gamepad_reports_send.c sends motor speeds, startup commands
+   and lamp settings to the pads that gamepad_reports.c reads.
+   Start at port_report_pads_send for normal play and normal shutdown,
+   port_report_pads_off for emergency shutdown and port_report_send_no_more
+   for a pad that leaves.
 
    It goes through a second opening of the pad, for writing: a write through the
    one that waits in a read would wait for the read. One thread sends to every
@@ -19,8 +22,8 @@
 #include "gamepad_reports.h"
 
 #define PORT_REPORT_LATER 0x40000000ul /* opened so that a write does not wait, */
-#define PORT_REPORT_PENDING 997      /* the system's error for a write that goes on, */
-#define PORT_REPORT_GOES_ON 0x103ul  /* and what its record has until the end; then 0, or why not */
+#define PORT_REPORT_PENDING 997      /* the system's error for a write that goes on */
+#define PORT_REPORT_GOES_ON 0x103ul  /* the status in the write's record until it ends; then 0 for success, or an error */
 #define PORT_REPORT_LAST_MS 100      /* how long the last reports are waited for */
 #define PORT_REPORT_LONGEST_MS 2000  /* after this long, ask to take the report back */
 #define PORT_REPORT_LEAVE (-1)       /* in the place of two speeds: the report that leaves the pad */
@@ -54,8 +57,8 @@ static unsigned long port_report_make(struct port_report_pad *pad, int speeds)
 static int port_report_send(struct port_report_pad *pad, unsigned long length)
 {
 	unsigned long put = 0;
-	memset((void *)pad->progress, 0, sizeof(pad->progress));
-	if (port_report_calls.write(pad->out, pad->report, length, &put, (void *)pad->progress))
+	memset(&pad->pending_write, 0, sizeof(pad->pending_write));
+	if (port_report_calls.write(pad->out, pad->report, length, &put, &pad->pending_write))
 		return 1;
 	pad->waits = port_host_last_error() == PORT_REPORT_PENDING;
 	pad->waits_since = port_monotonic_ms();
@@ -66,7 +69,7 @@ static int port_report_send(struct port_report_pad *pad, unsigned long length)
    whether it took it */
 static int port_report_busy(struct port_report_pad *pad, int *taken)
 {
-	const unsigned long became = pad->progress[0];
+	const unsigned long became = pad->pending_write.status;
 	*taken = 1;
 	if (!pad->waits)
 		return 0;
@@ -115,8 +118,8 @@ static void port_report_pad_off(struct port_report_pad *pad)
 	port_report_send_final(pad, PORT_REPORT_LEAVE);
 }
 
-/* the pad has not taken a report for its motors; after so many it is asked no
-   more */
+/* Count a failed motor report. At the limit, suspend regular writes.
+   They can resume when the pad wakes. Shutdown can still send final reports. */
 static void port_report_refused(struct port_report_pad *pad)
 {
 	if (pad->refused + 1 < PORT_REPORT_REFUSED_MOST)
@@ -129,8 +132,9 @@ static void port_report_refused(struct port_report_pad *pad)
 		"not rumble\n", pad->kind->name, pad->model >> 16, pad->model & 0xffff);
 }
 
-/* the next report of a pad's start-up or for its lamps: 1 while there is one,
-   or one to come */
+/* Send the next startup or lamp report if it is ready. Return 1 if
+   the pad needs this turn for startup or lamps, even if it has to wait.
+   Return 0 if the caller can send motor speeds. */
 static int port_report_begin(struct port_report_pad *pad, int port, long long now)
 {
 	long length;
@@ -140,8 +144,8 @@ static int port_report_begin(struct port_report_pad *pad, int port, long long no
 	length = pad->kind->begin(pad, port, now, pad->report);
 	if (length > 0 && !pad->out)
 		port_report_open_out(pad);
-	/* (one that the pad does not take is one it does not answer: the kind's
-	   file has it sent again) */
+	/* A failed write gets no answer. The kind's file decides whether
+	   to try again. */
 	if (length > 0 && pad->out)
 	{
 		pad->waits_motors = 0;
@@ -150,8 +154,11 @@ static int port_report_begin(struct port_report_pad *pad, int port, long long no
 	return length >= 0;
 }
 
-/* what became of a pad's last report; 0 while the pad is busy with it. The
-   sending lock held */
+/* Check the last write and return 1 if no write remains pending, even
+   if the write failed. A failed motor write restores the previous speeds
+   in the record and counts as a refusal. While a write is pending,
+   request cancellation if the pad is silent or the write takes too long.
+   Return 0 while it remains pending. The caller holds the sending lock. */
 static int port_report_settled(struct port_report_pad *pad, int silent, long long now)
 {
 	const int waited = pad->waits;
@@ -159,7 +166,7 @@ static int port_report_settled(struct port_report_pad *pad, int silent, long lon
 	if (port_report_busy(pad, &taken))
 	{
 		if ((silent || now - pad->waits_since > PORT_REPORT_LONGEST_MS) && port_report_calls.cancel)
-			port_report_calls.cancel(pad->out, (void *)pad->progress);
+			port_report_calls.cancel(pad->out, &pad->pending_write);
 		return 0;
 	}
 	if (pad->waits_motors && !taken)
@@ -174,9 +181,11 @@ static int port_report_settled(struct port_report_pad *pad, int silent, long lon
 	return 1;
 }
 
-/* the motor speeds that the game wants at a port, or none for a pad whose port
-   another has now: sent when they are others than the last ones, and again while
-   they are held. The sending lock held */
+/* Send the pad the motor speeds that the game wants at PORT. With PORT -1 the
+   pad has no port, and both speeds are zero. Speeds are sent when they differ
+   from the last ones. They are sent again every held_ms milliseconds while a
+   motor runs or a stop is still to be repeated.
+   The caller holds the sending lock. */
 static void port_report_send_speeds(struct port_report_pad *pad, int port, long long now)
 {
 	unsigned short strong = 0, weak = 0;
@@ -224,6 +233,8 @@ static void port_report_pad_send(struct port_report_pad *pad, long long now)
 	if (pthread_mutex_trylock(&port_report_turn_lock) != 0)
 		return;
 	silent = port_report_is_silent(pad, now);
+	/* (a pad that reports only changes may send nothing more that would end the comparison of its press) */
+	port_report_judge_press(pad);
 	port = port_report_front(pad)->port;
 	pthread_mutex_unlock(&port_report_turn_lock);
 	if (port_report_settled(pad, silent, now) && !silent && pad->refused < PORT_REPORT_REFUSED_MOST &&
@@ -268,7 +279,7 @@ void port_report_send_no_more(struct port_report_pad *pad)
 	{
 		/* (give a report it still had a second to finish before its room is used again) */
 		if (pad->waits && port_report_calls.cancel)
-			port_report_calls.cancel(pad->out, (void *)pad->progress);
+			port_report_calls.cancel(pad->out, &pad->pending_write);
 		port_report_busy_for(pad, 10 * PORT_REPORT_LAST_MS);
 		port_report_calls.close(pad->out);
 	}

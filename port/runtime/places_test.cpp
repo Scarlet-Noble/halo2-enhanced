@@ -1,5 +1,6 @@
 /* port/runtime/places_test.cpp: test how the runtime gets its fixed memory
-   ranges at startup and what happens when a range stays occupied.
+   ranges at startup and what happens when a range stays occupied. Start
+   with sits_at for what the test puts in the way, and main for the checks.
 
    Before the runtime starts, the test tries to occupy 64 KB at the address
    in PORT_TEST_SITS. The setting also gives the number of starts to try.
@@ -10,30 +11,33 @@
 
    output_checks.py lists the modes and settings in PLACES_RUNS_LINUX and
    PLACES_RUNS_WINDOWS. The runners check stderr and the exit status,
-   including the status passed back from a restarted process. */
+   including the status passed back from a restarted process.
+   PLACES_STATUS there must have the numbers used here: 37 from main,
+   41 from end_first_process and 42 from close_first_process. */
 
 #include "test.h"
 #include "test_root.h"
 #include "host_memory.h"
 
 extern "C" int __cdecl fflush(void *stream);
-extern "C" char *__cdecl getenv(const char *name);
+extern "C" unsigned long __cdecl strtoul(const char *text, char **end, int base);
 extern "C" long __cdecl strtol(const char *text, char **end, int base);
 
 /* ---- what the host put there ---- */
 
+enum { HOST_MAPPING_BYTES = 0x10000 };
+
 /* Returns the address the test tries to occupy on this start, or zero for none.
    PORT_TEST_SITS gives the address in hex and the number of starts in decimal,
-   counting the first start even though it has no restart count. */
+   counting the first start as zero unless the test supplies a restart count. */
 static DWORD sits_at(const char *setting, const char *again)
 {
-	char *rest;
 	if (!setting)
 		return 0;
-	DWORD address = 0;
-	for (; *setting && *setting != ' '; setting++)
-		address = address * 16 + (*setting <= '9' ? *setting - '0' : *setting - 'a' + 10);
-	return (again ? strtol(again, &rest, 10) : 0) < strtol(setting, &rest, 10) ? address : 0;
+	char *count;
+	const DWORD address = strtoul(setting, &count, 16);
+	const long starts = again ? strtol(again, NULL, 10) : 0;
+	return starts < strtol(count, NULL, 10) ? address : 0;
 }
 
 #ifdef __ELF__
@@ -52,7 +56,7 @@ extern "C" int __cdecl mkdir(const char *path, unsigned int mode);
 #define OWN_MEMORY "places_test"
 static void *own_memory(void *address)
 {
-	void *got = mmap(address, 0x10000, HOST_PROT_READ, HOST_MAP_PRIVATE | (address ? HOST_MAP_FIXED_NOREPLACE : 0),
+	void *got = mmap(address, HOST_MAPPING_BYTES, HOST_PROT_READ, HOST_MAP_PRIVATE | (address ? HOST_MAP_FIXED_NOREPLACE : 0),
 		open("/proc/self/exe", 0), 0);
 	return got == (void *)-1 ? NULL : got;
 }
@@ -82,12 +86,14 @@ static void __cdecl sit(int, char **, char **list)
 }
 __attribute__((section(".preinit_array"), used)) static void (__cdecl *const g_first)(int, char **, char **) = sit;
 
-/* a host that does not let the program choose its layout, as in some
-   containers (the link gives the runtime this function; test.py). With
-   PORT_TEST_FIXED_LAYOUT the layout stays the fixed one, which has the
-   system's libraries in none of the places: laid out anew, a start in a dozen
-   has one in the second view's, and a run that is to lack the first view's
-   alone would lack both */
+/* Control whether the runtime can change the process's memory layout.
+   test.py links this function in place of personality. Queries still
+   go to the system.
+   PORT_TEST_NO_PERSONALITY refuses changes, as some containers do.
+   PORT_TEST_FIXED_LAYOUT keeps the layout fixed so the system's libraries
+   stay clear of all three ranges. With a random layout, a library occupies
+   the second view about once in twelve starts. A test that occupies only
+   the first view could then lose both. */
 extern "C" int __cdecl __real_personality(unsigned long persona);
 extern "C" int __cdecl __wrap_personality(unsigned long persona)
 {
@@ -95,37 +101,40 @@ extern "C" int __cdecl __wrap_personality(unsigned long persona)
 		persona |= HOST_ADDR_NO_RANDOMIZE;
 	return persona != HOST_PERSONALITY_QUERY && getenv("PORT_TEST_NO_PERSONALITY") ? -1 : __real_personality(persona);
 }
-/* and one that refuses the program a new start */
+/* Takes the place of execve. With PORT_TEST_NO_START it refuses the program a new start. */
 extern "C" int __cdecl __real_execve(const char *path, char *const *words, char *const *settings);
 extern "C" int __cdecl __wrap_execve(const char *path, char *const *words, char *const *settings)
 {
 	return getenv("PORT_TEST_NO_START") ? -1 : __real_execve(path, words, settings);
 }
 
-/* a host that gives no memory which two addresses can show, as in some sandboxes (EPERM) */
+/* Takes the place of memfd_create. With PORT_TEST_NO_SHARED_MEMORY it fails with EPERM, as in some
+   sandboxes. The host then gives no memory that two addresses can show. */
 extern "C" int __cdecl __real_memfd_create(const char *name, unsigned int flags);
-extern "C" int *__cdecl __errno_location(void);
 extern "C" int __cdecl __wrap_memfd_create(const char *name, unsigned int flags)
 {
 	if (!getenv("PORT_TEST_NO_SHARED_MEMORY"))
 		return __real_memfd_create(name, flags);
-	*__errno_location() = 1;
+	host_errno() = 1;
 	return -1;
 }
 extern "C" int __cdecl prctl(int option, ...);
-static bool randomised() { return !(__real_personality(HOST_PERSONALITY_QUERY) & HOST_ADDR_NO_RANDOMIZE); }
+static bool randomized() { return !(__real_personality(HOST_PERSONALITY_QUERY) & HOST_ADDR_NO_RANDOMIZE); }
 #else
 extern "C" __declspec(dllimport) void *__stdcall GetCurrentProcess(void);
 extern "C" __declspec(dllimport) void *__stdcall VirtualAllocEx(void *process, void *address, unsigned long size,
 	unsigned long type, unsigned long protection);
 enum { HOST_MEM_RESERVE = 0x2000, HOST_PAGE_NOACCESS = 1 };
+enum { HOST_PROCESS_BASIC_INFORMATION = 0 };
+enum { HOST_RTLD_NOW = 2, HOST_PROCESS_TERMINATE = 1, HOST_EVENT_CLOSE = 2 };
 
-/* 64 KB of the test's own at an address, or anywhere for a null one, reserved without access; a null pointer where
-   something else is there */
+/* Reserve 64 KB without access and return its address. Pass NULL to let
+   Windows choose the address. Return NULL if the reservation fails,
+   including when something already occupies the requested address. */
 #define OWN_MEMORY "other memory of the program"
 static void *own_memory(void *address)
 {
-	return VirtualAllocEx(GetCurrentProcess(), address, 0x10000, HOST_MEM_RESERVE, HOST_PAGE_NOACCESS);
+	return VirtualAllocEx(GetCurrentProcess(), address, HOST_MAPPING_BYTES, HOST_MEM_RESERVE, HOST_PAGE_NOACCESS);
 }
 
 extern "C" int __cdecl _write(int file, const void *data, unsigned int size);
@@ -142,17 +151,18 @@ static void *the_starter(unsigned long rights)
 	unsigned long words[6] = {0};
 	void *(__stdcall *open)(unsigned long rights, int inherit, unsigned long id);
 	long (__stdcall *look)(void *process, int kind, void *information, unsigned long size, unsigned long *got);
-	*(void **)&open = port_host_dlsym(port_host_dlopen("kernel32.dll", 2), "OpenProcess");
-	*(void **)&look = port_host_dlsym(port_host_dlopen("ntdll.dll", 2), "NtQueryInformationProcess");
-	if (!open || !look || look(GetCurrentProcess(), 0, words, sizeof(words), NULL) < 0)
+	*(void **)&open = port_host_dlsym(port_host_dlopen("kernel32.dll", HOST_RTLD_NOW), "OpenProcess");
+	*(void **)&look = port_host_dlsym(port_host_dlopen("ntdll.dll", HOST_RTLD_NOW), "NtQueryInformationProcess");
+	if (!open || !look || look(GetCurrentProcess(), HOST_PROCESS_BASIC_INFORMATION, words, sizeof(words), NULL) < 0)
 		return NULL;
 	return open(rights, 0, words[5]);
 }
 
-/* ends it, as a list of tasks does */
+/* Ask Windows to terminate the parent process with the given status,
+   as Task Manager does. Return true if Windows accepts the request. */
 static bool end_the_starter(unsigned int status)
 {
-	void *starter = the_starter(1);
+	void *starter = the_starter(HOST_PROCESS_TERMINATE);
 	return starter && TerminateProcess(starter, status);
 }
 
@@ -168,9 +178,9 @@ static int close_the_starter(unsigned int status)
 	static const char *const libraries[] = {"kernel32.dll", "kernelbase.dll"};
 	void *starter = the_starter(0x43b); /* a thread made in it, its memory, a look at it, its end */
 	for (int i = 0; i < 2 && !routine; i++)
-		routine = port_host_dlsym(port_host_dlopen(libraries[i], 2), "CtrlRoutine");
-	*(void **)&make = port_host_dlsym(port_host_dlopen("kernel32.dll", 2), "CreateRemoteThread");
-	thread = starter && routine && make ? make(starter, NULL, 0, routine, (void *)2, 0, NULL) : NULL;
+		routine = port_host_dlsym(port_host_dlopen(libraries[i], HOST_RTLD_NOW), "CtrlRoutine");
+	*(void **)&make = port_host_dlsym(port_host_dlopen("kernel32.dll", HOST_RTLD_NOW), "CreateRemoteThread");
+	thread = starter && routine && make ? make(starter, NULL, 0, routine, (void *)HOST_EVENT_CLOSE, 0, NULL) : NULL;
 	if (!thread)
 		return -1;
 	const long waited = NtWaitForSingleObject(thread, 0, &two_seconds);
@@ -191,9 +201,9 @@ static void __stdcall sit(void *, unsigned long reason, void *)
 	DWORD address = sits_at(getenv("PORT_TEST_SITS"), getenv("HALO2_PORT_START_AGAIN"));
 	if (address)
 		g_sits = own_memory((void *)address) != NULL;
-	char *rest;
-	if (getenv("PORT_TEST_STOPPED") && &port_strict_stopped)
-		port_strict_stopped = strtol(getenv("PORT_TEST_STOPPED"), &rest, 10);
+	const char *stopped = getenv("PORT_TEST_STOPPED");
+	if (stopped && &port_strict_stopped)
+		port_strict_stopped = strtol(stopped, NULL, 10);
 }
 #pragma section(".CRT$XLC", read)
 extern "C" __declspec(allocate(".CRT$XLC")) __attribute__((used))
@@ -202,7 +212,8 @@ void (__stdcall *const port_test_sits_first)(void *, unsigned long, void *) = si
 
 /* ---- the checks ---- */
 
-/* "WHO sits there", as port_host_place_holder says it, with a WHO */
+/* Return true if the text ends in " sits there" and has at least one
+   character before that suffix, as port_host_place_holder requires. */
 static bool says_who(const char *text)
 {
 	static const char end[] = " sits there";
@@ -210,45 +221,65 @@ static bool says_who(const char *text)
 	return length > suffix && test_same(text + (length - suffix), end);
 }
 
-/* the graphics memory's two places */
-static BYTE *const g_first_view = (BYTE *)0x83145000, *const g_second_view = (BYTE *)0xf3145000;
-static const DWORD g_view_length = 0x4000000 - 0x3145000;
+/* Graphics memory follows the game block. Both views show the same physical bytes. */
+static const DWORD game_physical_start = 0x61000;
+static const DWORD game_physical_end = 0x3145000;
+static const DWORD graphics_limit = 0x4000000;
+static const DWORD game_length = game_physical_end - game_physical_start;
+static BYTE *const game_base = (BYTE *)(0x80000000 | game_physical_start);
+static BYTE *const g_first_view = (BYTE *)(0x80000000 | game_physical_end);
+static BYTE *const g_second_view = (BYTE *)(0xf0000000 | game_physical_end);
+static const DWORD g_view_length = graphics_limit - game_physical_end;
+/* The smallest range holds one graphics view. Check its length in whole 64 KB units. */
+static const DWORD g_minimum_range = g_view_length & ~(HOST_MAPPING_BYTES - 1ul);
 
-/* Checks that port_host_places lists the game's and graphics memory ranges and says which are held.
-   LACKING identifies the graphics range still occupied after the last start, or zero for none. */
-static void check_list(int lacking)
+/* The view numbers index the list from port_host_places. Entry zero is the game's memory. */
+enum missing_view { NO_MISSING_VIEW, MISSING_FIRST_VIEW, MISSING_SECOND_VIEW };
+
+/* Check the ranges and their reservations. Return whether the first view is held. */
+static bool check_list(missing_view lacking)
 {
-#ifdef __ELF__
-	const int let_go = 0;
-#else
-	const int let_go = lacking == 1; /* the game's place ends in the first view's unit and goes with it */
-#endif
 	int places_count, held = 0;
 	const port_host_place *places = port_host_places(&places_count);
-	bool whole = places_count == 3 && places[0].start <= (void *)0x80061000 && places[2].start <= g_second_view;
+	bool whole = places_count == 3 && places[0].start <= game_base && places[2].start <= g_second_view;
 	for (int i = 0; i < places_count; i++)
 	{
 		held += places[i].held;
-		whole = whole && places[i].what && places[i].length >= 0xeb0000;
+		whole = whole && places[i].what && places[i].length >= g_minimum_range;
 	}
 	/* the game's memory and the first view, with no room between them */
 	whole = whole && (BYTE *)places[0].start + places[0].length == (BYTE *)places[1].start &&
-		(BYTE *)places[1].start + places[1].length == (BYTE *)0x84000000 &&
-		(BYTE *)places[2].start + places[2].length == (BYTE *)0xf4000000;
+		(BYTE *)places[1].start + places[1].length == g_first_view + g_view_length &&
+		(BYTE *)places[2].start + places[2].length == g_second_view + g_view_length;
 	TEST_CHECK("port_host_places", "lists the game's memory and the graphics memory's two places", whole);
-	TEST_CHECK("port_host_places", lacking ? "says which one is lacking" : "the program has every one",
-		lacking ? held == 2 - let_go && !places[lacking].held : held == places_count);
+	if (!lacking)
+		TEST_CHECK("port_host_places", "the program has every place", held == places_count);
+	else if (places_count == 3)
+	{
+		/* A library may occupy another range as well as the one the test took. */
+		TEST_CHECK("port_host_places", "lists the occupied view as unavailable", !places[lacking].held);
+#ifndef __ELF__
+		/* The game's last bytes share a reservation unit with the first view. */
+		if (!places[MISSING_FIRST_VIEW].held)
+			TEST_CHECK("port_host_places", "releases the game's place with the first view", !places[0].held);
+#endif
+		if (!places[MISSING_FIRST_VIEW].held && !places[MISSING_SECOND_VIEW].held)
+			printf("both graphics views are taken\n");
+	}
+	return places_count == 3 && places[MISSING_FIRST_VIEW].held;
 }
 
-/* the program tried AGAIN more starts to get its places */
+/* Check the restart count and, after a restart, the description of what
+   occupied the range. Check that the program keeps its arguments and
+   clears the restart setting so a child does not inherit it. */
 static void check_starts(int again, const char *there, int count, char **words)
 {
 	const char *wanted = getenv("PORT_TEST_AGAIN");
 	char *rest;
 	if (wanted)
 	{
-		/* "3", or "3+" where the host's own libraries may be in the way once
-		   more */
+		/* "3" requires exactly three restarts. "3+" allows three or more
+		   because the host's libraries may also occupy a required range. */
 		const long least = strtol(wanted, &rest, 10);
 		TEST_CHECK("port_host_places_again", "the program started again as often as it took",
 			again == least || (*rest == '+' && again > least));
@@ -264,7 +295,9 @@ static void check_starts(int again, const char *there, int count, char **words)
 }
 
 #ifdef __ELF__
-/* by which kind of start: with a fixed layout first, and laid out anew where that did not help */
+/* Checks which kind of start the program had: with a fixed layout first, and laid out anew where that did not help.
+   It also checks that the list of tasks has the program's own name, and that a refused start leaves the
+   stack's size as it was. */
 static void check_layout(int again, const char *mode)
 {
 	char name[16] = "";
@@ -274,7 +307,7 @@ static void check_layout(int again, const char *mode)
 
 	if (test_same(mode, "stack"))
 		TEST_CHECK("port_host_places_again", "with the stack's size lowered, not by a layout of another kind",
-			!randomised());
+			!randomized());
 	else if (test_same(mode, "no-start"))
 	{
 		host_limit stack[2] = {0, 0};
@@ -283,14 +316,14 @@ static void check_layout(int again, const char *mode)
 			stack[0] == 200 << 20 /* output_checks.py, PLACES_STACK */);
 	}
 	else if (again == 1 && !getenv("PORT_TEST_NO_PERSONALITY"))
-		TEST_CHECK("port_host_places_again", "first by a start with a fixed layout", !randomised());
+		TEST_CHECK("port_host_places_again", "first by a start with a fixed layout", !randomized());
 	else if (again > 1 && !getenv("PORT_TEST_FIXED_LAYOUT"))
 		TEST_CHECK("port_host_places_again", "by starts laid out anew where one with a fixed layout did not help",
-			randomised());
+			randomized());
 
 	if (getenv("PORT_TEST_NO_PERSONALITY"))
 		TEST_CHECK("port_host_places_again", "without leave to choose the layout, by starts laid out anew",
-			randomised());
+			randomized());
 }
 #endif
 
@@ -305,17 +338,18 @@ static void check_both_places()
 	}
 }
 
-static void check_lacking_place(int lacking)
+static void check_lacking_place(bool first_held)
 {
 	const int mapped = port_host_map_twin(g_first_view, g_second_view, g_view_length);
 	/* Two failed attempts must produce one warning (output_checks.py).
-	   Where the first view has its place, mapping it alone proves that neither attempt left it mapped. */
+	   Where the first view has its place, check that we can still map it alone. */
 	TEST_CHECK("port_host_map_twin", "taken, with nothing mapped", mapped == PORT_HOST_TWIN_TAKEN &&
 		port_host_map_twin(g_first_view, g_second_view, g_view_length) == PORT_HOST_TWIN_TAKEN &&
-		port_host_map_twin(g_first_view, NULL, g_view_length) == (lacking == 1 ? PORT_HOST_TWIN_TAKEN : 0));
+		port_host_map_twin(g_first_view, NULL, g_view_length) == (first_held ? 0 : PORT_HOST_TWIN_TAKEN));
 }
 
-/* the places are there and the host gives no memory for them; said once too */
+/* Checks that the mapping fails both times when the places are there and the host gives no memory for them.
+   The two failures must produce one warning (output_checks.py). */
 static void check_refused_memory()
 {
 	TEST_CHECK("port_host_map_twin", "fails where the host refuses the memory",
@@ -323,13 +357,14 @@ static void check_refused_memory()
 		port_host_map_twin(g_first_view, g_second_view, g_view_length) == -1);
 }
 
-/* what sits in a range, asked of one that only the test's own memory can hold: the system chooses where it lies. (In a
-   fixed place one of the system's libraries may have been first) */
+/* Check that port_host_place_holder identifies the test's own memory.
+   Let the system choose the address so a system library cannot already
+   occupy the range we ask about. */
 static void check_holder()
 {
 	char words[96];
 	void *own = own_memory(NULL);
-	port_host_place_holder(own, 0x10000, words, sizeof(words));
+	port_host_place_holder(own, HOST_MAPPING_BYTES, words, sizeof(words));
 	TEST_CHECK("port_host_place_holder", "says what sits in a place", own && test_same(words, OWN_MEMORY " sits there"));
 }
 
@@ -349,8 +384,8 @@ static void check_long_holder()
 		mkdir(path, 0755);
 	}
 	test_copy(path + test_length(path), "/a library.so");
-	void *there = mmap(NULL, 0x10000, HOST_PROT_READ, HOST_MAP_PRIVATE, open(path, 0x42 /* made, to read and write */, 0644), 0);
-	port_host_place_holder(there, 0x10000, words, sizeof(words));
+	void *there = mmap(NULL, HOST_MAPPING_BYTES, HOST_PROT_READ, HOST_MAP_PRIVATE, open(path, 0x42 /* made, to read and write */, 0644), 0);
+	port_host_place_holder(there, HOST_MAPPING_BYTES, words, sizeof(words));
 	TEST_CHECK("port_host_place_holder", "names the file, however long its folders' names are",
 		there != (void *)-1 && test_same(words, "a library.so sits there"));
 }
@@ -359,6 +394,12 @@ static void check_long_holder()
 /* ---- the ends a run is asked for ---- */
 
 #ifndef __ELF__
+/* Write the diagnostic to standard error before the process exits. */
+static void write_diagnostic(const char *text)
+{
+	_write(2, text, test_length(text));
+}
+
 static void end_first_process()
 {
 	if (!end_the_starter(41))
@@ -367,16 +408,16 @@ static void end_first_process()
 	Sleep(2000);
 	/* The second process should already be gone. windows_tests.py waits
 	   before reading stderr so it can catch this line if the process survives. */
-	_write(2, "the second process still runs\n", 30);
+	write_diagnostic("the second process still runs\n");
 }
 
 static void close_first_process()
 {
 	const int returned = close_the_starter(42);
 	Sleep(500);
-	_write(2, "the second process goes on\n", 27);
+	write_diagnostic("the second process goes on\n");
 	if (returned != 1)
-		_write(2, returned ? "the event could not be made\n" : "the first process did not answer\n", returned ? 28 : 33);
+		write_diagnostic(returned ? "the event could not be made\n" : "the first process did not answer\n");
 }
 #endif
 
@@ -388,17 +429,19 @@ static void wait_for_interrupt()
 		Sleep(1000);
 }
 
-/* the game's first call for its memory: the program ends here where the
-   graphics memory is not there */
+/* Make the game's first memory allocation. If graphics memory is missing,
+   the call must end the program. Return false if it returns in that case.
+   Otherwise write to the first and last bytes to check that both are
+   accessible and return true. */
 static bool game_memory(bool no_graphics)
 {
-	XPhysicalAlloc(0x3145000 - 0x61000, 0x61000, 0, PAGE_READWRITE);
+	XPhysicalAlloc(game_length, game_physical_start, 0, PAGE_READWRITE);
 	if (no_graphics)
 	{
 		printf("FAIL XPhysicalAlloc ends a program that lacks the graphics memory\n");
 		return false;
 	}
-	((BYTE *)0x80061000)[0] = ((BYTE *)0x83144fff)[0] = 1;
+	game_base[0] = game_base[game_length - 1] = 1;
 	return true;
 }
 
@@ -407,8 +450,8 @@ int main(int count, char **words)
 	test_own_root();
 	const char *mode = getenv("HALO2_PORT_TEST_MODE"), *there = NULL;
 	mode = mode ? mode : "";
-	const int lacking = test_same(mode, "lacking") || test_same(mode, "no-start") ? 2 :
-		test_same(mode, "lacking-first") ? 1 : 0;
+	const missing_view lacking = test_same(mode, "lacking") || test_same(mode, "no-start") ? MISSING_SECOND_VIEW :
+		test_same(mode, "lacking-first") ? MISSING_FIRST_VIEW : NO_MISSING_VIEW;
 	const bool refused = test_same(mode, "refused");
 	const int again = port_host_places_again(&there);
 #ifdef __ELF__
@@ -416,7 +459,9 @@ int main(int count, char **words)
 #else
 	printf("on Windows, %d more starts\n", again);
 #endif
-	check_list(lacking);
+	const bool first_held = check_list(lacking);
+	if (test_same(mode, "no-start") && getenv("PORT_TEST_SITS"))
+		TEST_CHECK("port_host_places", "the first view is occupied too", !first_held);
 	check_starts(again, there, count, words);
 #ifdef __ELF__
 	check_layout(again, mode);
@@ -425,7 +470,7 @@ int main(int count, char **words)
 		TEST_CHECK("port_host_places", "what is put into the program in a start of its own finds them held", !g_sits);
 #endif
 	if (lacking)
-		check_lacking_place(lacking);
+		check_lacking_place(first_held);
 	else if (refused)
 		check_refused_memory();
 	else

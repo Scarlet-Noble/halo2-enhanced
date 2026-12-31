@@ -2,6 +2,7 @@
 
 Start with ScriptReader.poll_and_sample for sampling, newest for the threads the player uses and write for the report.
 WindowsSampler from port/link.py reads the running process through the Watcher without stopping it.
+With --script-places, the Windows startup code also suspends one Windows thread at a time to read its location.
 Each sample shows the script, sleep state and stack frames of each thread, innermost first. The innermost
 expression shows what a waiting thread tests. After FAULTS_MOST reader faults, sampling stops and the run continues."""
 
@@ -23,18 +24,22 @@ LIVE_HEAD = "seconds\tgame time\tthread\tkind\tscript\tsleep\tevaluating (innerm
 # the innermost first
 LevelThread = collections.namedtuple("LevelThread", "id script function expression sleep functions")
 ThreadWords = collections.namedtuple("ThreadWords", "id kind script sleep frames expression")     # the same for the tables
+# One of the sampler's samples is (run second, rows of the Windows threads, scripts, picture). scripts is (game time, script
+# threads) or None. A frame has the four parts that whole_frame() gives. These two stand for a missing sample and frame
 NO_SAMPLE, NO_FRAME = (None, None, (None, ()), None), (None,) * 4
 
 
-def function_words(code, function, index):
-    """A script function by its evaluator's name in the image's map, and its number."""
-    fn = code.function(function) if function else None
+def function_words(code, evaluator, index):
+    """Name a script function as "NAME (function INDEX)". EVALUATOR is the address of the game code that computes
+    the result. NAME is that code's name in the image's map, or "?" when there is none."""
+    fn = code.function(evaluator) if evaluator else None
     return "%s (function %d)" % (fn[1].split("(")[0].split()[-1] if fn else "?", index)
 
 
 def script_expression(code, t):
-    """An expression in one line, as port/link.py's reader gives it: ("call", index, evaluator, [arguments]), ("script",
-    index, [arguments]), ("global", index), ("value", type, value) or ("...",)."""
+    """Write an expression in one line, with CODE to name its functions. T is the expression as port/link.py's reader gives
+    it: ("call", index, evaluator, [arguments]), ("script", index, [arguments]), ("global", index), ("value", type, value)
+    or ("...",) for a part that was cut off or not read."""
     kind, *more = t
     if kind == "global":
         return "global %d" % tuple(more)
@@ -63,9 +68,10 @@ class ScriptReader:
         self.link, self.every, self.live = link, every, live
         self.requests = link.WindowsPlaceRequests(places, os.path.join(os.path.dirname(places), "stderr.txt")) \
             if places and hasattr(link, "WindowsPlaceRequests") else None
+        # A link module can read scripts without accepting the requests keyword for Windows thread locations.
         self.sampler = link.WindowsSampler(Path(map_file), every, None, (), link.ScriptBodies(None) if bodies else None,
                                            **({"requests": self.requests} if self.requests else {}))
-        self.moved = False          # whether the sampler knows where the image is
+        self.base_set = False       # whether the sampler knows where the image is
         self.faults, self.fault = 0, None
         self.shown = {}             # the live table's threads: what was last written of each
         self.drop(live)             # (a run started again begins its rows again)
@@ -102,9 +108,9 @@ class ScriptReader:
         s = self.sampler
         if not s.script_addrs or watcher is None or watcher.mem is None or self.faults >= FAULTS_MOST:
             return
-        if not self.moved:
-            s.at(watcher.base)
-            self.moved = True
+        if not self.base_set:
+            s.move_base(watcher.base)
+            self.base_set = True
         if self.requests:           # (the answer to the request that is out, before a new read)
             self.guarded(lambda: s.poll(watcher.pid))
         if not s.due(time.monotonic()):
@@ -187,8 +193,9 @@ class ScriptReader:
         return game_time
 
     def spans(self):
-        """Returns when each script thread was first and last seen and how often it appeared in the samples.
-        Each thread ID and script index pair gives [script, kind, first second, last second, sample count]."""
+        """Return one row for each pair of thread ID and script index, sorted by first second and then script index.
+        Each row is [script, kind, first second, last second, sample count]. The thread ID groups
+        the samples but does not appear in the row."""
         seen = {}
         for sample in self.sampler.samples:
             second, *_ = sample
@@ -229,7 +236,7 @@ class ScriptReader:
 
 
 def scripts_text(sc):
-    """The report's lines."""
+    """The report's lines on the script threads. SC is the summary that ScriptReader.write() gave."""
     lines = ["", "the script threads (--scripts, every %g s, port/link.py's reader%s): %d reads%s%s" % (
         sc["every"], " with every script's body" if sc["bodies"] else "", sc["reads"],
         "; %s" % sc["problem"] if sc["problem"] else "",

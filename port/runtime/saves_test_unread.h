@@ -1,25 +1,30 @@
-/* port/runtime/saves_test_unread.h: part of the test of the saves
-   (saves_test.cpp): what cannot be read just now is taken neither for
-   missing nor for damaged. unread() plays every state of the saves' folder
-   below through two starts of the game. At the first, one file or folder is
-   out of reach, each in turn and in each of the ways that g_ways names. At
-   the second nothing is. In the end all has to be as if nothing had ever
-   been out of reach. */
+/* port/runtime/saves_test_unread.h checks that the game treats a save it
+   cannot read right now as neither missing nor damaged. It also tests
+   recovery at the longest path the game can use for a campaign.
+
+   Start with unread() for the first test. It runs each state in g_states
+   through two starts of the game. At the first start, it makes one file
+   or folder inaccessible at a time in each applicable way in g_ways.
+   At the second start, everything is accessible. The result must match
+   a run in which everything is accessible throughout.
+
+   For the separate long path test, start with longest_path(). */
 
 /* ---- the states ---- */
 
 static const s_namesake g_one = {"u:\\00000001", L"Profile: One", L"Profile: One"};
 static const s_namesake g_two = {"u:\\00000002", L"Profile: Two", L"Profile: Two"};
-static const char *const g_waiting = "profile.port-new-00000abc", *const g_whole = "profile.port-whole";
+/* The runtime tries to give a complete file this name before it takes the profile's place (saves.c). */
+static const char g_whole[] = "profile.port-whole";
 
-/* a file of a save, signed, with NUMBER and the save's name in it */
-static void signed_file(const s_namesake &save, const char *name, DWORD number)
+/* Leave a signed profile in another program's numbered file beside the old one. */
+static void write_waiting_profile(const s_namesake &save, DWORD number)
 {
-	own_bytes(save, number, save.copied);
-	make_file_in(save, name, g_data, own_file_size(save) + MARK);
+	signed_file(save, beside("profile", g_other_suffix), number);
 }
 
-/* a campaign of a few bytes */
+/* Write a signed campaign with the same data length as a profile.
+   This lets describe_u() and longest_path() read both with read_back(path, PROFILE). */
 static void small_campaign(const s_namesake &save, const char *name, DWORD number)
 {
 	fill(number, PROFILE);
@@ -27,14 +32,15 @@ static void small_campaign(const s_namesake &save, const char *name, DWORD numbe
 	make_file_in(save, name, g_data, PROFILE + MARK);
 }
 
-/* the file of a new save as the game begins it: its full length, and all zeros */
+/* A zero-filled profile at its full signed length. During a rename the game reserves only the data length. */
 static void file_of_zeros(const s_namesake &save)
 {
 	memset(g_data, 0, PROFILE + MARK);
 	make_file_in(save, "profile", g_data, PROFILE + MARK);
 }
 
-/* the display name of the first save put away for one that takes its place, or for none (NEXT all zeros) */
+/* Move the first save's display name from savename.port to savename.old-NEXT.
+   NEXT names the replacement folder. Eight zeros mean there is no replacement. */
 static void put_away(const char *next)
 {
 	char name[64];
@@ -43,19 +49,14 @@ static void put_away(const char *next)
 	make_file_in(g_one, name, g_one.copied, words_length(g_one.copied) * sizeof(wchar_t));
 }
 
-static void two_of_one_name()
-{
-	copied_save(g_first, 1);
-	copied_save(g_second, 2);
-}
-
 /* the number that the second of two would get is taken by a third */
 static void a_number_that_is_taken()
 {
-	static const s_namesake three[3] = {{"u:\\00000001", L"Profile: Halo0001", NULL}, {"u:\\00000002", L"Profile: Halo0001", NULL},
+	static const s_namesake three[] = {{"u:\\00000001", L"Profile: Halo0001", NULL}, {"u:\\00000002", L"Profile: Halo0001", NULL},
 		{"u:\\00000003", L"Profile: Halo0001 2", NULL}};
-	for (int i = 0; i < 3; i++)
-		copied_save(three[i], i + 1);
+	DWORD number = 1;
+	for (const auto &save : three)
+		copied_save(save, number++);
 }
 
 static void two_names_that_differ() { numbered_beside_alone(2); }
@@ -63,15 +64,16 @@ static void two_names_that_differ() { numbered_beside_alone(2); }
 static void a_newer_file_waits()
 {
 	copied_save(g_one, 1);
-	signed_file(g_one, g_waiting, 2);
+	write_waiting_profile(g_one, 2);
 }
 
-/* a save with its second name, and a newer one that never got that far */
+/* Make a save with a complete copy in .port-whole and a still newer
+   copy in a numbered .port-new file. */
 static void two_newer_files_wait()
 {
 	copied_save(g_one, 1);
 	signed_file(g_one, g_whole, 2);
-	signed_file(g_one, g_waiting, 3);
+	write_waiting_profile(g_one, 3);
 }
 
 /* a save whose second name could not go after the next save was in place */
@@ -81,14 +83,14 @@ static void an_older_whole_file()
 	copied_save(g_one, 2);
 	signed_file(g_one, g_whole, 1);
 	port_host_path(file_in(g_one, g_whole), host, sizeof(host));
-	host_age(host, 1000000000);
+	host_age(host, OLD_SAVE_TIME);
 }
 
 static void a_first_file_waits()
 {
 	copied_save(g_one, 1);
 	make_file_in(g_one, "profile", "", 0);
-	signed_file(g_one, g_waiting, 1);
+	write_waiting_profile(g_one, 1);
 }
 
 static void a_delete_cut_off()
@@ -118,10 +120,11 @@ static void a_new_name_done()
 static void a_new_name_waits()
 {
 	a_new_name_begun();
-	signed_file(g_two, g_waiting, 2);
+	write_waiting_profile(g_two, 2);
 }
 
-/* the same begun for a save whose own first file still waits */
+/* Begin renaming a save whose first profile still waits in a numbered
+   file. The new folder has a profile filled with zeros. */
 static void a_new_name_for_a_waiting_file()
 {
 	a_first_file_waits();
@@ -151,12 +154,12 @@ static void a_save_never_written()
 /* outcome: a part of describe_u's text after the two starts.
    old: the folders are to look as if they had been left days ago */
 static const struct s_state { const char *what; void (*make)(); const char *outcome; bool old; } g_states[] = {
-	{"two saves of one name", two_of_one_name,
-		"Copy is Profile: Halo0001 2, inside too", false},
+	{"two saves of one name", make_matching_saves,
+		"Twin is Profile: Halo0001 2, inside too", false},
 	{"two saves of one name, whose number is taken", a_number_that_is_taken,
 		"00000003 is Profile: Halo0001 2, inside too", false},
 	{"a save whose two names differ", two_names_that_differ,
-		"Copy is Profile: Halo0001 2, inside too", false},
+		"Twin is Profile: Halo0001 2, inside too", false},
 	{"a newer file that waits for its name", a_newer_file_waits,
 		"/profile=2", false},
 	{"two newer files that wait", two_newer_files_wait,
@@ -180,10 +183,12 @@ static const struct s_state { const char *what; void (*make)(); const char *outc
 	{"a save that was never written", a_save_never_written, "00000001 is Profile: One, inside too", true}};
 enum { STATES = sizeof(g_states) / sizeof(g_states[0]) };
 
-/* ---- the two starts ---- */
+/* ---- describing and comparing saves ---- */
 
-/* Writes down the saves as the game lists them, each with the word on its name inside, and behind a line's end each path in
-   u: with the number in a file that is whole. */
+/* Write the game's list of saves into text. Add "inside too" when the name
+   in the profile matches the name the game lists.
+   On the next line, write each path under u: and its save number. Use zero
+   if read_back cannot open the path or verify the file's length and signature. */
 static void describe_u(char *text)
 {
 	XGAME_FIND_DATA data;
@@ -214,8 +219,11 @@ static void describe_u(char *text)
 	}
 }
 
-/* Whether two descriptions tell of the same saves. On Windows GOT may have files that WANTED lacks: an unfinished save is
-   removed a day after its folder was changed, and there the test cannot date a folder back. */
+/* Return true if the descriptions match. On Windows, the list of saves
+   in got must begin with the list in wanted. Each expected path and
+   number must occur in the remaining text. Extra entries are allowed.
+   The game removes an unfinished save a day after its folder changes,
+   and the test cannot set a folder's time back on Windows. */
 static bool same_saves(const char *wanted, const char *got)
 {
 #ifndef __ELF__
@@ -225,7 +233,7 @@ static bool same_saves(const char *wanted, const char *got)
 		wanted++;
 		got++;
 	}
-	while (*wanted == '\n' && *got)
+	if (*wanted == '\n' && *got)
 	{
 		int length = 0;
 		for (wanted += 2; *wanted; wanted++)
@@ -246,17 +254,24 @@ static bool same_saves(const char *wanted, const char *got)
 
 /* ---- the two starts ---- */
 
-enum e_way { WAY_NONE, WAY_HELD, WAY_HELD_FAST, WAY_NEITHER, WAY_UNTOLD, WAY_UNLISTED, WAY_LIST_ENDS, WAY_LISTED_ONCE, WAYS };
+/* unread() tries open failures on files, listing failures on folders and status failures on both.
+   WAY_HELD blocks every open of the file. WAY_OPEN_RENAME_DELETE_REFUSED blocks its rename and its delete too.
+   WAY_LIST_ENDS breaks each listing off after a few names. WAY_LISTED_ONCE refuses each listing after the first. */
+enum e_way
+{
+	WAY_NONE, WAY_HELD, WAY_OPEN_RENAME_DELETE_REFUSED, WAY_OPEN_AND_STATUS_REFUSED,
+	WAY_STATUS_REFUSED, WAY_UNLISTED, WAY_LIST_ENDS, WAY_LISTED_ONCE, WAYS
+};
 static const char *const g_ways[WAYS] = {"", "cannot be opened", "is held", "can neither be opened nor told of", "cannot be told of",
 	"cannot be listed", "cannot be listed to its end", "can be listed only once"};
 
 static void out_of_reach(const char *path, int way)
 {
-	if (way >= WAY_HELD && way <= WAY_NEITHER)
-		g_held = path;
-	g_held_fast = way == WAY_HELD_FAST;
-	if (way == WAY_NEITHER || way == WAY_UNTOLD)
-		g_untold = path;
+	if (way >= WAY_HELD && way <= WAY_OPEN_AND_STATUS_REFUSED)
+		g_held_suffix = path;
+	g_block_rename_and_delete = way == WAY_OPEN_RENAME_DELETE_REFUSED;
+	if (way == WAY_OPEN_AND_STATUS_REFUSED || way == WAY_STATUS_REFUSED)
+		g_refused_status_suffix = path;
 	if (way >= WAY_UNLISTED)
 		g_unlisted = path;
 	g_lists_left = way == WAY_LISTED_ONCE;
@@ -271,8 +286,11 @@ static int start_anew()
 	return list();
 }
 
-/* Makes a state anew and starts the game twice, the first time with PATH out of reach. Writes down in TEXT what is there
-   then, and in LISTED how many saves the first start lists, and then its next search, with nothing out of reach any more. */
+/* Rebuild the state and start the game twice. On the first start, apply
+   the failure selected by way to path. Store the number of saves found
+   in listed[0]. Remove the failure and search again before restarting.
+   Store that count in listed[1]. After the second start, describe the
+   saves in text. */
 static void two_starts(const s_state &state, const char *path, int way, char *text, int listed[2])
 {
 	empty_u();
@@ -283,9 +301,7 @@ static void two_starts(const s_state &state, const char *path, int way, char *te
 		char host[1100];
 		for (int i = 1; i <= 2; i++)
 			if (port_host_path(i == 1 ? g_one.folder : g_two.folder, host, sizeof(host)) == 0)
-				host_age(host, 1000000000);
-#else
-		Sleep(PAST_MAKING_MS); /* (Windows's C library sets no folder's time) */
+				host_age(host, OLD_SAVE_TIME);
 #endif
 	}
 	out_of_reach(path, way);
@@ -313,14 +329,15 @@ static void longest_path()
 {
 	copied_save(g_one, 1);
 	small_campaign(g_one, "auxilary.bin", 1);
-	small_campaign(g_one, "auxilary.bin.port-new-00000abc", 2);
-	signed_file(g_one, g_waiting, 2);
+	small_campaign(g_one, beside("auxilary.bin", g_other_suffix), 2);
+	write_waiting_profile(g_one, 2);
 	port_saves_start();
 	TEST_CHECK("XFindFirstSaveGame", "newer files that wait are found where the paths are as long as they can be", list() == 1 &&
 		read_back(file_in(g_one, "profile"), PROFILE) == 2 && read_back(file_in(g_one, "auxilary.bin"), PROFILE) == 2);
 }
 
-/* Every STATE_ROWS-th state from the state ROW on, so that three programs can share them. */
+/* unread() tests every STATE_ROWS-th state, beginning with the state ROW, so that three programs can share them.
+   STATE_ROWS in saves_test.py must be the same number. */
 enum { STATE_ROWS = 3 };
 
 static void unread(int row)
@@ -337,8 +354,8 @@ static void unread(int row)
 		for (int at = 0; at < count; at++)
 			for (int way = 0; way < WAYS; way++)
 				unlisted[at][way] = may_be_unlisted(paths[at], way);
-		int all[2], now[2];
-		two_starts(g_states[i], "", WAY_NONE, wanted, all);
+		int baseline_counts[2], trial_counts[2];
+		two_starts(g_states[i], "", WAY_NONE, wanted, baseline_counts);
 		if (!strstr(wanted, g_states[i].outcome))
 		{
 			wrong++;
@@ -348,10 +365,11 @@ static void unread(int row)
 			for (int way = WAY_NONE + 1; way < WAYS; way++)
 			{
 				const bool folder = !strstr(paths[at] + 1, "/");
-				if (folder ? way < WAY_UNTOLD : way > WAY_UNTOLD)
+				if (folder ? way < WAY_STATUS_REFUSED : way > WAY_STATUS_REFUSED)
 					continue;
-				two_starts(g_states[i], paths[at], way, got, now);
-				const bool hidden = (now[0] < all[0] && !unlisted[at][way]) || now[1] < all[1];
+				two_starts(g_states[i], paths[at], way, got, trial_counts);
+				const bool hidden = (trial_counts[0] < baseline_counts[0] && !unlisted[at][way]) ||
+					trial_counts[1] < baseline_counts[1];
 				tried++;
 				if (!hidden && same_saves(wanted, got))
 					continue;

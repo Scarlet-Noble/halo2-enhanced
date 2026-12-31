@@ -1,13 +1,23 @@
 /* Game threads copy the app's pad snapshots into input.c and send
-   motor speeds back. The app can update the snapshots even while
-   the game is loading, paused or shutting down. */
+   motor speeds back. A read of the first pad also picks up a tap
+   during a film or a turn of the phone.
+   Begin at port_android_pads, which input.c calls from XInitDevices to
+   start the pads. XGetDeviceChanges calls port_android_changes, which
+   connects and disconnects them.
+   The app can update the snapshots even while the game is loading,
+   paused or shutting down. */
 #include "app_internal.h"
 #include "tilt.h"
+#include "../../window/crouch.h"
 #include "../../runtime/host_input.h"
 #include "../../runtime/host_settings.h"
 
+/* Indices in the analog button array defined by runtime/host_input.h. */
+enum { BUTTON_A = 0, BUTTON_X = 2, BUTTON_Y = 3 };
+
 static unsigned present; /* One bit per pad that input.c knows about. */
 static int enabled, swap_xy_buttons;
+static int crouching[PORT_PAD_SLOTS]; /* touch stick button at the last read, under session->input */
 
 void port_android_film(int shown)
 {
@@ -36,14 +46,23 @@ static void update_pad(int port, int reading)
 		   Polling for connections leaves the tap pending. */
 		if (reading && port == 0 && session->tap)
 		{
-			pad.analog[0] = 255;
+			pad.analog[BUTTON_A] = 255;
 			session->tap = 0;
+		}
+		/* Touch.snapshot can run several times between reads, as can a poll for
+		   new devices. Spend the gentler push only when the game reads the press. */
+		if (reading)
+		{
+			const int pressed = pad.touch && (pad.buttons & 0x40); /* left stick */
+			if (pressed && !crouching[port])
+				port_crouch_stick(&pad.left_x, &pad.left_y);
+			crouching[port] = pressed;
 		}
 		if (swap_xy_buttons)
 		{
-			unsigned char x = pad.analog[2];
-			pad.analog[2] = pad.analog[3];
-			pad.analog[3] = x;
+			unsigned char x = pad.analog[BUTTON_X];
+			pad.analog[BUTTON_X] = pad.analog[BUTTON_Y];
+			pad.analog[BUTTON_Y] = x;
 		}
 		port_gamepad_touch(port, pad.touch);
 		port_gamepad_set_state(port, pad.buttons, pad.analog,
@@ -52,6 +71,7 @@ static void update_pad(int port, int reading)
 	else if (present & bit)
 	{
 		port_gamepad_disconnect(port);
+		crouching[port] = 0;
 		present &= ~bit;
 	}
 	pthread_mutex_unlock(&session->input);
@@ -68,7 +88,7 @@ static void read_pad(int port)
 static void motors(void)
 {
 	pthread_mutex_lock(&session->input);
-	for (int i = 0; i < 4; i++)
+	for (int i = 0; i < PORT_PAD_SLOTS; i++)
 	{
 		struct port_pad_slot *slot = &session->pads[i];
 		if (slot->connected && (present & (1u << i)))
@@ -80,7 +100,7 @@ static void motors(void)
 void port_android_changes(void)
 {
 	if (enabled)
-		for (int i = 0; i < 4; i++)
+		for (int i = 0; i < PORT_PAD_SLOTS; i++)
 			update_pad(i, 0);
 }
 

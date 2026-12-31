@@ -1,12 +1,18 @@
 /* port/window/window_test_vulkan.c: a stand-in for the host's Vulkan
-   loader, for test.py's checks of demo.py's word on what will draw the
+   loader, for demo_test.py's checks of what demo.py says will draw the
    game (docs/demo.md, "Which graphics card draws"). A shared library with the
    calls host/vulkan_devices.c makes, whose devices are made up by the
    environment, so the checks read the same on any host:
 
      PORT_WINDOW_TEST_DEVICES="2:Made-up card;4:Made-up processor"
-         a device for each part: its type's number and its name
-         (empty, or not set: a loader with drivers that give no device)
+         Separate devices with semicolons. Give each device a single type
+         digit, a colon and a name. The digit is the specification's number:
+         1 a card in the processor's package, 2 a card of its own, 3 a
+         virtual machine's, 4 the processor, 0 another kind.
+         The loader skips names shorter than 1
+         byte or longer than 255 bytes. It takes at most 32 devices.
+         An empty or unset variable gives a loader whose drivers report
+         no devices.
      PORT_WINDOW_TEST_LOADER=refuse   no instance (no driver to load)
      PORT_WINDOW_TEST_LOADER=fault    a driver that faults as it is asked
      PORT_WINDOW_TEST_LOADER=wait     a driver that never answers
@@ -62,19 +68,22 @@ VkResult PORT_VKAPI vkCreateInstance(const VkInstanceCreateInfo *info, const voi
 	return VK_SUCCESS;
 }
 
+/* Lists the made-up devices. Without a buffer *count becomes their number. With one *count is its room at first and then
+   how many were written; where that is not all of them the result is VK_INCOMPLETE. */
 VkResult PORT_VKAPI vkEnumeratePhysicalDevices(VkInstance instance, uint32_t *count, VkPhysicalDevice *devices)
 {
-	uint32_t there = read_devices(), i;
+	const uint32_t available_count = read_devices();
+	uint32_t i;
 	if (!devices)
 	{
-		*count = there;
+		*count = available_count;
 		return VK_SUCCESS;
 	}
-	for (i = 0; i < there && i < *count; i++)
+	for (i = 0; i < available_count && i < *count; i++)
 		devices[i] = (VkPhysicalDevice)&made_up[i];
-	if (*count < there)
+	if (*count < available_count)
 		return VK_INCOMPLETE;
-	*count = there;
+	*count = available_count;
 	return VK_SUCCESS;
 }
 

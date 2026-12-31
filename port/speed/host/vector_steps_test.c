@@ -2,7 +2,8 @@
    that 64-bit ARM does in its own way (graphics_neon.h, and what
    graphics_halves.h makes of them). A host C test of port/speed/test.py's.
 
-   It puts the same numbers through every step in every rounding: random ones,
+   It uses the same random sequence for every step in every rounding.
+   Some inputs are rounded as they are made. The inputs include random numbers
    and those where processors differ (the ends of the whole numbers' range, very
    small numbers, infinities, NaN, all sixteen places of a byte). It
    prints a sum of each step's answers and one of them all at the end.
@@ -14,6 +15,7 @@
 #include <string.h>
 
 #include "../../graphics/graphics_stages.h"
+#include "test_random.h"
 
 #define TEST_ROUNDS 200000
 
@@ -30,17 +32,17 @@ static uint32_t test_random(void)
 }
 
 /* a word: any bits, a number of a picture's size, or one of the special ones */
-static uint32_t test_word(void)
+static uint32_t test_vector_word(void)
 {
 	static uint32_t const special[] = {
 		/* Signed zeros, subnormals, units and halfway rounding cases. */
 		0x00000000, 0x80000000, 0x00000001, 0x807fffff, 0x3f800000, 0xbf800000,
 		0x3f000000, 0x3fc00000, 0x40200000, 0xbf000000, 0xbfc00000,
-		/* Just above 2^23, then the signed 32-bit conversion limits and their neighbours. */
+		/* Just above 2^23, then the signed 32-bit conversion limits and their neighbors. */
 		0x4b000001, 0x4effffff, 0x4f000000, 0x4f000001, 0xcf000000, 0xcf000001,
 		/* Largest finite float, positive and negative infinity. */
 		0x7f7fffff, 0x7f800000, 0xff800000,
-		/* Quiet NaNs of both signs, a signalling NaN and maximal payloads. */
+		/* Quiet NaNs of both signs, a signaling NaN and maximal payloads. */
 		0x7fc00000, 0xffc00000, 0x7fa05a5a, 0x7fffffff, 0xffffffff,
 		/* Byte shuffle indices and the two signed byte limits. */
 		0x0f0e0d0c, 0x80808080, 0x7f7f7f7f
@@ -57,10 +59,16 @@ static uint32_t test_word(void)
 	return word;
 }
 
+/* Fold a word or a whole checksum into SUM. XOR here so test_sum's 32-bit word cannot truncate VALUE. */
+static inline __attribute__((always_inline)) uint64_t test_sum_value(uint64_t sum, uint64_t value)
+{
+	return test_sum(sum ^ value, 0);
+}
+
 /* SUM with one answer of a step added, BYTES long. Of FLOATS every NaN
    counts as the same one: its sign differs between processors, and the
    drawing does not look at it */
-static uint64_t test_sum(uint64_t sum, void const *answer, size_t bytes, int floats)
+static uint64_t test_sum_answer(uint64_t sum, void const *answer, size_t bytes, int floats)
 {
 	uint32_t word[8];
 	size_t i;
@@ -69,7 +77,7 @@ static uint64_t test_sum(uint64_t sum, void const *answer, size_t bytes, int flo
 	{
 		if (floats && (word[i] & 0x7fffffff) > 0x7f800000)
 			word[i] = 0x7fc00000;
-		sum = (sum ^ word[i]) * 0x100000001b3ull;
+		sum = test_sum_value(sum, word[i]);
 	}
 	return sum;
 }
@@ -79,7 +87,7 @@ static uint64_t test_sum(uint64_t sum, void const *answer, size_t bytes, int flo
 #define TEST_FLOATS(name, call) TEST_STEP(name, call, 1)
 #define TEST_WHOLES(name, call) TEST_STEP(name, call, 0)
 #define TEST_STEP(name, call, floats) do { \
-	uint64_t sum = 0xcbf29ce484222325ull; \
+	uint64_t sum = TEST_SUM; \
 	unsigned n; \
 	test_seed = 1; \
 	for (n = 0; n < TEST_ROUNDS; n++) \
@@ -88,7 +96,7 @@ static uint64_t test_sum(uint64_t sum, void const *answer, size_t bytes, int flo
 		__m256i ai, bi, ci; \
 		int i; \
 		for (i = 0; i < 24; i++) \
-			words[i / 8][i % 8] = test_word(); \
+			words[i / 8][i % 8] = test_vector_word(); \
 		memcpy(&ai, words[0], 32); \
 		memcpy(&bi, words[1], 32); \
 		memcpy(&ci, words[2], 32); \
@@ -96,11 +104,11 @@ static uint64_t test_sum(uint64_t sum, void const *answer, size_t bytes, int flo
 			__m256 const a = (__m256)ai, b = (__m256)bi, c = (__m256)ci; \
 			__typeof__(call) const answer = (call); \
 			(void)a; (void)b; (void)c; \
-			sum = test_sum(sum, &answer, sizeof(answer), floats); \
+			sum = test_sum_answer(sum, &answer, sizeof(answer), floats); \
 		} \
 	} \
 	printf("vector_steps: %-16s %016llx\n", name, (unsigned long long)sum); \
-	test_all = (test_all ^ sum) * 0x100000001b3ull; \
+	test_all = test_sum_value(test_all, sum); \
 	test_sums++; \
 	} while (0)
 
@@ -121,7 +129,7 @@ static void test_steps(void)
 	TEST_WHOLES("chosen", (__m256i)port_halves_blendv_ps(a, b, c));
 	TEST_WHOLES("bytes chosen", port_halves_shuffle_epi8(ai, bi));
 	TEST_WHOLES("words chosen", port_halves_permutevar8x32_epi32(ai, bi));
-	TEST_WHOLES("neighbours", port_halves_madd_epi16(ai, bi));
+	TEST_WHOLES("neighbors", port_halves_madd_epi16(ai, bi));
 	TEST_WHOLES("low products", port_halves_mullo_epi16(ai, bi));
 	TEST_WHOLES("high products", _mm_mulhi_epu16(LOW(ai), LOW(bi)));
 	TEST_WHOLES("bytes made", _mm_packus_epi16(LOW(ai), LOW(bi)));

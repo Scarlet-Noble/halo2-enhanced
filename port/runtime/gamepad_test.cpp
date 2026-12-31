@@ -5,10 +5,11 @@
    test_rumble.h. test.py names an empty folder for the search
    (HALO2_PORT_INPUT_DIR), so that it finds nothing of the PC's own.
 
-   A second run ("unreadable", HALO2_PORT_TEST_MODE) has two devices that a
-   plain user may not read (on ARM64, files with mode 000): a gamepad, and a
-   keyboard that claims a gamepad's button too. test.py looks in the log that the
-   first is named, once, and the second is not.
+   A second run ("unreadable", HALO2_PORT_TEST_MODE) checks which unreadable
+   devices the backend names in the log. It supplies a gamepad, a keyboard
+   that also claims a gamepad button, and forty other devices. On ARM64
+   these are files with mode 000. test.py checks that the log names the
+   gamepad once and names none of the others.
 
    A third ("no-files") starts the backend while the program can open no more
    files. test.py reads that the log says why no gamepad plays.
@@ -24,14 +25,16 @@
 #include "host_input.h"
 
 /* the host's own calls */
+extern "C" int __cdecl ioctl(int fd, unsigned long request, ...);
 extern "C" int __cdecl pipe(int fds[2]);
-extern "C" int __cdecl close(int fd);
 extern "C" int __cdecl dup(int fd);
-extern "C" char *__cdecl getenv(const char *name);
+extern "C" int __cdecl dup2(int from, int to);
+extern "C" int __cdecl read(int fd, void *buffer, unsigned int size);
+extern "C" char *__cdecl strstr(const char *text, const char *part);
+enum { BYTES_WAITING = 0x541b }; /* Linux FIONREAD */
 extern "C" int __cdecl mkdir(const char *path, unsigned int mode);
 extern "C" int __cdecl symlink(const char *target, const char *path);
 extern "C" int __cdecl creat(const char *path, unsigned int mode);
-extern "C" int __cdecl access(const char *path, int mode);
 
 /* The event codes used here come from linux/input-event-codes.h. */
 enum
@@ -45,15 +48,25 @@ enum
 	ABS_HAT0X = 0x10, ABS_HAT0Y = 0x11
 };
 
+/* End the current group of input events so the game sees them together. */
 static void report(int fd)
 {
 	send_event(fd, EV_SYN, SYN_REPORT, 0);
 }
 
+/* Print the completion line test.py expects and return the exit status. */
+static int finish_gamepad_test()
+{
+	printf("done %s\n", test_failures ? "with failures" : "ok");
+	return test_failures != 0;
+}
+
 /* ---- a gamepad the user may not read ---- */
 
-/* the folders of a made-up system, each in the one before it */
-static void made_folders(char *path, const char *root, const char *names)
+/* Creates the folders in NAMES (such as "dev/input") under ROOT, each in the
+   one before it, and leaves the path of the last one in PATH. They belong to
+   a made-up system. */
+static void make_device_folders(char *path, const char *root, const char *names)
 {
 	test_copy(path, root);
 	char *end = path + test_length(path);
@@ -68,8 +81,9 @@ static void made_folders(char *path, const char *root, const char *names)
 	}
 }
 
-/* a file in the folder PATH, which stays as it is */
-static void made_file(char *path, const char *name, const char *text)
+/* Creates a file with TEXT in the folder PATH. NAME starts with a slash. It
+   is added to PATH for the call, and PATH names the folder again afterward. */
+static void make_capability_file(char *path, const char *name, const char *text)
 {
 	char *const end = path + test_length(path);
 	test_copy(end, name);
@@ -79,27 +93,36 @@ static void made_file(char *path, const char *name, const char *text)
 	*end = 0;
 }
 
-/* a device EVENT, which leads to TARGET, and the lists of its KEYS and AXES in the folder NAMES */
-static void made_device(const char *root, const char *names, const char *target, const char *event, const char *keys, const char *axes)
+/* Creates at PATH a device that the user may not read. On ARM64 it is a file
+   with mode 000. The permission check there is real, and the stat wrapper
+   (port/compat/not_x86/gamepad_test_host.c) supplies only the type and
+   device number. Other hosts need a real device, so PATH is a link to
+   TARGET. */
+static void make_unreadable_device(const char *path, const char *target)
 {
-	char path[1024];
-	made_folders(path, root, "dev/input");
-	test_copy(path + test_length(path), event);
 #ifdef PORT_ARM64_32
-	/* Use the real permission check even on hosts without either device.
-	   The test's stat wrapper supplies just the type and device number. */
 	close(creat(path, 0));
 #else
 	symlink(target, path);
 #endif
-	made_folders(path, root, names);
-	made_file(path, "/key", keys);
-	made_file(path, "/abs", axes);
 }
 
-/* forty devices that this user may not read and that are no gamepads, ahead of
-   the others: a PC's keys, lids and sockets for sound are such devices */
-static void made_other_devices(const char *input)
+/* Creates an unreadable device named EVENT and writes its KEYS and AXES
+   in the folder NAMES. */
+static void make_input_device(const char *root, const char *names, const char *target, const char *event, const char *keys, const char *axes)
+{
+	char path[1024];
+	make_device_folders(path, root, "dev/input");
+	test_copy(path + test_length(path), event);
+	make_unreadable_device(path, target);
+	make_device_folders(path, root, names);
+	make_capability_file(path, "/key", keys);
+	make_capability_file(path, "/abs", axes);
+}
+
+/* Adds forty unreadable devices that are not gamepads. A PC's keyboard,
+   lid switch and audio jacks can appear as such devices. */
+static void make_other_devices(const char *input)
 {
 	char path[1024], target[] = "/dev/tty00";
 	test_copy(path, input);
@@ -109,14 +132,43 @@ static void made_other_devices(const char *input)
 	{
 		name[7] = target[8] = (char)('0' + i / 10);
 		name[8] = target[9] = (char)('0' + i % 10);
-#ifdef PORT_ARM64_32
-		close(creat(path, 0));
-#else
-		symlink(target, path);
-#endif
+		make_unreadable_device(path, target);
 	}
 }
 
+/* The first search starts a three-second grace period. Wait for the
+   warning itself, then leave stderr with the runner for the rest of
+   the test. The runner checks the full log, including any repeats. */
+static bool wait_for_warning(int input, int log)
+{
+	static char text[4096]; /* (a local one of a page would ask for a stack probe, which the test does not link) */
+	unsigned used = 0;
+	for (DWORD start = GetTickCount(); GetTickCount() - start < 30000 && used < sizeof(text) - 1;)
+	{
+		int waiting;
+		if (ioctl(input, BYTES_WAITING, &waiting) < 0)
+			break;
+		if (!waiting)
+		{
+			Sleep(10);
+			continue;
+		}
+		int count = read(input, text + used, sizeof(text) - 1 - used);
+		if (count <= 0 || write(log, text + used, count) != count)
+			break;
+		used += count;
+		text[used] = 0;
+		if (strstr(text, "(event7) that your account may not read"))
+			return true;
+	}
+	return false;
+}
+
+/* Checks that an unreadable gamepad gets no port. The key masks give
+   the gamepad its buttons and the keyboard its typing keys and BTN_A.
+   The shared button tests whether the backend mistakes a keyboard for
+   a gamepad. The axis masks in make_input_device give the gamepad six axes
+   and two direction pad axes. The keyboard has none. */
 static int run_unreadable()
 {
 #ifdef PORT_ARM64_32
@@ -137,22 +189,36 @@ static int run_unreadable()
 	else
 #endif
 	{
-		made_device(root, "sys/class/input/event7/device/capabilities", "/dev/mem", "/event7", pad, "3003f\n");
-		made_device(root, "sys/class/input/event8/device/capabilities", "/dev/port", "/event8", keyboard, "0\n");
-		made_folders(input, root, "dev/input");
-		made_other_devices(input);
+		make_input_device(root, "sys/class/input/event7/device/capabilities", "/dev/mem", "/event7", pad, "3003f\n");
+		make_input_device(root, "sys/class/input/event8/device/capabilities", "/dev/port", "/event8", keyboard, "0\n");
+		make_device_folders(input, root, "dev/input");
+		make_other_devices(input);
 		setenv("HALO2_PORT_INPUT_DIR", input, 1);
+		int messages[2], log = dup(2);
+		if (log < 0 || pipe(messages) || dup2(messages[1], 2) < 0)
+		{
+			TEST_CHECK("XInitDevices", "the test can watch for the warning", false);
+			return finish_gamepad_test();
+		}
+		close(messages[1]);
 		XInitDevices(1, device_types);
-		Sleep(6500); /* (the log's line comes after three seconds, and must not come again) */
+		const bool warned = wait_for_warning(messages[0], log);
+		dup2(log, 2);
+		close(log);
+		close(messages[0]);
+		TEST_CHECK("XInitDevices", "the search reports the unreadable gamepad", warned);
+		Sleep(6500); /* No second warning or insertion across two more grace periods. */
 		TEST_CHECK("XGetDeviceChanges", "a gamepad that may not be read is in no port",
 			!XGetDeviceChanges(XDEVICE_TYPE_GAMEPAD, &insertions, &removals));
 	}
-	printf("done %s\n", test_failures ? "with failures" : "ok");
-	return test_failures != 0;
+	return finish_gamepad_test();
 }
 
-/* the backend's start with room for no more open files: its thread cannot be
-   woken, so there is none */
+/* Checks that the backend refuses a gamepad when it cannot open any
+   more files. It cannot wake a worker thread, so it starts none.
+   The limit on open files becomes the lowest free descriptor number, so
+   the system has no number left to give out.
+   Returns 0 if the check passes and 1 if it fails. */
 static int run_no_files()
 {
 	enum { OPEN_FILES = 7 }; /* the system's number for the limit */
@@ -169,8 +235,7 @@ static int run_no_files()
 	XInitDevices(1, device_types);
 	setrlimit(OPEN_FILES, usual);
 	TEST_CHECK("port_evdev_attach", "takes no gamepad when the backend could not start", port_evdev_attach(stream[0]) == -1);
-	printf("done %s\n", test_failures ? "with failures" : "ok");
-	return test_failures != 0;
+	return finish_gamepad_test();
 }
 
 /* the checks of a gamepad's stream, in their order; each goes on from the state
@@ -204,13 +269,13 @@ static void check_attached()
 	int port = port_evdev_attach(fds[0]);
 	TEST_CHECK("port_evdev_attach", "plugs the stream into the lowest free port", port == 0);
 	TEST_CHECK("port_evdev_attach", "the game sees an insertion on port 0 (input_update_device_changes)",
-		XGetDeviceChanges(XDEVICE_TYPE_GAMEPAD, &insertions, &removals) && insertions == 1 && removals == 0);
+		XGetDeviceChanges(XDEVICE_TYPE_GAMEPAD, &insertions, &removals) && insertions == (1u << 0) && removals == 0);
 	g_pad = XInputOpen(XDEVICE_TYPE_GAMEPAD, 0, XDEVICE_NO_SLOT, NULL);
 	TEST_CHECK("port_evdev_attach", "the gamepad opens", g_pad != NULL);
 	g_state.port_change_count = 0;
 	XInputGetState(g_pad, &g_state);
 	g_counter = g_state.port_change_count;
-	TEST_CHECK("port_evdev_attach", "a new gamepad reads centred, nothing pressed",
+	TEST_CHECK("port_evdev_attach", "a new gamepad reads centered, nothing pressed",
 		g_state.Gamepad.wButtons == 0 && analog_only(0, 0, 0, 0, 0, 0, 0, 0) &&
 		g_state.Gamepad.sThumbLX == 0 && g_state.Gamepad.sThumbLY == 0 && g_state.Gamepad.sThumbRX == 0 && g_state.Gamepad.sThumbRY == 0);
 }
@@ -247,7 +312,7 @@ static void check_one_report()
 static void check_unfinished_report()
 {
 	send_event(g_stream, EV_KEY, BTN_B, 1);
-	Sleep(100);
+	Sleep(100); /* B must stay up until the report. */
 	XInputGetState(g_pad, &g_state);
 	TEST_CHECK("port_evdev_attach", "events wait for their report", g_state.Gamepad.bAnalogButtons[1] == 0);
 	report(g_stream);
@@ -255,7 +320,7 @@ static void check_unfinished_report()
 	TEST_CHECK("port_evdev_attach", "B is analog button 1", g_state.Gamepad.bAnalogButtons[1] == 0xff);
 }
 
-/* what is down is let go, and the rest of the buttons are pressed */
+/* what is down is let go, and the remaining buttons except pad left are pressed */
 static void check_releases()
 {
 	send_event(g_stream, EV_KEY, BTN_A, 0);
@@ -280,7 +345,8 @@ static void check_releases()
 		analog_only(0, 0, 0, 0xff, 0xff, 0, 0, 0));
 	TEST_CHECK("port_evdev_attach", "back, the thumbs, the pad down and right are bits 0x20, 0x40, 0x80, 0x02, 0x08",
 		g_state.Gamepad.wButtons == (0x20 | 0x40 | 0x80 | 0x02 | 0x08));
-	TEST_CHECK("port_evdev_attach", "a centred stick reads 0 (the Xbox pads' driver turns every bit of y over, so 0 comes as -1)", g_state.Gamepad.sThumbLX == 0 && g_state.Gamepad.sThumbLY == 0);
+	TEST_CHECK("port_evdev_attach", "a centered stick reads 0 (the Xbox pads' driver turns every bit of y over, so 0 comes as -1)",
+		g_state.Gamepad.sThumbLX == 0 && g_state.Gamepad.sThumbLY == 0);
 }
 
 /* the pad as buttons, and triggers as buttons or as the other axes */
@@ -319,8 +385,11 @@ static void check_other_codes()
 	next_state(g_pad, &g_counter);
 }
 
-/* the kernel dropped events: what follows up to the next report is skipped,
-   then the state is read again (a device; a pipe keeps it) */
+/* Checks how the backend handles dropped events and an event split
+   across two writes. After SYN_DROPPED it ignores events through the
+   next report. It then reads the current state from a real device.
+   With a pipe it keeps the last state, so the skipped press must
+   leave A released. */
 static void check_broken_streams()
 {
 	send_event(g_stream, EV_SYN, SYN_DROPPED, 0);
@@ -339,7 +408,17 @@ static void check_broken_streams()
 	split.code = BTN_A;
 	const unsigned first_bytes = 10;
 	write(g_stream, &split, first_bytes);
-	Sleep(50);
+	/* Wait until the backend has read the fragment before sending the rest.
+	   Linux reports the pipe's unread byte count at either end. */
+	int waiting = first_bytes;
+	for (int i = 0; i < 10000 && waiting; i++)
+	{
+		if (ioctl(g_stream, BYTES_WAITING, &waiting) < 0)
+			break;
+		if (waiting)
+			Sleep(1);
+	}
+	TEST_CHECK("port_evdev_attach", "the reader takes the first part on its own", waiting == 0);
 	write(g_stream, (char *)&split + first_bytes, sizeof(split) - first_bytes);
 	report(g_stream);
 	next_state(g_pad, &g_counter);
@@ -356,7 +435,7 @@ static int check_more_gamepads()
 	pipe(more[0]);
 	TEST_CHECK("port_evdev_attach", "a second gamepad takes port 1", port_evdev_attach(more[0][0]) == 1);
 	XGetDeviceChanges(XDEVICE_TYPE_GAMEPAD, &insertions, &removals);
-	TEST_CHECK("port_evdev_attach", "an insertion on port 1", insertions == 2);
+	TEST_CHECK("port_evdev_attach", "an insertion on port 1", insertions == (1u << 1));
 	HANDLE second = XInputOpen(XDEVICE_TYPE_GAMEPAD, 1, XDEVICE_NO_SLOT, NULL);
 	DWORD second_counter = 0;
 	XInputGetState(second, &g_state);
@@ -410,7 +489,7 @@ static void check_read_only()
 	test_fill(&asked, 0, sizeof(asked));
 	asked.Rumble.wLeftMotorSpeed = 0x7000;
 	XInputSetState(quiet, &asked);
-	Sleep(100);
+	Sleep(100); /* A read-only stream must get no upload. */
 	TEST_CHECK("XInputSetState", "a stream open for reading only gets no effect, whatever its device reports",
 		attached && g_device.readonly_uploads == 0);
 	XInputClose(quiet);
@@ -437,8 +516,8 @@ static int check_effects(HANDLE rumbler, XINPUT_FEEDBACK *feedback)
 		code == first_id && value == 1);
 	TEST_CHECK("XInputSetState", "the left motor is the strong magnitude, the right the weak one",
 		g_device.last.strong_magnitude == 0x8000 && g_device.last.weak_magnitude == 0x1000);
-	TEST_CHECK("XInputSetState", "the effect lasts the length field's largest value (65,535 ms), with no delay",
-		g_device.last.replay_length == 0xffff && g_device.last.replay_delay == 0);
+	TEST_CHECK("XInputSetState", "the effect lasts past the 30 s refresh, within Linux's 32,767 ms limit, with no delay",
+		g_device.last.replay_length > 30000 && g_device.last.replay_length <= 32767 && g_device.last.replay_delay == 0);
 
 	feedback->Rumble.wLeftMotorSpeed = 0;
 	feedback->Rumble.wRightMotorSpeed = 0x2000;
@@ -449,7 +528,7 @@ static int check_effects(HANDLE rumbler, XINPUT_FEEDBACK *feedback)
 		g_device.last.weak_magnitude == 0x2000 && code == first_id && value == 1);
 
 	XInputSetState(rumbler, feedback);
-	Sleep(100);
+	Sleep(100); /* Repeated speeds must send nothing. */
 	TEST_CHECK("XInputSetState", "the same speeds again send nothing", !device_event(false, &code, &value) && g_device.uploads == 2);
 
 	feedback->Rumble.wRightMotorSpeed = 0;
@@ -465,7 +544,7 @@ static int check_effects(HANDLE rumbler, XINPUT_FEEDBACK *feedback)
 	XInputSetState(rumbler, feedback);
 	sent = device_event(true, &code, &value);
 	TEST_CHECK("XInputSetState", "an effect the device no longer has is uploaded anew and played",
-		sent && g_device.refused == 1 && g_device.uploads == 3 && g_device.last.id == -1 && code == replacement_id && value == 1);
+		sent && g_device.forgotten_effect_updates == 1 && g_device.uploads == 3 && g_device.last.id == -1 && code == replacement_id && value == 1);
 	return replacement_id;
 }
 
@@ -479,17 +558,18 @@ static void check_stop_and_refusals(HANDLE rumbler, XINPUT_FEEDBACK *feedback, i
 	port_gamepad_stop_rumble();
 	bool sent = device_event(false, &code, &value);
 	TEST_CHECK("port_gamepad_stop_rumble", "the device has the stop when the call returns", sent && code == replacement_id && value == 0);
-	Sleep(100);
+	Sleep(100); /* Nothing should follow the stop. */
 	TEST_CHECK("port_gamepad_stop_rumble", "and nothing more follows", !device_event(false, &code, &value) && g_device.uploads == 3);
 
 	g_device.refusing = true;
 	feedback->Rumble.wLeftMotorSpeed = 0x1111;
 	XInputSetState(rumbler, feedback);
-	Sleep(300);
-	int refusals = g_device.refusals;
-	Sleep(100);
+	for (int i = 0; i < 10000 && __atomic_load_n(&g_device.rejected_uploads, __ATOMIC_ACQUIRE) < 6; i++)
+		Sleep(1);
+	const int rejected_uploads = __atomic_load_n(&g_device.rejected_uploads, __ATOMIC_ACQUIRE);
+	Sleep(100); /* Watch for a seventh upload after the third failed send. */
 	TEST_CHECK("XInputSetState", "a device that refuses the speeds three times in a row is not asked again",
-		refusals == 6 && g_device.refusals == 6 && !device_event(false, &code, &value));
+		rejected_uploads == 6 && __atomic_load_n(&g_device.rejected_uploads, __ATOMIC_ACQUIRE) == 6 && !device_event(false, &code, &value));
 	DWORD rumbler_counter;
 	XInputGetState(rumbler, &g_state);
 	rumbler_counter = g_state.port_change_count;
@@ -536,7 +616,7 @@ int main()
 	   replaces the value */
 	setenv("HALO2_PORT_GAMEPAD_SWAP_XY", "0", 1);
 	XInitDevices(1, device_types);
-	Sleep(50);
+	Sleep(50); /* Watch for a spurious insertion. */
 	TEST_CHECK("port_evdev_attach", "the device search finds no gamepad in an empty folder",
 		!XGetDeviceChanges(XDEVICE_TYPE_GAMEPAD, &insertions, &removals));
 
@@ -550,6 +630,5 @@ int main()
 	check_end_of_stream();
 	check_rumble(fourth);
 
-	printf("done %s\n", test_failures ? "with failures" : "ok");
-	return test_failures != 0;
+	return finish_gamepad_test();
 }

@@ -6,6 +6,9 @@
    the file let sleeping workers check for shutdown. */
 #define _GNU_SOURCE
 #include "app_internal.h"
+#include "../../graphics/graphics_cores.h"
+#pragma weak port_cores_before_create /* a test of these files alone draws nothing */
+#pragma weak port_cores_after_create
 #include <errno.h>
 #include <fenv.h>
 #include <setjmp.h>
@@ -15,7 +18,7 @@
 static size_t stack_bytes;
 size_t port_stack_peak;
 
-enum { shutdown_poll_ns = 100000000 }; /* 100 ms */
+enum { shutdown_poll_ms = 100, shutdown_poll_ns = shutdown_poll_ms * 1000000 };
 
 struct worker
 {
@@ -38,13 +41,12 @@ int finishing;
    out of the game's mapping list lets threads start without taking the list lock. */
 static int reserve_stack(uintptr_t at, size_t size)
 {
-	void *block = mmap((void *)at, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (!port_reserve_exact(at, size))
+		return 0;
 	/* Leave the bottom step inaccessible as a guard. */
-	if (block == (void *)at &&
-		!mprotect((void *)(at + PORT_STACK_STEP), size - PORT_STACK_STEP, PROT_READ | PROT_WRITE))
+	if (!mprotect((void *)(at + PORT_STACK_STEP), size - PORT_STACK_STEP, PROT_READ | PROT_WRITE))
 		return 1;
-	if (block != MAP_FAILED)
-		munmap(block, size);
+	munmap((void *)at, size);
 	return 0;
 }
 
@@ -108,6 +110,9 @@ int port_app_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void 
 	worker->data = data;
 	worker->detached = state == PTHREAD_CREATE_DETACHED;
 
+	/* A new thread gets the cores of the one that starts it, and only two threads of the game may be held to the fast ones.
+	   This stands outside the session's lock: it can write to the log, which takes that lock. */
+	int const restore = port_cores_before_create && port_cores_before_create();
 	/* Hold the lock until the new worker is on the list. */
 	pthread_mutex_lock(&session->lock);
 	if (!finishing && (worker->stack = stack_take(worker->size)) != NULL)
@@ -128,6 +133,8 @@ int port_app_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void 
 		}
 	}
 	pthread_mutex_unlock(&session->lock);
+	if (restore)
+		port_cores_after_create(restore);
 	if (error)
 	{
 		if (!worker->stack && !port_app_finishing())
@@ -284,8 +291,7 @@ int port_app_pthread_cond_wait(pthread_cond_t *condition, pthread_mutex_t *lock)
 		pthread_mutex_unlock(lock);
 		port_leave();
 	}
-	uint64_t end = port_monotonic_ns() + shutdown_poll_ns;
-	struct timespec until = {end / 1000000000, end % 1000000000};
+	struct timespec until = port_monotonic_deadline(shutdown_poll_ms);
 	int error = pthread_cond_clockwait(condition, lock, CLOCK_MONOTONIC, &until);
 	/* The producer may signal after the timeout but before we get
 	   the mutex back. Always let the caller check its predicate again. */

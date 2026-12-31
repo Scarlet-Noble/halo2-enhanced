@@ -1,8 +1,11 @@
 /* Provides wrappers for x86_in_c_test.cpp to test each assembly block in BLOCKS and its replacement.
    IN selects the generated .call file on every processor or the .inc file on 32-bit x86.
-   CALLED selects the wrapper for product. Local names must match BLOCKS in x86_in_c_test.py. */
+   CALLED selects the wrapper for product. Local names must match BLOCKS in x86_in_c_test.py.
+   A wrapper with a result type and no return statement gets its answer from the included text.
+   The assembly leaves it in eax, and the replacement has a return statement of its own.
+   The points block leaves eax unset when count is zero or negative. */
 
-#include "../../include/estimate_instructions.h"  /* names in the blocks: the plain instructions here */
+#include "../../include/base/math/estimate_instructions.h"  /* names in the blocks: the plain instructions here */
 
 BLOCK long real_to_long(real value)
 {
@@ -81,6 +84,10 @@ BLOCK dword pack_color4f(real const *color)
 #include IN(pack_color4f)
 	return pixel;
 }
+/* Return a packed color blended from first toward second by the fraction t.
+   The block represents 1.0 as 2^14. It keeps the high half of each product.
+   Each of the four 16-bit color values still has one fractional bit.
+   Add one to each value before shifting right to round to the nearest integer. */
 BLOCK dword pixel32(real t, dword second, dword first)
 {
 	static real scale = 16384.0f;
@@ -111,8 +118,10 @@ BLOCK long points(real const *matrix, long count, real const *source, real *dest
 {
 #include IN(points)
 }
-/* The assembly reads its arguments from the __fastcall registers and stack
-   and ends with ret 4. It needs a naked wrapper. The replacement does not. */
+/* Multiply matrices a and b and store the product in result.
+   The assembly reads its arguments from the __fastcall registers and stack
+   and ends with ret 4. It needs a naked wrapper so the compiler leaves the
+   stack setup and return to the assembly. The replacement needs no such wrapper. */
 #if CALLED
 BLOCK long product(real const *a, real const *b, real *result)
 #else

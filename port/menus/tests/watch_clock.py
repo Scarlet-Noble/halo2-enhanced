@@ -1,8 +1,10 @@
 """The clock of the stand-in games: the runner's watch moves it on, and nothing else does.
 
-A look of the watch takes LOOK_EVERY of this clock's time, however long a busy PC takes over it, and the watch looks again
-only when the game has done all that is due by then. So a check that names seconds means the same on every PC. The game's
-half is stand_ins.py's CLOCK_C: g_watch_clock, the milliseconds now and those the game waits for.
+The first look is at zero. Each later look advances the clock by LOOK_EVERY seconds (runner/watch.py),
+however long the PC takes. The watch waits for
+the game to finish the work due by then, up to CATCH_UP_LIMIT_SECONDS in real time. This keeps checks that measure
+seconds independent of the PC's speed while the game keeps up. In stand_ins.py, CLOCK_C defines
+g_watch_clock. It holds the current time and the time the game waits for, both in milliseconds.
 
     python3 port/menus/tests/watch_clock.py PATH ...    # run.py with these words, on this clock (common.run_on_watch_clock)
 """
@@ -10,7 +12,8 @@ import os
 import struct
 import sys
 import threading
-import time as pc_time       # (the names `time` and `end_run` are the ones that common.replaced puts the clock under)
+# Use aliases so common.replaced leaves these names alone when this module is imported as tests.watch_clock.
+import time as pc_time
 
 if __name__ == "__main__":
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -19,7 +22,7 @@ from runner.processes import end_run as pc_end_run  # noqa: E402
 
 CLOCK = "g_watch_clock"
 # The watch waits at most this many real seconds for the game to catch up each time it advances the clock.
-STANDS_STILL = 120.0
+CATCH_UP_LIMIT_SECONDS = 120.0
 NEVER = 1 << 30
 
 
@@ -32,7 +35,8 @@ class GameClock:
         self.go_on(0.0)
 
     def waits_for(self):
-        """The millisecond that the game waits for, NEVER when it has ended."""
+        """Return the millisecond the game waits for, or NEVER if the four bytes cannot be read.
+        This happens when the game ends."""
         try:
             self.memory.seek(self.at + 4)
             got = self.memory.read(4)
@@ -42,7 +46,7 @@ class GameClock:
 
     def go_on(self, seconds):
         """Advance the clock by SECONDS and wait for the game to request a later time.
-        Stop waiting after STANDS_STILL real seconds. If the game's clock can no longer
+        Stop waiting after CATCH_UP_LIMIT_SECONDS on the PC clock. If the game's clock can no longer
         be read, sleep for SECONDS in real time so its harness has time to finish."""
         self.now += round(seconds * 1000)
         try:
@@ -50,7 +54,7 @@ class GameClock:
             self.memory.write(struct.pack("<i", self.now))
         except OSError:
             pass
-        until = pc_time.time() + STANDS_STILL
+        until = pc_time.time() + CATCH_UP_LIMIT_SECONDS
         while self.waits_for() <= self.now and pc_time.time() < until:
             pc_time.sleep(0.0003)
         if self.waits_for() == NEVER:
@@ -65,13 +69,16 @@ class WatchTime:
         self.watched = threading.local()
 
     def begins(self, pid):
-        """The game PID has been found by this thread: the second at which its clock begins."""
+        """Give this thread the clock of the game PID, or the PC's clock if the game has none of its own.
+        Return the time on that clock now, which the watch takes for the start of the run.
+        Stands in for runner.processes.process_start."""
         at = symbol_address("/proc/%d/exe" % pid, CLOCK)
         self.watched.game = GameClock(pid, at) if at is not None else None
         return self.time()
 
     def ends(self, process, *patience):
-        """The watch is over, and the thread has the PC's clock again. Ends the run as runner.processes.end_run does."""
+        """Give this thread the PC's clock again and end the run as runner.processes.end_run does.
+        PATIENCE is end_run's WAIT in seconds, if the caller gives one."""
         self.watched.game = None
         return pc_end_run(process, *patience)
 
@@ -97,6 +104,7 @@ if __name__ == "__main__":
     from runner.windows_program import WindowsProgram
     from tests.common import replaced
     watch_time = WatchTime()
+    # WindowsProgram.started does not call process_start, so replacements() alone does not reach it.
     WindowsProgram.started = lambda program, game: watch_time.begins(game)
     with replaced(**replacements(watch_time)):
         status = run.main()

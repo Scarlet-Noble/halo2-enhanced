@@ -27,10 +27,10 @@
 
 #include "graphics_queue.h"
 
-static void port_pipe_write_of(struct port_pipe_draw *d, BYTE const *bits, DWORD pitch, DWORD width, DWORD height,
-	DWORD format, enum port_range_kind kind, int swizzled)
+/* Describe the bytes and layout of one surface, including either side of a copy. */
+static inline __attribute__((always_inline)) void port_pipe_set_range(struct port_pipe_range *r, BYTE const *bits,
+	DWORD pitch, DWORD width, DWORD height, DWORD format, enum port_range_kind kind, int swizzled)
 {
-	struct port_pipe_range *r = &d->writes[d->write_count++];
 	memset(r, 0, sizeof(*r));
 	r->from = bits;
 	r->to = bits + (size_t)pitch * height;
@@ -53,8 +53,10 @@ static void port_pipe_write_of(struct port_pipe_draw *d, BYTE const *bits, DWORD
    For a flat texture read (mode 1) with one level, constant q and no
    perspective correction, the texture row varies linearly across the
    triangle. port_pipe_sources finds the rows each band may read across
-   the triangle's full width. It allows an extra pixel on each side and
-   two extra rows at each end for rounding and filtering.
+   the triangle's full width. It allows an extra pixel on each side.
+   At each end it adds two texture rows plus the absolute change in
+   texture row over one screen pixel in each direction for rounding
+   and filtering.
 
    Each band waits for the bands that wrote those rows (port_pipe_behind).
    If the earlier pass reads what the later one writes, we reverse the
@@ -68,11 +70,12 @@ static void port_pipe_write_of(struct port_pipe_draw *d, BYTE const *bits, DWORD
    to finish. Bands wait only for earlier draws, so the earliest unfinished
    draw can always proceed.
 
-   With perspective correction (1/w), the texture row no longer lies on
-   a plane. Finding its bounds from the edges and corners saves a third
-   of the waits at hand-over, but the device thread still limits the frame
-   when processors are free. With fewer processors, checking waiting bands
-   adds work for the drawing threads.
+   A triangle with perspective correction (1/w) is not bounded here, because
+   its texture row does not lie on a plane. The draw then waits for the whole
+   earlier one. Finding the bounds from the edges and corners would save a
+   third of the waits at hand-over, but the device thread still limits the
+   frame when processors are free. With fewer processors, checking waiting
+   bands adds work for the drawing threads.
 
    HALO2_PORT_RASTER_PASSES=0: every such draw waits for the whole one
    before it. The bands' check (HALO2_PORT_RASTER_PIPE=check) compares a
@@ -99,7 +102,9 @@ static unsigned long long port_pipe_source_bands(long first, long last, long hei
 	unsigned bands = port_pipe_band_count;
 	if (address == D3DTADDRESS_WRAP || address == PORT_ADDRESS_MIRROR)
 	{
-		/* wrap in one piece or two, mirror outside the texture or a full height or more in any band */
+		/* Rows inside the texture are read where they lie. Outside it, mirror may read any band, and so may
+		   a wrap over a full height or more. A shorter wrap reads one run of rows, or two where it passes
+		   the texture's end. */
 		if (first >= 0 && last < height)
 			return port_raster_rows_bands(first, last, bands);
 		if (address == PORT_ADDRESS_MIRROR || last - first + 1 >= height)
@@ -115,6 +120,96 @@ static unsigned long long port_pipe_source_bands(long first, long last, long hei
 	return port_raster_rows_bands(first, last, bands);
 }
 
+/* A triangle's texture row as a plane over the screen. ROW is the texture
+   row at corner zero, Y that corner's place down the screen and GY the
+   change from one screen row to the next. ACROSS0 and ACROSS1 are the
+   changes from corner zero to either edge of the expanded screen rectangle.
+   LOW and HIGH are the least and the greatest texture row at a corner.
+   MARGIN widens the rows at both ends for rounding and filtering. TOP and
+   BOTTOM are the triangle's screen rows, with one more at each end. */
+struct port_pipe_row_plane
+{
+	double row, y, gy, across0, across1;
+	double low, high, margin;
+	long top, bottom;
+};
+
+/* Return 1 with a plane and conservative row bounds if the triangle permits linear interpolation
+   and passes the checks on its coordinates, size and precision. */
+static inline __attribute__((always_inline)) int port_pipe_find_plane(struct port_triangle const *triangle,
+	unsigned stage, double scale, struct port_pipe_row_plane *plane)
+{
+	double x[3], y[3], v[3], q0 = triangle->texture[0][stage][3];
+	double twice_signed_area, gx, gy, left, right, up, down, most = 0.0, wide;
+	unsigned i;
+	if (port_triangle_perspective(triangle) || !(fabs(q0) < 1e6) || (q0 != 0.0 && fabs(q0) < 1e-3))
+		return 0;
+	for (i = 0; i < 3; i++)
+	{
+		if (triangle->texture[i][stage][3] != triangle->texture[0][stage][3])
+			return 0;
+		x[i] = triangle->x[i];
+		y[i] = triangle->y[i];
+		v[i] = scale * (double)triangle->texture[i][stage][1] / (q0 != 0.0 ? q0 : 1.0);
+		if (!(fabs(x[i]) <= 8192.0) || !(fabs(y[i]) <= 8192.0) || !(fabs(v[i]) <= 65536.0))
+			return 0;
+		if (fabs(v[i]) > most)
+			most = fabs(v[i]);
+	}
+	plane->low = fmin(v[0], fmin(v[1], v[2]));
+	plane->high = fmax(v[0], fmax(v[1], v[2]));
+	left = fmin(x[0], fmin(x[1], x[2]));
+	right = fmax(x[0], fmax(x[1], x[2]));
+	up = fmin(y[0], fmin(y[1], y[2]));
+	down = fmax(y[0], fmax(y[1], y[2]));
+	twice_signed_area = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+	/* Reject thin triangles when the band walk's single-precision error could exceed the margin. */
+	wide = fmax(right - left, down - up) + 1.0;
+	if (!(fabs(twice_signed_area) >= 1.0) || !(1e-6 * most * wide * wide <= 0.25 * fabs(twice_signed_area)))
+		return 0;
+	gx = ((v[1] - v[0]) * (y[2] - y[0]) - (v[2] - v[0]) * (y[1] - y[0])) / twice_signed_area;
+	gy = ((x[1] - x[0]) * (v[2] - v[0]) - (x[2] - x[0]) * (v[1] - v[0])) / twice_signed_area;
+	plane->across0 = gx * (left - 1.0 - x[0]);
+	plane->across1 = gx * (right + 1.0 - x[0]);
+	plane->margin = 2.0 + fabs(gx) + fabs(gy);
+	plane->top = (long)floor(up) - 1;
+	plane->bottom = (long)ceil(down) + 1;
+	plane->row = v[0];
+	plane->y = y[0];
+	plane->gy = gy;
+	return 1;
+}
+
+/* Add the source bands this triangle can read in each block of screen rows. */
+static inline __attribute__((always_inline)) void port_pipe_add_source_bands(struct port_pipe_draw *d,
+	unsigned stage, struct port_pipe_row_plane const *plane)
+{
+	struct port_sampler const *s = &d->q->pixel.samplers[stage];
+	unsigned long long *sources = d->sources[stage];
+	long block, top = plane->top, bottom = plane->bottom;
+	if (top < (long)d->q->y0)
+		top = (long)d->q->y0;
+	if (bottom >= (long)d->y1)
+		bottom = (long)d->y1 - 1;
+
+	/* Bound the texture rows over each block of screen rows.
+	   Successive blocks go to the bands in turn. */
+	for (block = top / PORT_RASTER_BAND_ROWS;
+		top <= bottom && block <= bottom / PORT_RASTER_BAND_ROWS; block++)
+	{
+		double a = plane->row + plane->gy * ((double)(block * PORT_RASTER_BAND_ROWS - 1) - plane->y);
+		double b = plane->row + plane->gy * ((double)((block + 1) * PORT_RASTER_BAND_ROWS + 1) - plane->y);
+		double from = fmin(a, b) + fmin(plane->across0, plane->across1);
+		double to = fmax(a, b) + fmax(plane->across0, plane->across1);
+		/* (a pixel's place is inside the triangle: no further than its
+		   corners' rows) */
+		from = fmin(fmax(from, plane->low), plane->high);
+		to = fmax(fmin(to, plane->high), plane->low);
+		sources[(unsigned long)block % port_pipe_band_count] |= port_pipe_source_bands((long)floor(from - plane->margin),
+			(long)floor(to + plane->margin), (long)s->height, s->address_v);
+	}
+}
+
 /* Records in sources[stage][band] a bit for each band whose texture rows
    this band may read. Returns 0 if the rows cannot be bounded in advance. */
 static int port_pipe_sources(struct port_pipe_draw *d, unsigned stage)
@@ -126,75 +221,22 @@ static int port_pipe_sources(struct port_pipe_draw *d, unsigned stage)
 	   (graphics_texel_reads.c's reads multiply it out at level 0, the only level
 	   here); a texture in rows has it in texels */
 	double scale = s->linear ? 1.0 : (double)s->height;
-	unsigned t, i;
-	if (!port_pipe_passes() || !q->count || q->count > PORT_PIPE_SOURCE_TRIANGLES ||
-		q->pixel.texture_modes[stage] != 1 || !s->linear == !s->swizzled ||
+	unsigned const count = q->triangles.band_list.count;
+	unsigned t;
+	if (!port_pipe_passes() || !count || count > PORT_PIPE_SOURCE_TRIANGLES ||
+		q->pixel.texture_modes[stage] != PORT_MODE_FLAT || !s->linear == !s->swizzled ||
 		s->cube || s->volume || s->mip_levels != 1 ||
 		s->format == PORT_SHADOW_FORMAT || !s->height || s->height > 8192 || !d->y1 || q->y0 >= d->y1)
 		return 0;
 	memset(sources, 0, sizeof(d->sources[stage]));
-	/* for each triangle: its corners with the texture's row at each, the plane those
-	   rows lie in, and then the rows each of the draw's bands reads */
-	for (t = 0; t < q->count; t++)
+	for (t = 0; t < count; t++)
 	{
-		struct port_triangle const *triangle = &q->triangles[t];
-		double x[3], y[3], v[3], q0 = triangle->texture[0][stage][3];
-		double twice_signed_area, gx, gy, across0, across1, margin;
-		double low, high, left, right, up, down, most = 0.0, wide;
-		long block, top, bottom;
-		if (port_triangle_perspective(triangle) || !(fabs(q0) < 1e6) || (q0 != 0.0 && fabs(q0) < 1e-3))
+		struct port_triangle triangle;
+		struct port_pipe_row_plane plane;
+		port_band_triangle(&triangle, &q->triangles.band_list, t);
+		if (!port_pipe_find_plane(&triangle, stage, scale, &plane))
 			return 0;
-		for (i = 0; i < 3; i++)
-		{
-			if (triangle->texture[i][stage][3] != triangle->texture[0][stage][3])
-				return 0;
-			x[i] = triangle->x[i];
-			y[i] = triangle->y[i];
-			v[i] = scale * (double)triangle->texture[i][stage][1] / (q0 != 0.0 ? q0 : 1.0);
-			if (!(fabs(x[i]) <= 8192.0) || !(fabs(y[i]) <= 8192.0) || !(fabs(v[i]) <= 65536.0))
-				return 0;
-			if (fabs(v[i]) > most)
-				most = fabs(v[i]);
-		}
-		low = fmin(v[0], fmin(v[1], v[2]));
-		high = fmax(v[0], fmax(v[1], v[2]));
-		left = fmin(x[0], fmin(x[1], x[2]));
-		right = fmax(x[0], fmax(x[1], x[2]));
-		up = fmin(y[0], fmin(y[1], y[2]));
-		down = fmax(y[0], fmax(y[1], y[2]));
-		twice_signed_area = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
-		/* a sliver's plane, worked out in single precision by the band
-		   walk, could be off by more than the margin: not one of these */
-		wide = fmax(right - left, down - up) + 1.0;
-		if (!(fabs(twice_signed_area) >= 1.0) || !(1e-6 * most * wide * wide <= 0.25 * fabs(twice_signed_area)))
-			return 0;
-		gx = ((v[1] - v[0]) * (y[2] - y[0]) - (v[2] - v[0]) * (y[1] - y[0])) / twice_signed_area;
-		gy = ((x[1] - x[0]) * (v[2] - v[0]) - (x[2] - x[0]) * (v[1] - v[0])) / twice_signed_area;
-		across0 = gx * (left - 1.0 - x[0]);
-		across1 = gx * (right + 1.0 - x[0]);
-		margin = 2.0 + fabs(gx) + fabs(gy);
-		top = (long)floor(up) - 1;
-		bottom = (long)ceil(down) + 1;
-		if (top < (long)q->y0)
-			top = (long)q->y0;
-		if (bottom >= (long)d->y1)
-			bottom = (long)d->y1 - 1;
-
-		/* Bound the texture rows over each block of screen rows.
-		   Successive blocks go to the bands in turn. */
-		for (block = top / PORT_RASTER_BAND_ROWS;
-			top <= bottom && block <= bottom / PORT_RASTER_BAND_ROWS; block++)
-		{
-			double a = v[0] + gy * ((double)(block * PORT_RASTER_BAND_ROWS - 1) - y[0]);
-			double b = v[0] + gy * ((double)((block + 1) * PORT_RASTER_BAND_ROWS + 1) - y[0]);
-			double from = fmin(a, b) + fmin(across0, across1), to = fmax(a, b) + fmax(across0, across1);
-			/* (a pixel's place is inside the triangle: no further than its
-			   corners' rows) */
-			from = fmin(fmax(from, low), high);
-			to = fmax(fmin(to, high), low);
-			sources[(unsigned long)block % port_pipe_band_count] |= port_pipe_source_bands((long)floor(from - margin),
-				(long)floor(to + margin), (long)s->height, s->address_v);
-		}
+		port_pipe_add_source_bands(d, stage, &plane);
 	}
 	return 1;
 }
@@ -212,25 +254,19 @@ static int port_pipe_sourced(struct port_pipe_range const *read, struct port_pip
 	return read->pitch == write->pitch && !write->swizzled && write->kind != PORT_RANGE_SWIZZLED;
 }
 
-/* the ends of what a draw reads and writes */
-static void port_pipe_ends_of(struct port_pipe_draw *d)
+/* Find the outer bounds of the ranges. An empty list keeps inverted bounds so it overlaps nothing. */
+static inline __attribute__((always_inline)) void port_pipe_find_bounds(struct port_pipe_range const *ranges,
+	unsigned count, BYTE const **from, BYTE const **to)
 {
 	unsigned i;
-	d->read_from = d->write_from = (BYTE const *)~(size_t)0;
-	d->read_to = d->write_to = NULL;
-	for (i = 0; i < d->read_count; i++)
+	*from = (BYTE const *)~(size_t)0;
+	*to = NULL;
+	for (i = 0; i < count; i++)
 	{
-		if (d->reads[i].from < d->read_from)
-			d->read_from = d->reads[i].from;
-		if (d->reads[i].to > d->read_to)
-			d->read_to = d->reads[i].to;
-	}
-	for (i = 0; i < d->write_count; i++)
-	{
-		if (d->writes[i].from < d->write_from)
-			d->write_from = d->writes[i].from;
-		if (d->writes[i].to > d->write_to)
-			d->write_to = d->writes[i].to;
+		if (ranges[i].from < *from)
+			*from = ranges[i].from;
+		if (ranges[i].to > *to)
+			*to = ranges[i].to;
 	}
 }
 
@@ -246,21 +282,17 @@ static void port_pipe_swizzle_ranges(struct port_pipe_draw *d)
 {
 	struct port_raster_queued const *q = d->q;
 	struct port_target const *t = &q->target;
-	/* Use the same format tag as draws into this target's row copy
-	   (port_pipe_ranges_of). First describe both sides as writes,
-	   then move the source of the copy to reads[0]. */
 	DWORD const format = port_pipe_format_tag(t->format, 1);
-	port_pipe_write_of(d, t->bits, t->pitch, t->width, t->height, format, PORT_RANGE_SWIZZLED, 1);
-	port_pipe_write_of(d, q->rows, t->pitch, t->width, t->height, format, PORT_RANGE_TARGET, 1);
-	d->reads[0] = d->writes[q->kind == PORT_QUEUED_UNSWIZZLE ? 0 : 1];
+	int const to_rows = q->kind == PORT_QUEUED_UNSWIZZLE;
+	struct port_pipe_range *swizzled = to_rows ? d->reads : d->writes;
+	struct port_pipe_range *rows = to_rows ? d->writes : d->reads;
+	port_pipe_set_range(swizzled, t->bits, t->pitch, t->width, t->height, format, PORT_RANGE_SWIZZLED, 1);
+	port_pipe_set_range(rows, q->rows, t->pitch, t->width, t->height, format, PORT_RANGE_TARGET, 1);
 	d->reads[0].banded = 1;
-	d->read_count = 1;
-	if (q->kind == PORT_QUEUED_UNSWIZZLE)
-		d->writes[0] = d->writes[1];
-	d->write_count = 1;
+	d->read_count = d->write_count = 1;
 }
 
-/* a stage's texture, and its palette */
+/* Adds a stage's texture to D's reads, and its palette if it has one. */
 static void port_pipe_reads_of(struct port_pipe_draw *d, unsigned stage)
 {
 	struct port_sampler const *s = &d->q->pixel.samplers[stage];
@@ -282,7 +314,7 @@ static void port_pipe_reads_of(struct port_pipe_draw *d, unsigned stage)
 	r->to = (BYTE const *)(s->palette + PORT_PALETTE_ENTRIES);
 }
 
-/* the memory a draw reads and writes for scheduling, counting a frame copy's source as a write */
+/* Fills in D's read and write ranges and the outer bounds of each. A frame copy's source counts as a write. */
 void port_pipe_ranges_of(struct port_pipe_draw *d)
 {
 	struct port_raster_queued const *q = d->q;
@@ -292,24 +324,27 @@ void port_pipe_ranges_of(struct port_pipe_draw *d)
 	if (q->kind == PORT_QUEUED_UNSWIZZLE || q->kind == PORT_QUEUED_SWIZZLE)
 		port_pipe_swizzle_ranges(d);
 	else if (t->bits)
-		port_pipe_write_of(d, t->bits, t->pitch, t->width, t->height, port_pipe_format_tag(t->format, t->swizzled),
+		port_pipe_set_range(&d->writes[d->write_count++], t->bits, t->pitch, t->width, t->height,
+			port_pipe_format_tag(t->format, t->swizzled),
 			q->kind == PORT_QUEUED_DRAW ? PORT_RANGE_TARGET : PORT_RANGE_CLEAR_OR_COPY, t->swizzled != 0);
 	if (q->pixel_on)
 	{
 		struct port_pixel_state const *p = &q->pixel;
 		if (p->depth_bits)
 		{
-			port_pipe_write_of(d, p->depth_bits, p->depth_pitch, p->depth_width, p->depth_height,
+			struct port_pipe_range *depth = &d->writes[d->write_count++];
+			port_pipe_set_range(depth, p->depth_bits, p->depth_pitch, p->depth_width, p->depth_height,
 				0, PORT_RANGE_DEPTH, 0);
 			/* (a band stores a depth word only with depth writes on, or the
 			   stencil: port_raster_pixel_out, port_raster_tests_word) */
-			d->writes[d->write_count - 1].tested_only = !(p->depth && p->writes_depth) && !p->stencil;
+			depth->tested_only = !(p->depth && p->writes_depth) && !p->stencil;
 		}
 		for (stage = 0; stage < PORT_TEXTURE_STAGES; stage++)
 			if (p->samplers[stage].on && p->samplers[stage].bits)
 				port_pipe_reads_of(d, stage);
 	}
-	port_pipe_ends_of(d);
+	port_pipe_find_bounds(d->reads, d->read_count, &d->read_from, &d->read_to);
+	port_pipe_find_bounds(d->writes, d->write_count, &d->write_from, &d->write_to);
 }
 
 static int port_pipe_meet(struct port_pipe_range const *a, struct port_pipe_range const *b)
@@ -343,8 +378,9 @@ static int port_pipe_alike(struct port_pipe_range const *a, struct port_pipe_ran
 	return a->kind == b->kind && a->width == b->width && a->height == b->height && a->format == b->format;
 }
 
-/* the bands' waits for rows alone: NEEDS takes the bands of the earlier draw
-   that each band waits for; emptied at the first such meeting (*PASSES 0) */
+/* Makes NEEDS ready to take the bands of the earlier draw that each band
+   waits for. The first call for two draws finds *PASSES at 0, empties NEEDS
+   and sets *PASSES to 1. Later calls leave NEEDS as it is. */
 static void port_pipe_needs_begin(unsigned long long *needs, int *passes)
 {
 	if (!*passes)
@@ -381,20 +417,16 @@ int port_pipe_meets(struct port_pipe_draw const *n, struct port_pipe_draw const 
 		for (j = 0; j < m->read_count && !w->tested_only; j++)
 		{
 			struct port_pipe_range const *r = &m->reads[j];
-			int sourced;
 			if (!port_pipe_meet(w, r) || port_pipe_banded(r, w))
 				continue;
-			/* (keep one reading of its number for indexing: M's place may be
-			   set up for a later draw just now, and the caller then drops the answer) */
-			sourced = __atomic_load_n(&r->sourced, __ATOMIC_RELAXED);
-			if (!needs || !sourced || !port_pipe_sourced(r, w))
+			if (!needs || !port_pipe_sourced(r, w))
 				return 2;
 			port_pipe_needs_begin(needs, passes);
 			/* Reverse M's source masks. Each band of N must wait for
 			   every band of M that reads the rows it will overwrite. */
 			for (band = 0; band < port_pipe_band_count; band++)
 			{
-				unsigned long long read = m->sources[sourced - 1][band];
+				unsigned long long read = m->sources[r->sourced - 1][band];
 				for (; read; read &= read - 1)
 					needs[__builtin_ctzll(read)] |= 1ull << band;
 			}
@@ -453,21 +485,4 @@ int port_pipe_apart(struct port_pipe_draw const *n, struct port_pipe_draw const 
 	return n->same_writes && n->same_writes == m->same_writes &&
 		(n->read_to <= m->write_from || m->write_to <= n->read_from) &&
 		(m->read_to <= n->write_from || n->write_to <= m->read_from);
-}
-
-/* a stage's bytes hashed for the bands' check: 0 for one that is off, 1 for
-   one over the draw's own target or depth buffer */
-unsigned long long port_pipe_stage_hash(struct port_pipe_draw const *d, unsigned stage)
-{
-	struct port_sampler const *s = &d->q->pixel.samplers[stage];
-	struct port_pipe_range r;
-	unsigned i;
-	if (!d->q->pixel_on || !s->on || !s->bits)
-		return 0;
-	r.from = s->bits;
-	r.to = s->bits + port_raster_stage_bytes(s);
-	for (i = 0; i < d->write_count; i++)
-		if (port_pipe_meet(&r, &d->writes[i]))
-			return 1;
-	return port_raster_stage_hash(&d->q->pixel, stage);
 }

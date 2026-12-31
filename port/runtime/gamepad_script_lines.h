@@ -10,7 +10,7 @@
 #define PORT_SCRIPT_PORT 0          /* the first pad's port */
 #define PORT_SCRIPT_PADS 4          /* the game's four ports */
 #define PORT_SCRIPT_LINE 512        /* skip lines with more than 510 bytes before the newline */
-#define PORT_SCRIPT_ROWS 0x2000     /* the most rows a list can have */
+#define PORT_SCRIPT_ROWS 0x2000     /* the largest row number the script accepts */
 #define PORT_SCRIPT_DEFAULT_HOLD 0.5
 
 enum port_script_action
@@ -35,7 +35,9 @@ enum port_script_wait
 	PORT_SCRIPT_WAIT_PLAYERS
 };
 
-/* the clocks a time counts on */
+/* The clocks a time counts on: seconds since the script started, the
+   game's reads of the first pad, the game's ticks added up over the
+   levels, and the levels begun. PORT_SCRIPT_CLOCKS is how many there are. */
 enum port_script_clock
 {
 	PORT_SCRIPT_SECONDS,
@@ -90,7 +92,7 @@ struct port_script_time
 	enum port_script_wait wait;
 	unsigned wanted; /* the screen's number, or how many players */
 	int wait_row;    /* required focus row, from 1, or 0 for any */
-	int maybe;       /* passed over when the next screen comes instead */
+	int maybe;       /* skipped if this wait is unmet and the next required screen is ready */
 };
 
 struct port_script_step
@@ -109,21 +111,24 @@ struct port_script_step
 	int resolved;    /* its time is known: at */
 	double at;       /* seconds after the script's start, reads, ticks or
 	                    levels */
-	int anchor;      /* not resolved yet: the step whose making sets the
-	                    time (its index), offset later in this clock */
+	int anchor;      /* Index of the earlier step, or -1 for none.
+	                    A relative time uses its scheduled time on the
+	                    same clock or its completion time on another.
+	                    A screen or player wait can start once it finishes. */
 	double offset;
-	/* a step that waits for a screen or for players: its time is the
-	   game's read that finds them, known only then */
+	/* A step that waits for a screen or for players takes its time from
+	   the game's read that finds them. A skipped maybe step takes its
+	   time from the read that skips it. */
 	enum port_script_wait wait;
 	unsigned wanted;
 	int wait_row, maybe;
 	double waits_since; /* the first look at it, in seconds; 0 before */
-	int told;           /* how often the log has said what it waits for */
+	int intervals_told; /* the half minutes of that wait that the log has told of */
 	int waited;      /* it was due before a tap was over (port_script_step_waits) */
 	int made;
 	int dropped;     /* made by a drop, or passed over: nothing done */
-	/* when it was made, on each clock (a level step's ticks: its level's
-	   tick 0) */
+	/* when it was made, on each clock (a level step that runs records
+	   its level's tick 0, but a canceled one records the current tick) */
 	double made_at[PORT_SCRIPT_CLOCKS];
 };
 
@@ -137,7 +142,7 @@ struct port_script
 	int previous;
 	/* each clock's count when these lines were read: a now counts from it */
 	double base[PORT_SCRIPT_CLOCKS];
-	int quiet;       /* lines it cannot read not reported (the ports' look) */
+	int quiet;       /* say nothing of lines it cannot read (port_gamepad_script_ports) */
 	unsigned pads;   /* the ports its steps name, by bit */
 	int game_steps;  /* its steps timed on the game's ticks or levels */
 };
@@ -220,8 +225,10 @@ static int port_script_row(const char *word)
 	return (int)row;
 }
 
-/* screen:ID, screen:ID:ROW, the same with maybe, or players:N; 0 when the
-   word is none of them */
+/* Reads a word that names something to wait for into TIME: screen:ID,
+   maybe:ID, either with :ROW after it, or players:N. ID and N are decimal,
+   or hexadecimal after 0x. The caller has cleared TIME. Returns 1, or 0
+   when the word is none of them. */
 static int port_script_waiting(const char *word, struct port_script_time *time)
 {
 	const char *rest = strchr(word, ':');
@@ -288,12 +295,17 @@ static int port_script_button(const char *word)
 	return -1;
 }
 
+/* Reads a button command. Returns its step count, 0 on error or -1
+   if the command is for something else. A press adds a separate release step. */
 static int port_script_parse_button(char **action, int extra, struct port_script_step *steps,
 	struct port_script_time *hold, const char **problem, const char **word_at)
 {
 	struct port_script_step *step = &steps[0];
-	int press = action[0][0] == 'p', down = action[0][0] == 'd', tap = action[0][0] == 't';
-	double value = 1.0;
+	const int press = strcmp(action[0], "press") == 0;
+	const int down = strcmp(action[0], "down") == 0;
+	const int tap = strcmp(action[0], "tap") == 0;
+	if (!press && !down && !tap && strcmp(action[0], "up") != 0)
+		return -1;
 	if (press || down)
 	{
 		if (extra < 1 || extra > 2)
@@ -320,22 +332,28 @@ static int port_script_parse_button(char **action, int extra, struct port_script
 		step->x = tap ? 1.0 : 0.0;
 		return 1;
 	}
+	step->action = PORT_SCRIPT_DOWN;
+	step->x = 1.0;
+	if (down)
+	{
+		if (extra == 2 && (!port_script_number(action[2], &step->x) || step->x < 0 || step->x > 1))
+		{
+			*problem = "the amount is not a number from 0 to 1";
+			*word_at = action[2];
+			return 0;
+		}
+		return 1;
+	}
 	memset(hold, 0, sizeof(*hold));
 	hold->from = PORT_SCRIPT_FROM_LINE;
 	hold->clock = PORT_SCRIPT_SECONDS;
 	hold->value = PORT_SCRIPT_DEFAULT_HOLD;
-	if (extra == 2 && (press ? !port_script_amount(action[2], hold) || hold->value <= 0 :
-		!port_script_number(action[2], &value) || value < 0 || value > 1))
+	if (extra == 2 && (!port_script_amount(action[2], hold) || hold->value <= 0))
 	{
-		*problem = press ? "the hold time is not a number above 0 (seconds, or reads or ticks with an r or a t)" :
-			"the amount is not a number from 0 to 1";
+		*problem = "the hold time is not a number above 0 (seconds, or reads or ticks with an r or a t)";
 		*word_at = action[2];
 		return 0;
 	}
-	step->action = PORT_SCRIPT_DOWN;
-	step->x = press ? 1.0 : value;
-	if (!press)
-		return 1;
 	steps[1] = *step;
 	steps[1].action = PORT_SCRIPT_UP;
 	return 2;
@@ -427,20 +445,24 @@ static int port_script_parse_pad(char **words, int count, int *pad, const char *
 	return 2;
 }
 
-/* splits the line in place and reads its words into a step (two for a press: its release's time
-   is the hold, after the press); the number of steps it gave, or 0 with
-   *problem set; -1 for a line with nothing on it */
+/* Splits the line in place and reads its words into STEPS, which has room
+   for two. WHEN gets the step's time. A press gives a second step, its
+   release, and HOLD gets the time from the press to it. Returns the number
+   of steps, -1 for a line with nothing on it, or 0 for a line it cannot
+   read. With 0, *problem says why, and *word_at is the word at fault or
+   NULL. */
 static int port_script_parse_line(char *text, struct port_script_step *steps, struct port_script_time *when,
 	struct port_script_time *hold, const char **problem, const char **word_at)
 {
 	char *words[8], **action;
-	int count = 0, pad_words, extra, pad = PORT_SCRIPT_PORT;
+	int count = 0, pad_words, extra, button_steps, pad = PORT_SCRIPT_PORT;
 	char *save = NULL, *word;
 	struct port_script_step *step = &steps[0];
 	char *comment = strchr(text, '#');
 	if (comment)
 		*comment = 0;
-	for (word = strtok_r(text, " \t\r\n", &save); word && count < 8; word = strtok_r(NULL, " \t\r\n", &save))
+	for (word = strtok_r(text, " \t\r\n", &save); word && count < (int)(sizeof(words) / sizeof(words[0]));
+		word = strtok_r(NULL, " \t\r\n", &save))
 		words[count++] = word;
 	*problem = NULL;
 	*word_at = NULL;
@@ -470,9 +492,9 @@ static int port_script_parse_line(char *text, struct port_script_step *steps, st
 	}
 	memset(step, 0, sizeof(*step));
 	step->pad = pad;
-	if (strcmp(action[0], "press") == 0 || strcmp(action[0], "down") == 0 ||
-		strcmp(action[0], "tap") == 0 || strcmp(action[0], "up") == 0)
-		return port_script_parse_button(action, extra, steps, hold, problem, word_at);
+	button_steps = port_script_parse_button(action, extra, steps, hold, problem, word_at);
+	if (button_steps >= 0)
+		return button_steps;
 	if (strcmp(action[0], "stick") == 0)
 		return port_script_parse_stick(action, extra, step, problem);
 	return port_script_parse_control(action, extra, step, words[0], when->clock, problem, word_at);
@@ -526,32 +548,25 @@ static int port_script_take_line(struct port_script *script, const char *path, c
 	struct port_script_step steps[2];
 	struct port_script_time when, hold;
 	const char *problem, *word;
-	int n, first, i;
-	n = port_script_parse_line(text, steps, &when, &hold, &problem, &word);
-	if (n < 0)
+	const int first = script->count;
+	int i;
+	const int step_count = port_script_parse_line(text, steps, &when, &hold, &problem, &word);
+	if (step_count < 0)
 		return 0;
-	if (n == 0)
+	if (step_count == 0)
 	{
 		port_script_report(script, path, line, problem, word);
 		return 0;
 	}
-	steps[0].line = line;
-	port_script_place(script, &steps[0], &when, script->previous);
-	if (port_script_add(script, &steps[0]) != 0)
+	for (i = 0; i < step_count; i++)
 	{
-		port_script_report(script, path, line, "no memory for it", NULL);
-		return 0;
-	}
-	first = script->count - 1;
-	if (n == 2)
-	{
-		/* the press's release, its hold after the press */
-		steps[1].line = line;
-		port_script_place(script, &steps[1], &hold, first);
-		if (port_script_add(script, &steps[1]) != 0)
+		/* A press's release counts its hold from the press itself. */
+		steps[i].line = line;
+		port_script_place(script, &steps[i], i == 0 ? &when : &hold, i == 0 ? script->previous : first);
+		if (port_script_add(script, &steps[i]) != 0)
 		{
+			script->count = first;
 			port_script_report(script, path, line, "no memory for it", NULL);
-			script->count--;
 			return 0;
 		}
 	}
@@ -640,8 +655,11 @@ static int port_script_take_text(struct port_script *script, const char *path, c
 	return lines;
 }
 
-/* reads a script file into steps; the number of lines read as steps, or
-   -1 when the file cannot be read (open errors reported unless quiet) */
+/* Reads a script file into steps. Returns the number of lines read as
+   steps, or -1 when the file cannot be read. With QUIET set, it reports
+   neither a file nor a line that it cannot read. *used and *line are as in
+   port_script_take_text, from the file's start. The caller frees
+   script->steps. */
 static int port_script_read(const char *path, struct port_script *script, int following, long *used, int *line,
 	int quiet)
 {

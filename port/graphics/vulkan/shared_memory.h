@@ -2,7 +2,7 @@
    Start at port_vk_image_of. When a target takes over the memory, port_vk_image_park saves any newer pixels
    from the previous image in the carry buffer (carried_ranges.h) or, if that fails, in the game's memory.
    A parked image holds no valid pixels. When its target returns, port_vk_upload in target_images.h fills it
-   from the carry buffer or the game's memory unless a full clear replaces its pixels first.
+   from the carry buffer or the game's memory. Outside check mode, a full clear can replace the upload.
    Part of graphics_vulkan.c. */
 
 static int port_vk_copy_back(struct port_vulkan_image *image, int why);
@@ -11,6 +11,12 @@ static void port_vk_back_kind_count(int what, struct port_vulkan_image const *he
 static void port_vk_back_kind_retired(struct port_vulkan_image const *image, struct port_target const *target);
 static int port_vk_depth_carry(struct port_vulkan_image *image);
 static int port_vk_swizzled_carry(struct port_vulkan_image *image);
+
+/* Returns the address just past the image's last row, including row padding. */
+PORT_VK_INLINE DWORD port_vk_image_end(struct port_vulkan_image const *image)
+{
+	return image->physical + image->pitch * image->height;
+}
 
 /* Returns 1 if this address belongs to the image, active or parked. */
 PORT_VK_INLINE int port_vk_image_covers(struct port_vulkan_image const *image, DWORD physical)
@@ -31,11 +37,13 @@ static struct port_vulkan_image *port_vk_image_at(DWORD physical)
 	return NULL;
 }
 
-/* the images in use over any of the memory from physical on, BYTES of it (all
-   of a texture, as each of its faces and levels may lie over a target of its
-   own): one that is newer than the memory is copied there. written: the game
-   is about to write, and the memory counts as newer from here on. s: the
-   texture that is read, or NULL (for the notes). 0 when a copy failed */
+/* Copies newer pixels back to memory for every active image that overlaps the
+   requested range. Skips images with a shadow because the check keeps memory
+   up to date. Returns 1 if all required copies succeed.
+   The range is [physical, physical + bytes). A texture can span
+   several targets because its faces and levels can each cover a different one.
+   If written is set, the game is about to write and memory counts as newer
+   from now on. For the notes, s is the texture being read or NULL. */
 static int port_vk_images_to_memory(DWORD physical, DWORD bytes, int why, int written, struct port_sampler const *s)
 {
 	int i;
@@ -60,7 +68,8 @@ static int port_vk_images_to_memory(DWORD physical, DWORD bytes, int why, int wr
 	return 1;
 }
 
-/* Tries to save newer pixels before switching to software. A lost or unresponsive card cannot copy them. */
+/* Tries to save newer pixels before switching to software. A lost or unresponsive card cannot copy them.
+   Always returns 0, for the caller to hand on. */
 static int port_vk_save_images_and_disable(char const *what)
 {
 	if (port_vulkan_state > 0)
@@ -73,8 +82,8 @@ static int port_vk_save_images_and_disable(char const *what)
 			return port_vk_broke(result, what);
 		port_vk_images_to_memory(0, 0xffffffffu, PORT_DOWNLOAD_RETIRED, 0, NULL);
 		port_vk_carry_access(0, 0xffffffffu);
-		/* short of memory: the card is opened again a little later. (The
-		   copies may have found it lost themselves) */
+		/* Short of memory, the backend can try to reopen the card a little later.
+		   The copies may have found it lost themselves. */
 		if (port_vk_short && port_vulkan_state > 0)
 			return port_vk_broke(VK_ERROR_OUT_OF_DEVICE_MEMORY, what);
 	}
@@ -98,13 +107,18 @@ static int port_vk_carry_ready(void)
 	return port_vk_carry_state > 0;
 }
 
-/* whether an image's pixels can be carried directly: a color image whose rows lie
-   in the memory with no bytes between them, within the buffer */
-static int port_vk_carriable(struct port_vulkan_image const *image)
+/* Can the carry buffer hold the tightly packed image? In check mode the shadow tracks game memory instead. */
+PORT_VK_INLINE int port_vk_carry_fits(struct port_vulkan_image const *image)
 {
-	return !image->depth && !image->swizzled && !image->shadow && image->pitch == image->width * 4 &&
+	return !image->shadow && image->pitch == image->width * 4 &&
 		image->physical < PORT_VULKAN_CARRY_BYTES &&
 		(uint64_t)image->pitch * image->height <= PORT_VULKAN_CARRY_BYTES - image->physical;
+}
+
+/* Only linear color images can go straight to the buffer without conversion. */
+static int port_vk_carriable(struct port_vulkan_image const *image)
+{
+	return !image->depth && !image->swizzled && port_vk_carry_fits(image);
 }
 
 /* Selects overlapping ranges for a memory access, disjoint ones to free space before a split. */
@@ -156,12 +170,20 @@ static int port_vk_carry_access(DWORD physical, DWORD bytes)
 	return !port_vk_carried.count || port_vk_carry_settle(physical, end, 0);
 }
 
-/* what is carried from START to END is dropped, not written there. The other ranges go to their memory first where the
-   table has no place for one that is cut in two */
+/* Makes sure the table of carried ranges has a free entry before the bytes from START to END are
+   taken out of it. A range that reaches past both ends is split into two (port_vk_ranges_remove).
+   When the table is nearly full, the ranges that lie outside START to END are written back to
+   memory, with a wait. Returns 0 if that wait fails. */
+PORT_VK_INLINE int port_vk_carry_split_room(DWORD start, DWORD end)
+{
+	return port_vk_carried.count < PORT_VULKAN_RANGES - 1 || port_vk_carry_settle(start, end, 1);
+}
+
+/* Drops the carried bytes from START to END without writing them to memory: they are superseded.
+   It drops them even if the wait to make room in the table fails. */
 static void port_vk_carry_drop(DWORD start, DWORD end)
 {
-	if (port_vk_carried.count >= PORT_VULKAN_RANGES - 1)
-		port_vk_carry_settle(start, end, 1);
+	port_vk_carry_split_room(start, end);
 	port_vk_ranges_remove(&port_vk_carried, start, end);
 }
 
@@ -169,9 +191,8 @@ static void port_vk_carry_drop(DWORD start, DWORD end)
    whatever was carried within its memory is older and is dropped */
 static int port_vk_copy_back(struct port_vulkan_image *image, int why)
 {
-	DWORD end = image->physical + image->pitch * image->height;
-	/* room for a range cut in two: the other ranges go to the memory first */
-	if (port_vk_carried.count >= PORT_VULKAN_RANGES - 1 && !port_vk_carry_settle(image->physical, end, 1))
+	DWORD end = port_vk_image_end(image);
+	if (!port_vk_carry_split_room(image->physical, end))
 		return 0;
 	if (!port_vk_download_memory(image))
 		return 0;
@@ -183,12 +204,13 @@ static int port_vk_copy_back(struct port_vulkan_image *image, int why)
 	return 1;
 }
 
-/* An image is parked: TARGET comes over its memory. What it drew goes into the
-   carry buffer, to where the memory has it. That is only recorded, with no
-   wait. An image that cannot be carried is copied back to the memory */
+/* Parks the image so target can use its memory. If the image has newer pixels and the backend is on,
+   record a copy to the same offsets in the carry buffer without waiting for it to finish.
+   If the image cannot be carried, try to copy it back to game memory.
+   Even if that copy fails, the image is parked and its pixels no longer count as newer. */
 static void port_vk_image_park(struct port_vulkan_image *image, struct port_target const *target)
 {
-	DWORD end = image->physical + image->pitch * image->height;
+	DWORD end = port_vk_image_end(image);
 	if (image->scale > 1 && image->image_newer && port_vulkan_state > 0 && port_vk_plain_now(image))
 	{
 		image->plain->image_newer = 1;
@@ -261,10 +283,11 @@ static int port_vk_carry_gaps(DWORD start, DWORD end)
 	return 1;
 }
 
-/* an image filled over carried bytes, on the card, from the carry buffer */
+/* Fills gaps in the carry buffer from game memory and records a copy of the
+   whole image from the buffer to the card. Returns 1 if the copy is recorded. */
 static int port_vk_upload_carried(struct port_vulkan_image *image)
 {
-	DWORD start = image->physical, end = start + image->pitch * image->height;
+	DWORD start = image->physical, end = port_vk_image_end(image);
 	VkBufferImageCopy region;
 	if (!port_vk_carry_gaps(start, end))
 		return 0;
@@ -287,8 +310,8 @@ static int port_vk_upload_carried(struct port_vulkan_image *image)
 	return 1;
 }
 
-/* an image leaves the table: its pixels go to the memory first when they are
-   newer (why: a PORT_DOWNLOAD_ reason, for the notes) */
+/* Removes an image from the table. The backend tries to copy newer pixels to memory first.
+   The image goes even if the copy fails. why is a PORT_DOWNLOAD_ reason for the notes. */
 static void port_vk_image_retire(struct port_vulkan_image *image, int why)
 {
 	if (image->image_newer && !image->parked && port_vulkan_state > 0)
@@ -329,7 +352,7 @@ static struct port_vulkan_image *port_vk_image_of(struct port_target const *targ
 			continue;
 		}
 		if (create && !image->parked && image->physical < end &&
-			target->physical < image->physical + image->pitch * image->height)
+			target->physical < port_vk_image_end(image))
 			port_vk_image_park(image, target);
 		if (image->parked)
 		{
@@ -344,8 +367,8 @@ static struct port_vulkan_image *port_vk_image_of(struct port_target const *targ
 		return NULL;
 	if (parked)
 	{
-		/* taken up again: unless cleared in full first, it is filled again
-		   from the memory and what is carried there */
+		/* Taken up again, it is filled from memory and the carry buffer.
+		   Outside check mode, a full clear can replace the upload. */
 		parked->parked = 0;
 		parked->image_newer = 0;
 		parked->memory_newer = 1;
@@ -365,7 +388,7 @@ static struct port_vulkan_image *port_vk_image_of(struct port_target const *targ
 	{
 		port_vk_image_destroy(slot);
 		port_vk_save_images_and_disable(target->depth ? "an image for the depth buffer could not be made" :
-			"an image for a colour target could not be made");
+			"an image for a color target could not be made");
 		return NULL;
 	}
 	slot->used_at = ++port_vulkan_clock;

@@ -3,7 +3,7 @@
    of each block of eight columns and rows), a host C test of
    port/speed/test.py's. It takes that file in whole.
 
-   Each scene is one memory, colour and depth, and a row of draws on it: meshes
+   Each scene is one memory, color and depth, and a row of draws on it: meshes
    and large triangles before and behind what is there, some seen nearly from
    their edge, with six depth functions, depth writes on and off, the stencil
    with operations that keep and that change a word where a test fails, an
@@ -14,7 +14,10 @@
    to the last bit.
 
    Prints "hidden_blocks: <scenes> scenes, <draws> draws, <boxes> triangles
-   made smaller or left out, <pixels> pixels of theirs, <wrong> wrong". */
+   made smaller or left out, <pixels> pixels of theirs, <wrong> wrong".
+   The check counts a triangle's bounding box separately in each band
+   where it shrinks or disappears. It counts all pixels removed from
+   those boxes on the band's rows, even outside the triangle. */
 
 #include <math.h>
 #include <stdio.h>
@@ -29,16 +32,23 @@
 #define TEST_DRAWS 12
 #define TEST_TRIANGLES 48
 
+/* the values of port_raster_coarse_value, and how many there are */
+enum test_coarse_mode { TEST_COARSE_OFF, TEST_COARSE_ON, TEST_COARSE_CHECK, TEST_COARSE_MODES };
+/* the places of the check's three counts in port_raster_coarse_counts */
+enum { TEST_TRIMMED_BOXES, TEST_SKIPPED_PIXELS, TEST_WRONG_PIXELS };
+
 struct test_draw
 {
 	struct port_triangle triangles[TEST_TRIANGLES];
 	struct port_pixel_state pixel;
 	unsigned count;
-	int set, box[4];        /* before the draw: the depth words of a box set to WORD */
+	/* With SET, the depth words of a box (left, right, top, bottom, the last ones included) are set to WORD
+	   before the draw. WORD has the depth in its upper 24 bits and the stencil in the lower 8. */
+	int set, box[4];
 	DWORD word;
 };
 static struct test_draw test_draws[TEST_DRAWS];
-static DWORD test_before[2][TEST_WORDS], test_after[3][2][TEST_WORDS];
+static DWORD test_before[2][TEST_WORDS], test_after[TEST_COARSE_MODES][2][TEST_WORDS];
 static struct port_pixel_counts test_counts;
 
 /* a distance from the eye between 10^LEAST and 10^MOST */
@@ -47,16 +57,19 @@ static float test_far(float least, float most)
 	return powf(10.0f, least + (most - least) * test_part());
 }
 
+/* Fills D with a random draw: the box of depth words to set before it, the depth test, now and then an alpha
+   test and the stencil, then the triangles. A draw has one to three triangles about 400 pixels wide, or a mesh of
+   triangles of about 60 or 14 pixels. NEAR is the distance from the eye that all of them lie around. STEEP lets one
+   triangle in four run far into the depth, and THIN makes one in six nearly a line. */
 static void test_make_draw(struct test_draw *d)
 {
-	enum { TEST_CMP_LESS = 0x201, TEST_STENCIL_INCRSAT = 0x1e02, TEST_STENCIL_INVERT = 0x150a };
 	static DWORD const compare[] = { D3DCMP_LESSEQUAL, D3DCMP_LESSEQUAL, D3DCMP_LESSEQUAL, TEST_CMP_LESS,
 		D3DCMP_EQUAL, D3DCMP_GREATER, D3DCMP_ALWAYS, D3DCMP_GREATEREQUAL };
 	static DWORD const steps[] = { D3DSTENCILOP_KEEP, D3DSTENCILOP_KEEP, D3DSTENCILOP_KEEP,
-		D3DSTENCILOP_REPLACE, TEST_STENCIL_INCRSAT, TEST_STENCIL_INVERT };
+		D3DSTENCILOP_REPLACE, PORT_PIXEL_STENCIL_INCREMENT_SATURATE, PORT_PIXEL_STENCIL_INVERT };
 	struct port_pixel_state *p = &d->pixel;
-	unsigned kind = test_next(4), k, i, part;
-	float size = kind == 0 ? 400.0f : kind == 1 ? 60.0f : 14.0f, near = test_far(2.0f, 6.5f);
+	unsigned size_class = test_next(4), k, i, part;
+	float size = size_class == 0 ? 400.0f : size_class == 1 ? 60.0f : 14.0f, near = test_far(2.0f, 6.5f);
 	memset(d, 0, sizeof(*d));
 	d->set = test_next(5) == 0;
 	d->box[0] = (int)test_next(TEST_WIDTH);
@@ -64,9 +77,9 @@ static void test_make_draw(struct test_draw *d)
 	d->box[2] = (int)test_next(TEST_HEIGHT);
 	d->box[3] = d->box[2] + (int)test_next(TEST_HEIGHT - (unsigned)d->box[2]);
 	d->word = test_next(2) ? 0xffffff00u : (DWORD)test_far(1.5f, 6.5f) << 8 | test_next(256);
-	test_first_colour_alone(p);
+	test_first_color_alone(p);
 	p->counts = &test_counts;
-	p->depth = test_next(12) ? D3DZB_USEW : 1;
+	p->depth = test_next(12) ? D3DZB_USEW : TEST_DEPTH_Z;
 	p->depth_function = compare[test_next(8)];
 	p->writes_depth = test_next(3) != 0;
 	test_near_and_far(p);
@@ -88,7 +101,7 @@ static void test_make_draw(struct test_draw *d)
 		p->stencil_fail = steps[test_next(6)];
 		p->stencil_depth_fail = steps[test_next(6)];
 	}
-	d->count = kind == 0 ? 1 + test_next(3) : 8 + test_next(TEST_TRIANGLES - 8);
+	d->count = size_class == 0 ? 1 + test_next(3) : 8 + test_next(TEST_TRIANGLES - 8);
 	for (k = 0; k < d->count; k++)
 	{
 		struct port_triangle *t = &d->triangles[k];
@@ -107,12 +120,13 @@ static void test_make_draw(struct test_draw *d)
 	}
 }
 
-static void test_scene(int value, DWORD words[2][TEST_WORDS])
+static void test_scene(enum test_coarse_mode mode)
 {
+	DWORD (*words)[TEST_WORDS] = test_after[mode];
 	struct port_target target = test_target_of(words[0], TEST_WIDTH, TEST_HEIGHT);
 	unsigned k;
 	port_raster_finish();
-	port_raster_coarse_value = value;
+	port_raster_coarse_value = mode;
 	memcpy(words, test_before, sizeof(test_before));
 	for (k = 0; k < TEST_DRAWS; k++)
 	{
@@ -134,7 +148,8 @@ static void test_scene(int value, DWORD words[2][TEST_WORDS])
 
 int main(int argc, char **argv)
 {
-	unsigned scenes = test_count_of(argc, argv, 300), s, k, v;
+	unsigned scenes = test_count_of(argc, argv, 300), s, k;
+	enum test_coarse_mode mode;
 	unsigned long long wrong = 0;
 	for (s = 0; s < scenes; s++)
 	{
@@ -146,14 +161,15 @@ int main(int argc, char **argv)
 		}
 		for (k = 0; k < TEST_DRAWS; k++)
 			test_make_draw(&test_draws[k]);
-		for (v = 0; v < 3; v++)
-			test_scene((int)v, test_after[v]);
-		for (v = 1; v < 3; v++)
-			if (memcmp(test_after[v], test_after[0], sizeof(test_after[0])) != 0 && wrong++ < 5)
-				fprintf(stderr, "hidden_blocks: scene %u differs with the short way at %u\n", s, v);
+		for (mode = TEST_COARSE_OFF; mode < TEST_COARSE_MODES; mode++)
+			test_scene(mode);
+		for (mode = TEST_COARSE_ON; mode < TEST_COARSE_MODES; mode++)
+			if (memcmp(test_after[mode], test_after[TEST_COARSE_OFF], sizeof(test_before)) != 0 && wrong++ < 5)
+				fprintf(stderr, "hidden_blocks: scene %u differs with the short way at %u\n", s, (unsigned)mode);
 	}
-	wrong += port_raster_coarse_counts[2];
+	wrong += port_raster_coarse_counts[TEST_WRONG_PIXELS];
 	printf("hidden_blocks: %u scenes, %u draws, %lu triangles made smaller or left out, %lu pixels of theirs, %llu wrong\n", scenes,
-		scenes * TEST_DRAWS, port_raster_coarse_counts[0], port_raster_coarse_counts[1], wrong);
+		scenes * TEST_DRAWS, port_raster_coarse_counts[TEST_TRIMMED_BOXES],
+		port_raster_coarse_counts[TEST_SKIPPED_PIXELS], wrong);
 	return wrong != 0;
 }

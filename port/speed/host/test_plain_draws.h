@@ -1,5 +1,5 @@
 /* port/speed/host/test_plain_draws.h: random draws of triangles that show
-   their corners' colours, for the host tests of what a draw leaves alone. The
+   their corners' colors, for the host tests of what a draw leaves alone. The
    test defines TEST_WIDTH and TEST_HEIGHT, its target's. */
 
 #ifndef PORT_SPEED_TEST_PLAIN_DRAWS_H
@@ -18,10 +18,20 @@ static struct port_triangle test_triangles[TEST_TRIANGLES];
 static unsigned test_count;
 static struct port_pixel_state test_pixel;
 static struct port_pixel_counts test_counts;
-static DWORD test_mask;  /* the bits of a colour that the draw may write */
-static int test_plain;   /* no pixel stage: the corners' colours alone */
+static DWORD test_mask;  /* the bits of a color that the draw may write */
+static int test_plain;   /* no pixel stage: the corners' colors alone */
 
-/* corner I of T at a place, its depth and colours random */
+/* Give pixel K a random color and a depth and stencil derived from its index.
+   The color is bits of the generator's own state. The call of test_next only
+   moves that state on. */
+static inline __attribute__((always_inline)) void test_initial_pixel(DWORD before[2][TEST_WORDS], unsigned k)
+{
+	before[0][k] = test_state >> 9 & 0xffffffffu;
+	test_next(2);
+	before[1][k] = ((DWORD)(k * 2654435761u) & 0xffffff00u) | (k & 0xff);
+}
+
+/* corner I of T at a place, its depth and colors random */
 static void test_corner(struct port_triangle *t, int i, float x, float y, float w)
 {
 	int part;
@@ -37,14 +47,16 @@ static void test_corner(struct port_triangle *t, int i, float x, float y, float 
 	t->fog[i] = 1.0f;
 }
 
-/* any depth test, stencil, alpha test, blend and channels */
+/* Sets test_pixel, test_mask and test_plain at random. The depth test, the
+   stencil and the channels written vary. The alpha test is off or keeps an
+   alpha above 100. The blend is off or by alpha. One draw in eight has no
+   pixel stage. */
 static void test_random_state(void)
 {
-	/* (0x201 is less; the last three steps count up, turn the bits round and put 0) */
-	static DWORD const compare[] = { D3DCMP_ALWAYS, D3DCMP_ALWAYS, D3DCMP_LESSEQUAL, D3DCMP_GREATER, 0x201 };
-	static DWORD const steps[] = { D3DSTENCILOP_REPLACE, D3DSTENCILOP_KEEP, 0x1e02, 0x150a, 0 };
+	static DWORD const compare[] = { D3DCMP_ALWAYS, D3DCMP_ALWAYS, D3DCMP_LESSEQUAL, D3DCMP_GREATER, TEST_CMP_LESS };
+	static DWORD const steps[] = { D3DSTENCILOP_REPLACE, D3DSTENCILOP_KEEP, PORT_PIXEL_STENCIL_INCREMENT_SATURATE, PORT_PIXEL_STENCIL_INVERT, TEST_STENCIL_ZERO };
 	memset(&test_pixel, 0, sizeof(test_pixel));
-	test_first_colour_alone(&test_pixel);
+	test_first_color_alone(&test_pixel);
 	test_pixel.counts = &test_counts;
 	test_plain = test_next(8) == 0;
 	test_mask = test_next(4) ? 0xffffffffu : test_next(2) ? 0xffffffu : 0;
@@ -58,7 +70,7 @@ static void test_random_state(void)
 	}
 	if (test_next(4))
 	{
-		test_pixel.depth = 1 + (int)test_next(2);
+		test_pixel.depth = test_next(2) ? D3DZB_USEW : TEST_DEPTH_Z;
 		test_pixel.depth_function = compare[test_next(5)];
 		test_pixel.writes_depth = test_next(4) != 0;
 		test_pixel.depth_near = test_pixel.depth_near_test = 0.0f;

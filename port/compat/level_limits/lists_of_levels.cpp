@@ -1,7 +1,7 @@
-// The menu's lists of levels, which come from the menu's own level. The game has room for 20 levels of a campaign and for
-// 50 maps.
+// Tests that the menus list at most 20 campaign levels and 50 multiplayer maps when the main menu's level supplies more.
+// The test counts the campaign levels that the game sends to the sorter and the records that it requests for the maps.
 
-#include "../../../src/level_catalog.cpp"
+#include "../../../src/maps/level_catalog.cpp"
 #include "../network_limits/limits.h"
 
 enum { ENTRIES = 60, CAMPAIGN = 1 };
@@ -10,9 +10,9 @@ s_tag_header_globals *g_globals_tag;
 s_loaded_scenario *g_scenario;
 s_record_pool *g_level_campaign_handles, *g_level_multiplayer_handles;
 
-static long listed, sorted;
-void __fastcall record_pool_release_all(s_record_pool *) { listed = 0; }
-long __fastcall record_pool_allocate(s_record_pool *) { listed++; return NONE; }
+static long records_requested, sorted;
+void __fastcall record_pool_release_all(s_record_pool *) { records_requested = 0; }
+long __fastcall record_pool_allocate(s_record_pool *) { records_requested++; return NONE; }
 void c_array_sorter::sort_4byte(long *, unsigned long count, t_sort_4byte_compare_function, const void *) { sorted = count; }
 long __fastcall binary_search_4byte(long, const long *, long, t_search_4byte_compare_function, const long *) { return NONE; }
 
@@ -32,7 +32,7 @@ static long multiplayer_maps(long count)
 {
 	maps.count = count;
 	level_build_multiplayer_list(g_level_multiplayer_handles);
-	return listed;
+	return records_requested;
 }
 
 static void port_test(void)

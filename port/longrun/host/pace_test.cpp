@@ -1,11 +1,12 @@
-/* port/longrun/host/pace_test.cpp: the frames' pace while the count of
-   vertical blanks comes round (test.py starts it just below 2^32): frames
-   that take 0 to 60 ms at the game's pace of two blanks a frame, a late one
-   shown at once. A hand-over that never comes back ends the program by its
-   alarm, and one that lasts longer than twice the pace fails, but for the time
-   in which a busy PC had no processor for it or for the blanks' thread. With an argument the program stops itself instead, as a PC's sleep
-   stops the game, and says how many blanks come at once when it goes on.
-   LONGRUN_SEED, for a run by hand, gives the frames other lengths. */
+/* This program checks frame timing as the vertical blank count wraps around.
+   test.py starts the count just below 2^32. Frames take 0 to 60 ms to prepare.
+   The test allows two blanks per frame and shows a late frame at once.
+   The test fails if D3DDevice_Swap takes more than four blanks after subtracting
+   time that either the caller or the vertical blank thread waits for a processor.
+   A 120-second alarm ends the program if the frame loop hangs.
+   With an argument, the program stops itself as a sleeping PC stops the game.
+   It reports how many blanks arrive in the first 0.2 seconds after it resumes.
+   Set LONGRUN_SEED to try other frame lengths in a manual run. */
 #include "test.h"
 
 extern "C" unsigned __cdecl alarm(unsigned);
@@ -40,7 +41,7 @@ static double kept_waiting(int thread)
 int main(int count, char **)
 {
 	enum { STOP = 19 };                /* the signal that stops a program (SIGSTOP) */
-	enum { LONGEST = 4 };              /* blanks: twice the pace */
+	enum { MOST_BLANKS_ALLOWED = 4 };              /* blanks: twice the pace */
 	D3DPRESENT_PARAMETERS parameters;
 	void *device = NULL;
 	memset(&parameters, 0, sizeof(parameters));
@@ -65,7 +66,8 @@ int main(int count, char **)
 		printf("blanks in the 0.2 s after the stop: %ld\n", blanks - before);
 		return 0;
 	}
-	/* sixty frames, the longest hand-over in blanks */
+	/* Time sixty calls of D3DDevice_Swap and keep the longest, in blanks (the "hand-over" of the report).
+	   Time spent waiting for a processor is taken off only when a call is over the limit. */
 	char const *text = getenv("LONGRUN_SEED");
 	unsigned seed = text ? (unsigned)atoi(text) : 1;
 	long longest = 0;
@@ -78,10 +80,10 @@ int main(int count, char **)
 		long const before = blanks;
 		D3DDevice_Swap(0);
 		long const took = blanks - before;
-		long const excused = took > LONGEST ? (long)(kept_waiting(gettid()) + kept_waiting(blanks_thread) - waited) : 0;
+		long const excused = took > MOST_BLANKS_ALLOWED ? (long)(kept_waiting(gettid()) + kept_waiting(blanks_thread) - waited) : 0;
 		if (took - excused > longest)
 			longest = took - excused;
 	}
 	printf("60 frames, longest hand-over %ld blanks\n", longest);
-	return longest > LONGEST;
+	return longest > MOST_BLANKS_ALLOWED;
 }

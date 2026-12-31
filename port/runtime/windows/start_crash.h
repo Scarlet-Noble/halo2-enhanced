@@ -41,9 +41,10 @@ struct port_crash
 #define PORT_CRASH_STATUS 3
 #define PORT_ACCESS_VIOLATION 0xc0000005ul
 
-/* whether an access violation is the run of a place that holds no code. The
-   system says so (8) where memory has its no-run mark on; without it, the
-   address is the instruction's own */
+/* Returns true if the access violation looks like an attempt to run
+   memory that holds no code. Windows reports 8 when it blocks execution.
+   Without that protection, we infer the same cause if the address
+   accessed is the address of the faulting instruction. */
 static int port_crash_ran(const struct port_exception *exception)
 {
 	return exception->did == 8 || exception->place == exception->address;
@@ -74,7 +75,7 @@ static __attribute__((noinline)) void port_crash_line(const struct port_crash *c
 		at = port_text(at, port_crash_ran(exception) ? "; running " : exception->did ? "; writing " : "; reading ");
 		at = port_hex(at, exception->place);
 	}
-	/* the callers, most recent first */
+	/* Possible return addresses, nearest the stack pointer first. */
 	at = port_callers(at, stack, stack_limit, stack_upper);
 	*at = 0;
 	port_say(text);
@@ -100,25 +101,28 @@ static __attribute__((noinline)) void port_crash_line(const struct port_crash *c
 	}
 }
 
-/* Let any cut of the log finish before writing the first crash line. */
+/* Wait up to two seconds for a cut of the log to finish before writing the first crash line. */
 static void port_log_crash(const struct port_crash *crash, unsigned long stack_limit, unsigned long stack_upper)
 {
 	port_log_ready();
 	port_crash_line(crash, stack_limit, stack_upper);
 }
 
-/* a stack overflow: the exception's code, and how long the
-   report's thread may take over the line before the places */
+/* A stack overflow adds five seconds to the wait for the report thread
+   because it also writes the first crash line. One wait covers both
+   that line and any list of threads. */
 #define PORT_STACK_OVERFLOW 0xc00000fdul
 #define PORT_OVERFLOW_SECONDS 5
-/* the stack of the report's own thread: the line and the list of threads
-   are written on it */
+/* the stack of the report's own thread, for the first line after a stack
+   overflow and for the list of threads when requested */
 #define PORT_REPORT_STACK 0x40000ul
 
 /* Passes the exception, thread ID and stack bounds to the report thread.
    overflow tells it to write the first line because the faulting thread
    has too little stack space. places tells it to list the threads.
-   It sets said after writing the first line and listed after the list. */
+   The report thread sets said after writing the first line. It sets
+   listed when it finishes trying to list the threads, even if it cannot
+   read the system's thread list. */
 struct port_crash_report
 {
 	const struct port_crash *crash;
@@ -155,18 +159,30 @@ static const struct { unsigned long code; const char *words; } port_crash_words[
 	{0x80000003ul, "a library stopped it at a check of its own"},
 };
 
-/* the file an address lies in: the program's own, a library's (its name
-   without its folder; a letter outside ASCII is a "?") or none. The
-   system's query takes no lock: the crash may have come under any */
+/* Write whose code an address lies in: the program's own, a block that the
+   port wrote while it ran, a library's (its name without its folder; a letter
+   outside ASCII is a "?") or none. Neither query takes a lock: the crash may
+   have come under any */
 static char *port_text_whose(char *at, unsigned long address)
 {
-	/* a UNICODE_STRING with its text behind it */
+	/* Information class 2 returns the name of the mapped file as a
+	   UNICODE_STRING followed by its text. */
 	static struct { unsigned short length, most; unsigned short *text; unsigned short room[600]; } file;
 	enum { PE_HEADER_OFFSET = 0x3c, PE_IMAGE_SIZE_OFFSET = 0x50 };
 	const unsigned char *pe = (const unsigned char *)__ImageBase + *(const unsigned long *)(__ImageBase + PE_HEADER_OFFSET);
 	unsigned long i, first = 0, letters, size = *(const unsigned long *)(pe + PE_IMAGE_SIZE_OFFSET);
+	unsigned int offset = 0;
+	const char *block;
 	if (address - (unsigned long)__ImageBase < size)
 		return port_text(at, "in the program itself");
+	block = port_host_code_memory_name ? port_host_code_memory_name((const void *)address, &offset) : 0;
+	if (block)
+	{
+		at = port_text(at, "in the written code \"");
+		at = port_text(at, block);
+		at = port_text(at, "\" + ");
+		return port_hex(at, offset);
+	}
 	if (NtQueryVirtualMemory((void *)-1, (const void *)address, 2, &file, sizeof(file), 0) < 0 || !file.text)
 		return port_text(at, "in no library");
 	letters = file.length / 2u;
@@ -179,28 +195,27 @@ static char *port_text_whose(char *at, unsigned long address)
 	return at;
 }
 
-/* what makes the one file a player sends to somebody who helps
-   (port/runtime/pc_check.py puts it into the player's folder) */
+/* the command file that makes report.txt, the one file a player sends to
+   somebody who helps (port/runtime/pc_check.py puts the command file into
+   the player's folder) */
 #define PORT_REPORT_FILE "make-report.cmd"
 /* whether that file is beside the program: looked for at the start, since
    the report of a crash asks the system for as little as it can */
 static int port_report_there;
 
-/* Writes up to PORT_REPORT_FRAMES return addresses on a separate line.
-   crash_frames.h follows the faulting thread's stack frames. For a crash
-   in a library, the address of the call back into the program comes first
-   if port_library_caller finds it. With no callers there is no line.
-   REGISTERS belong to the faulting thread. STACK_LIMIT and STACK_UPPER
-   have the same meaning as in port_crash_line. */
+/* Finds the callers of a thread that is held still, or of the one that crashed: puts up to PORT_REPORT_FRAMES return
+   addresses into CALLERS and returns how many. crash_frames.h follows the thread's stack frames. For a thread inside a
+   library, port_library_caller looks for the program's call into that library. If it finds the return address, that one
+   comes first.
+   REGISTERS belong to that thread. STACK_LIMIT is the stack pointer for a thread held still and the lowest committed
+   address for the thread that crashed. STACK_UPPER is the top of the stack, or zero if unknown. */
 #define PORT_REPORT_FRAMES 32
-static void port_crash_frames(const struct port_registers *registers, unsigned long stack_limit,
-	unsigned long stack_upper)
+static int port_thread_callers(const struct port_registers *registers, unsigned long stack_limit,
+	unsigned long stack_upper, uint32_t callers[PORT_REPORT_FRAMES])
 {
 	const struct port_program_code *program = port_program();
 	const uint32_t stack = registers->esp, frame = registers->ebp;
-	char text[64 + PORT_REPORT_FRAMES * 11], *at = port_text(text, "port windows: the frames at the crash:");
-	uint32_t callers[PORT_REPORT_FRAMES];
-	int found = 0, i;
+	int found = 0;
 	port_walked_low = stack_limit;
 	port_walked_high = stack_upper;
 	if (registers->eip < program->start || registers->eip >= program->end)
@@ -208,24 +223,43 @@ static void port_crash_frames(const struct port_registers *registers, unsigned l
 		callers[0] = port_library_caller(program, stack, frame);
 		found = callers[0] != 0;
 	}
-	found += port_crash_callers(program, stack, frame, callers + found, PORT_REPORT_FRAMES - found);
-	for (i = 0; i < found; i++)
+	return found + port_crash_callers(program, stack, frame, callers + found, PORT_REPORT_FRAMES - found);
+}
+
+/* Write COUNT addresses, each after a space. Return the end of the text. */
+static char *port_text_addresses(char *at, const uint32_t *addresses, int count)
+{
+	int i;
+	for (i = 0; i < count; i++)
 	{
 		*at++ = ' ';
-		at = port_hex(at, callers[i]);
+		at = port_hex(at, addresses[i]);
 	}
+	return at;
+}
+
+/* Write the callers of the thread that crashed on a line of their own.
+   Without any caller there is no line. */
+static void port_crash_frames(const struct port_registers *registers, unsigned long stack_limit,
+	unsigned long stack_upper)
+{
+	char text[64 + PORT_REPORT_FRAMES * 11], *at = port_text(text, "port windows: the frames at the crash:");
+	uint32_t callers[PORT_REPORT_FRAMES];
+	const int found = port_thread_callers(registers, stack_limit, stack_upper, callers);
+	at = port_text_addresses(at, callers, found);
 	at = port_text(at, "\n");
 	*at = 0;
 	if (found)
 		port_say(text);
 }
 
-/* The report's last line: what the crash was, in words, once. The threads'
+/* Writes the end of the report, once: the callers' line (port_crash_frames),
+   then the last line, which says in words what the crash was. The threads'
    places come after the crash's own line and are thousands of words, and
    whoever opens the log is told to look at its end; the launcher shows
-   this line to the player (launch_windows.c looks for its first words). It ends with
-   the file to send, where the program's folder has what makes it. STACK_LIMIT
-   and STACK_UPPER as for port_crash_line */
+   the last line to the player (launch_windows.c looks for its first words).
+   That line ends with the file to send, where the program's folder has what
+   makes it. STACK_LIMIT and STACK_UPPER as for port_crash_line */
 static void port_crash_in_words(const struct port_crash *crash, unsigned long stack_limit, unsigned long stack_upper)
 {
 	static volatile long said;
@@ -250,7 +284,7 @@ static void port_crash_in_words(const struct port_crash *crash, unsigned long st
 		at = port_hex(at, exception->place);
 		if (ran && stack >= stack_limit && stack <= stack_upper - 4)
 		{
-			/* the place says nothing; who called it is on top of the stack */
+			/* The top of the stack may hold the caller's return address. */
 			const unsigned long caller = *(const unsigned long *)stack;
 			at = port_text(at, ", called from ");
 			at = port_hex(at, caller);
@@ -274,11 +308,12 @@ static void port_crash_in_words(const struct port_crash *crash, unsigned long st
 	port_say(text);
 }
 
-/* the report's own thread: after a stack overflow the line and the
-   motors, which the faulting thread has no room for; then the threads'
-   places, the motors once more (a thread of the game's may have set them
-   going since) and the end, as the filter ends the program after a crash
-   with no list */
+/* Finishes the crash report and ends the process.
+   After a stack overflow, this thread writes the first line and stops
+   the motors because the faulting thread has too little stack space.
+   If asked to list the threads, it stops the motors after the list too.
+   A game thread may have started them again. It then writes the same
+   final explanation as the filter does when it needs no list. */
 static long __stdcall port_crash_report_thread(void *argument)
 {
 	struct port_crash_report *report = (struct port_crash_report *)argument;
@@ -325,8 +360,8 @@ static void port_wait_for_crash_report(struct port_crash_report *report)
 			port_say("port windows: crash: the stack overflow's own thread did not end the program in time; the "
 				"thread that overflowed ends it\n");
 		else if (__atomic_load_n(&report->listed, __ATOMIC_SEQ_CST))
-			/* the list is whole; the end after it (the streams' last
-			   words) did not come */
+			/* The attempt to list the threads is over. The report thread
+			   has yet to end the process. It may be flushing streams. */
 			port_say("port windows: crash: the report's own thread did not end the program in time; the thread "
 				"that crashed ends it\n");
 		else
@@ -345,6 +380,9 @@ static void port_wait_for_crash_report(struct port_crash_report *report)
 		port_say("port windows: the threads' places: no thread could be started to write them\n");
 }
 
+/* Reports a crash and ends the process. The system calls this filter on the thread that crashed. It never returns.
+   When another thread crashes during the report, it writes its own first line, unless its stack is full, and waits for
+   the first report to end the program. */
 static long __stdcall port_crashed(void *information)
 {
 	/* the faulting thread's stack (the filter runs on that thread): its
@@ -381,7 +419,8 @@ static long __stdcall port_crashed(void *information)
 		port_motors_off();
 	}
 	/* the run's last list of threads: this report's, unless the time
-	   limit's has begun */
+	   limit's has begun. port_places_owner goes from 0 (nobody) to 2 (a
+	   crash's report) */
 	first = 0;
 	report.places = __atomic_compare_exchange_n(&port_places_owner, (long *)&first, 2, 0, __ATOMIC_SEQ_CST,
 		__ATOMIC_SEQ_CST);
@@ -430,8 +469,10 @@ struct port_memory_place
 #define PORT_PAGE_NO_ACCESS 0x01ul
 #define PORT_PAGE_GUARD 0x100ul
 
-/* the calling thread's room: the stack guarantee, and the guard page
-   where the room's place is committed already */
+/* Asks Windows to reserve stack space for handling an overflow on the
+   calling thread. Skip stacks smaller than PORT_STACK_ROOM_LEAST.
+   If the page just above the reserved space is already committed and
+   accessible, mark it as a guard page unless it already is one. */
 void __cdecl port_windows_stack_room(void)
 {
 	struct port_memory_place place;

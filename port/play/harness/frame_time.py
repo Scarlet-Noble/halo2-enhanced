@@ -126,7 +126,8 @@ def note_counts(path):
 
 
 def work_per_frame(notes, start, end=None):
-    """Estimate each changed device counter's increase per frame from the first and last notes in the interval.
+    """Estimate the increase per frame for counters that change between the first and last notes in the interval.
+    Include only counters with a single all-digit value in both notes.
     notes contains (run second, path) pairs. Return None without two readable frame numbers in increasing order."""
     inside = sorted((s, p) for s, p in notes if s >= start and (end is None or s <= end))
     if len(inside) < 2:
@@ -136,4 +137,4 @@ def work_per_frame(notes, start, end=None):
         return None
     return {"from frame": first, "to frame": last, "frames": last - first,
             "counters": [{"name": k, "per frame": round((n - before[k]) / float(last - first), 1)}
-                         for k, n in after.items() if n != before.get(k, n)]}
+                         for k, n in after.items() if k in before and n != before[k]]}

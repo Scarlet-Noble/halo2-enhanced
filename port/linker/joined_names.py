@@ -4,7 +4,6 @@ For references outside a variable's bounds, start with list_past, which uses por
 
 import collections
 import concurrent.futures
-import glob
 import hashlib
 import json
 import re
@@ -13,9 +12,11 @@ import struct
 from pathlib import Path
 
 import inside
+import object_files
 import past
+import source_tree
 
-from .common import APART_FLAG, APART_STATUS, ROOT, find_tool, from_root, plural, run, say
+from .common import APART_FLAG, APART_STATUS, ROOT, find_tool, from_root, plural, run, say, write_table
 from .missing_globals import data_offsets
 from .names import demangle_all
 from .objects import data_symbols
@@ -30,28 +31,37 @@ FIELDS_KEPT_FILE = "places.json"             # in inside_fields' folder: its ans
 def inside_fields(files, compile_cmd, outdir, jobs, reuse=False):
     """Infer a record's console address from its fields. For example, if g_48574c names a field of
     g_frame_storage, subtract the field's offset from 0x48574c to find the record's base.
-    Return (base addresses by record symbol, conflicting address reports, files examined, unread files).
+    Return (base addresses by record symbol, conflicting address reports, files with field names, unread files).
     Clear outdir before compiling small units to find the offsets. Retry a header through the first .cpp file that includes it.
-    With reuse, keep previous results while the inputs match."""
+    With reuse, keep previous results while the inputs match. New results are saved in FIELDS_KEPT_FILE.
+    reuse.WRITTEN notes the files they come from, so that changed_meanwhile deletes them if one changes during the link."""
     kept = outdir / FIELDS_KEPT_FILE
-    asks = [list(compile_cmd), hashlib.sha256(Path(inside.__file__).read_bytes()).hexdigest(), list(files),
-            [made_of(f) for f in files]]
+    scanner = hashlib.sha256(Path(inside.__file__).read_bytes()).hexdigest()
+    files = list(files)
+    fingerprints = [made_of(file) for file in files]
+    cache_inputs = [list(compile_cmd), scanner, files, fingerprints]
     if reuse:
         try:
-            told = json.loads(kept.read_text())
-            if told["asks"] == asks and None not in asks[3]:
-                bases, faults = inside.bases_of([tuple(p) for p in told["places"]])
-                return bases, faults, told["asked"], told["unread"]
+            saved = json.loads(kept.read_text())
+            if saved["asks"] == cache_inputs and None not in fingerprints:
+                bases, faults = inside.bases_of([tuple(p) for p in saved["places"]])
+                return bases, faults, saved["asked"], saved["unread"]
         except (OSError, ValueError, KeyError, TypeError):
             pass                                 # none yet, or not whole: they are asked again
     if outdir.exists():
         shutil.rmtree(outdir)
     outdir.mkdir(parents=True)
     texts = dict((f, (ROOT / f).read_text(errors="replace")) for f in files)
-    asked = [f for f in files if inside.field_names(texts[f])]
+    fields = {}
+    for file, text in texts.items():
+        names = inside.field_names(text)
+        if names:
+            fields[file] = names
+    # Keep the input order and any repeated paths in the report and reuse record.
+    asked = [file for file in files if file in fields]
 
     def ask(f):
-        names, refused, through = inside.field_names(texts[f]), [], f
+        names, refused, through = fields[f], [], f
         made = outdir / (re.sub(r"\W", "_", f) + ".cpp")
         obj = made.with_suffix(".o")
         while True:
@@ -70,7 +80,7 @@ def inside_fields(files, compile_cmd, outdir, jobs, reuse=False):
                 refused = []                    # Retry all fields with the including file's declarations available.
             refused += more
         try:
-            got = inside.field_places(inside.Elf(obj.read_bytes()), names)
+            got = inside.field_places(object_files.Elf(obj.read_bytes()), names)
         except (OSError, ValueError, IndexError, struct.error):
             return f, None
         return f, [(f,) + place for place in got]
@@ -81,7 +91,7 @@ def inside_fields(files, compile_cmd, outdir, jobs, reuse=False):
                 unread.append(f)
             else:
                 places += got
-    kept.write_text(json.dumps({"asks": asks, "places": places, "asked": asked, "unread": unread}))
+    kept.write_text(json.dumps({"asks": cache_inputs, "places": places, "asked": asked, "unread": unread}))
     WRITTEN[str(kept)] = set(f for one in files for f, digest in source_files(one) or ())
     bases, faults = inside.bases_of(places)
     return bases, faults, asked, unread
@@ -96,7 +106,7 @@ def inside_plan(tables, index, whole, known=True, bases=None):
     def load(key):
         if key not in objs:
             try:
-                objs[key] = inside.Elf((ROOT / key).read_bytes())
+                objs[key] = object_files.Elf((ROOT / key).read_bytes())
             except (OSError, ValueError, IndexError, struct.error):
                 objs[key] = None
         return objs[key]
@@ -120,18 +130,17 @@ def inside_plan(tables, index, whole, known=True, bases=None):
 
 def inside_failing(rows):
     """The rows that have to be joined and cannot be."""
-    return [r for r in rows if r.verdict == "cannot be joined"]
+    return [r for r in rows if r.verdict == inside.CANNOT]
 
 
 def write_inside(path, rows, obj_src):
     """Write inside.tsv with failed joins first, followed by joined names, separate names and constants."""
-    order = ("cannot be joined", "joined", "apart", "constant")
-    with open(path, "w") as f:
-        f.write("\t".join(INSIDE_COLUMNS) + "\n")
-        for r in sorted(rows, key=lambda r: (order.index(r.verdict), r.record, r.at)):
-            f.write("\t".join((r.verdict, r.ident, r.name, str(r.size), r.record, "0x%x" % r.at, str(r.record_size),
-                               r.why, ", ".join(obj_src.get(h, h) for h in r.homes) or "no file of this link",
-                               obj_src.get(r.record_home, r.record_home or ""), r.state)) + "\n")
+    order = (inside.CANNOT, inside.JOINED, inside.APART, inside.CONSTANT)
+    ordered = sorted(rows, key=lambda r: (order.index(r.verdict), r.record, r.at))
+    write_table(path, INSIDE_COLUMNS, (
+        (r.verdict, r.ident, r.name, r.size, r.record, "0x%x" % r.at, r.record_size, r.why,
+         ", ".join(obj_src.get(h, h) for h in r.homes) or "no file of this link",
+         obj_src.get(r.record_home, r.record_home or ""), r.state) for r in ordered))
 
 
 def inside_lines(rows, gone):
@@ -170,21 +179,17 @@ def inside_lines(rows, gone):
 def past_places(built, path, jobs):
     """Check the original compiled objects for references outside their variables with port/link/past.py.
     Write past.tsv if any are found. Return (summary lines, out-of-bounds references)."""
+    path.unlink(missing_ok=True)
     files = dict((str(ROOT / r["object"]), r["file"]) for r in built)
-    # Treat C objects as optimised. past.outside checks their initial values and skips references in their code.
+    # Treat C objects as optimized. past.outside checks their initial values and skips references in their code.
     places, total, unread = past.outside(files, jobs, [o for o, f in files.items() if f.endswith(".c")])
-    if path.exists():
-        path.unlink()
     lines = ["places past a variable's end: %s of the %d places the objects name in a variable%s" % (
         "%d (past.tsv)" % len(places) if places else "none", total,
         "; %d objects not read" % len(unread) if unread else "")]
     if places:
         dem = demangle_all(set(p.name for p in places))
-        with open(path, "w") as f:
-            f.write("variable\tmangled\tbytes\tplace\tfile\tsection\n")
-            for p in places:
-                f.write("%s\t%s\t%d\t%d\t%s\t%s\n" % (dem.get(p.name, p.name), p.name, p.size, p.at,
-                                                     files[str(p.object)], p.section))
+        write_table(path, ("variable", "mangled", "bytes", "place", "file", "section"), (
+            (dem.get(p.name, p.name), p.name, p.size, p.at, files[str(p.object)], p.section) for p in places))
         for p in places[:12]:
             lines.append("  PAST A VARIABLE: %s names %s (%d bytes) at %+d (%s)" % (
                 files[str(p.object)], dem.get(p.name, p.name), p.size, p.at, p.section))
@@ -194,7 +199,9 @@ def past_places(built, path, jobs):
 def inside_join(rows, keys, paths, outdir, spell, load=None):
     """Join globals to their records in copies of the object files and return the updated paths in input order.
     Delete outdir even if nothing needs joining. Each key identifies its path in the join plan.
-    spell maps a symbol to its name in the copy."""
+    spell maps a symbol to its name in the copy. load parses the object's bytes.
+    It defaults to object_files.Elf. The Windows link passes object_files.Coff.
+    Raise ValueError if a planned join cannot be applied."""
     if outdir.exists():
         shutil.rmtree(outdir)
     if not inside.to_join(rows):
@@ -205,16 +212,17 @@ def inside_join(rows, keys, paths, outdir, spell, load=None):
         new = outdir / Path(path).name
         new.write_bytes(data)
         return new
-    new = inside.join(rows, dict(zip(keys, paths)), lambda p: Path(p).read_bytes(), write, load or inside.Elf, spell)
+    new = inside.join(rows, dict(zip(keys, paths)), lambda p: Path(p).read_bytes(), write, load or object_files.Elf, spell)
     return [new.get(k, p) for k, p in zip(keys, paths)]
 
 
 def list_past(link):
-    """past.tsv: the places the objects name outside their variables. An optimised build names such places for a loop's sake,
-    so it is not asked."""
+    """Report references outside variables in past.tsv and remove any previous report.
+    Skip the check when --game-opt is set. The compiler can use
+    addresses outside a variable to control a loop."""
     path = link.out / "past.tsv"
-    path.unlink(missing_ok=True)
     if link.args.game_opt:
+        path.unlink(missing_ok=True)
         return
     lines, link.past = past_places(link.everything, path, link.args.jobs)
     link.tell("past", *lines)
@@ -229,8 +237,8 @@ def join_names(link):
         path.unlink(missing_ok=True)
         link.tell("joined", "names inside another object: each left with memory of its own (--no-join)")
         return
-    files = sorted(from_root(h) for h in glob.glob(str(ROOT / "include" / "**" / "*.h"), recursive=True)) + \
-        sorted(r["file"] for r in link.built if r["file"].startswith("src/"))
+    built = set(r["file"] for r in link.built)
+    files = source_tree.headers() + [path for path in source_tree.sources() if path in built]
     bases, elsewhere, asked, unread = inside_fields(files, list(link.compile_cmd) + ["-O0"], link.out / "fields", link.args.jobs,
                                                     link.args.reuse)
     link.joined, link.gone = inside_plan(link.tables, link.index, link.whole_game, True, bases)
@@ -255,7 +263,7 @@ def join_refused(link):
 
 
 def check_joined(link, image):
-    """Check each joined symbol's offset in the linked image. Summarise the joins and record any failures."""
+    """Check each joined symbol's offset in the linked image. Summarize the joins and record any failures."""
     if link.args.no_join:
         return
     link.tell("joined", *inside_lines(link.joined, link.gone))

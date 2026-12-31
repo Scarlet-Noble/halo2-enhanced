@@ -4,6 +4,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+MIN_API = "30"
 PAGE_BYTES = 16 * 1024
 
 
@@ -21,7 +22,7 @@ def check(compiler, path, bundled=None):
     """
     tools = Path(compiler).parent
     nm = tools / "llvm-nm"
-    stubs = tools.parent / "sysroot/usr/lib/aarch64-linux-android/30"
+    stubs = tools.parent / "sysroot/usr/lib/aarch64-linux-android" / MIN_API
     dynamic = subprocess.check_output([tools / "llvm-readelf", "-hlWd", path], text=True)
     if "AArch64" not in dynamic or "TEXTREL" in dynamic:
         sys.exit("%s: expected AArch64 without text relocations" % path.name)
@@ -33,10 +34,11 @@ def check(compiler, path, bundled=None):
     for line in dynamic.splitlines():
         fields = line.split()
         if fields and fields[0] == "LOAD":
-            flags = "".join(fields[6:-1])
-            if int(fields[-1], 0) != PAGE_BYTES or ("W" in flags and "E" in flags):
+            _, _, virtual_address, _, _, memory_size, *permissions, alignment = fields
+            flags = "".join(permissions)
+            if int(alignment, 0) != PAGE_BYTES or ("W" in flags and "E" in flags):
                 sys.exit("%s: bad load segment: %s" % (path.name, line))
-            start, size = int(fields[2], 0), int(fields[5], 0)
+            start, size = int(virtual_address, 0), int(memory_size, 0)
             # Separate load segments can still share part of a 16 KiB page.
             pages = range(start // PAGE_BYTES, (start + size + PAGE_BYTES - 1) // PAGE_BYTES)
             if "W" in flags:
@@ -69,17 +71,21 @@ def check(compiler, path, bundled=None):
              "port_link_time_ready", "port_settings_place", "port_sse_fixup_count"}
     optional = {name for name, kind in imports.items()
                 if path.name == "image.elf" and kind == "w" and name in hooks}
+    # The game's own heap answers malloc and free in the image. It cannot free what these allocate in Bionic's.
+    foreign = {"getline", "getdelim", "asprintf", "vasprintf", "open_memstream"} & set(imports)
+    if path.name == "image.elf" and foreign:
+        sys.exit("%s: memory from Bionic's heap: %s" % (path.name, ", ".join(sorted(foreign))))
     required = sorted(set(imports) - optional)
     missing = sorted(set(required) - available)
     if missing:
-        sys.exit("%s: missing from API 30: %s" % (path.name, ", ".join(missing)))
-    print("%s: %d imports checked against API 30" % (path.name, len(required)))
+        sys.exit("%s: missing from API %s: %s" % (path.name, MIN_API, ", ".join(missing)))
+    print("%s: %d imports checked against API %s" % (path.name, len(required), MIN_API))
     return required
 
 
 def table(compiler, out):
     """Write imports.s and return its path. Each entry pairs a name with its address."""
-    # The system linker resolves the addresses in the outer library or test program.
+    # The system linker resolves the addresses in libgame.so, which carries the game image, or in the test program.
     # This also works with a local dlopen and with static Bionic under QEMU.
     names = check(compiler, out / "image.elf")
     lines = ['.section .data.rel.ro,"aw"', '.balign 8', '.global port_imports', '.hidden port_imports',

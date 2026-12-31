@@ -1,13 +1,14 @@
 """A weapon in each hand: when the unit takes a second one beside the first, and the left hand's trigger.
 
 The game lets go of the left weapon at a blow, and with one in that hand the left trigger fires it and throws no
-grenade (src/player_control_gamepad_input.cpp). So the driver strikes with both hands full only once they are empty."""
+grenade (player_control_gamepad_input.cpp). So the driver strikes with both hands full only once they are empty."""
 from driver import watches
 from driver.geometry import flat
 
 # held down, the button takes the weapon on the floor into the left hand; a short press puts that one down again
 TAKE_LEFT = "press y-button 25t"
 NEAR = 3.0                  # so far the unit goes for a second one
+MAX_WEAPON_AGE_TICKS = 60   # how long a sighting on the ground is good for
 
 
 class BothHands:
@@ -15,7 +16,7 @@ class BothHands:
     about and fit there, as (place, tick of the look)."""
 
     def left_hand(self, tick, reads, makes):
-        """Reads what the left hand holds, and tells of a change."""
+        """Record what the left hand holds. Log when it gains a weapon or becomes empty."""
         s, before = self.s, self.s.get("left")
         s["left"] = makes.get(watches.weapon_held(reads, watches.LEFT))
         if bool(s["left"]) != bool(before):
@@ -40,11 +41,13 @@ class BothHands:
         """A short trip to a weapon for the left hand, or None. None while an enemy is near: it can be one that the unit
         has just run past."""
         s = self.s
-        near = [x for x in s.get("beside", ()) if 0 <= tick - x[1] <= 60 and flat(x[0], pos) <= NEAR and
-                self.can_fetch(x[0], pos)] if self.wants_left(tick) and self.alone(pos) else ()
+        if not self.wants_left(tick) or not self.alone(pos):
+            return None
+        near = [place for place, seen in s.get("beside", ()) if 0 <= tick - seen <= MAX_WEAPON_AGE_TICKS
+                and flat(place, pos) <= NEAR and self.can_fetch(place, pos)]
         if not near:
             return None
-        place, _ = min(near, key=lambda x: flat(x[0], pos))
+        place = min(near, key=lambda p: flat(p, pos))
         s["beside"] = []
         s.setdefault("weapons_tried", []).append((place, tick))
         self.log("t%d a second weapon at %s, %.1f away: into the left hand" % (
@@ -52,8 +55,9 @@ class BothHands:
         return self.new_take(tick, place, left=True)
 
     def with_both_triggers(self, lines):
-        """Lines for the right trigger, and the same for the left one while that hand holds a weapon. Once it holds none,
-        the left one is let go of: the lines that would have done so are taken back by these."""
+        """Return the right trigger commands and copy them to the left trigger while both hands hold weapons.
+        When the left hand loses its weapon, release its trigger once if it was in use.
+        Sending new commands cancels any pending release."""
         if not self.s.get("left"):
             return lines + [(0, "up left-trigger")] * self.s.pop("left_trigger", False)
         self.s["left_trigger"] = True

@@ -9,6 +9,10 @@
 
 /* ---- the system's gamepad library ---- */
 
+/* LoadLibraryExA's flag to look in the system folder only: a file of the same
+   name beside the program is not taken for the library */
+#define PORT_LOAD_FROM_SYSTEM_FOLDER 0x00000800
+
 /* a gamepad's state as the library documents it (16 bytes) */
 struct port_winpad_state
 {
@@ -48,6 +52,7 @@ struct port_joypad_bind
 	signed char half;     /* 1 or -1: that half of the axis alone */
 	unsigned char turned; /* the axis the other way round */
 	unsigned char target; /* its place in port_joy_elements (gamepad_windows_maps.c) */
+	signed char side;     /* the sign before a stick's name: 1 the right or lower side alone, -1 the left or upper one, 0 no sign */
 };
 
 #define PORT_JOYPAD_BINDS 32
@@ -64,15 +69,17 @@ struct port_joypad
 	struct port_joypad_bind bind[PORT_JOYPAD_BINDS];
 };
 
-/* whether there is a map for a model: a line of the player's or a launcher's,
-   or one of the port's own. None for a pad that another program keeps for
-   itself (SDL_GAMECONTROLLER_IGNORE_DEVICES, which a launcher that shows the
-   pad a second time sets) */
+/* Return 1 if the joystick reader has a map for this model. For a model
+   with its own report reader, only a map from the port's player settings
+   counts. Other models can also use a launcher's map or a built-in map.
+   Return 0 if another program keeps the pad for itself. A launcher that
+   shows the pad a second time can set SDL_GAMECONTROLLER_IGNORE_DEVICES
+   for this purpose. */
 int port_joypad_mapped(unsigned long model);
-/* whether a pad of a model that the port could read by its own reports
-   (gamepad_reports.c) is not to be read so: a line in HALO2_PORT_GAMEPAD_MAP
-   or its file says how it is read, or another program keeps it for itself */
-int port_joypad_chosen(unsigned long model);
+/* Return 1 if gamepad_reports.c must skip this model. The player supplied
+   a map through HALO2_PORT_GAMEPAD_MAP or its file, or another program
+   keeps the pad for itself. */
+int port_joypad_skip_reports(unsigned long model);
 /* whether the map of a model is a guess: the port does not know the model, and
    takes the usual order of pads with its buttons and sticks */
 int port_joypad_guessed(unsigned long model);
@@ -85,7 +92,8 @@ int port_joypad_guessed(unsigned long model);
    result of that first lookup. */
 int port_joypad_open(void *library, unsigned id, const unsigned long *models, int count, struct port_joypad *pad,
 	struct port_winpad_state *state);
-/* its state in the gamepad library's form: 0, or -1 when it is gone */
+/* Reads the pad into *state in the gamepad library's format.
+   Returns 0 on success. If the read fails, clears *state and returns -1. */
 int port_joypad_read(const struct port_joypad *pad, struct port_winpad_state *state);
 /* the list of pads is another one than before: the system is told to look
    anew, since the joystick calls keep the pads they found first */

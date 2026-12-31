@@ -6,7 +6,8 @@
 
    It is for a run with nobody at the keyboard whose input must still come the
    keyboard's way: through the map, the taps, the mouse's speed and the window's
-   own port. So the steps are made through the calls that a real key takes
+   port, which is the gamepad port that the keyboard and mouse fill. So the
+   steps are made through the calls that a real key takes
    (window_parts.h), on the presenting thread, each time the window has taken its
    own events. One step a line, # begins a remark:
 
@@ -18,16 +19,21 @@
                                 (right and down positive) until told again
        TIME wheel up|down       a notch of the wheel
        TIME release             every key and button up, the mouse still
-       TIME close               the window closed, as by its title bar
+       TIME close               request a close, as from the title bar
 
    TIME is seconds after the window opened (30, 12.5), or after the step before
    when it starts with a +. With an r after a whole number it counts the game's
    reads of the window's port: 600r comes due after the 600th read,
    and +3r three reads after the step before.
-   HOLD is seconds or reads the same way (press space 4r: down for four reads).
+   HOLD gives the delay before the script releases the key or button.
+   It uses seconds or reads. For example, press space 4r sends the release
+   four reads after the press. The game can keep the button down longer
+   while it waits for an update.
 
    The steps are made in the file's order, each when its time has come and the
-   one before it is made. A tap waits at least two reads after the tap before it.
+   one before it is made. A press waits if 32 presses still await release.
+   A tap waits for at least two before-read callbacks after the previous tap.
+   Checks for the first player's seat count too.
    In a level the game can see a tap held longer.
 
    Start at port_window_script_read to see how the window loads the file.
@@ -69,7 +75,7 @@ struct port_window_step
 	int action, line;
 	int relative; /* the time counts from the step before */
 	struct port_window_when at, hold;
-	struct port_window_input input; /* the key or mouse button; the wheel's direction */
+	struct port_window_input input; /* the key or mouse button; for the wheel, code is 1 up, 2 down */
 	char name[16];                  /* and its name, for the log */
 	double x, y;                    /* the mouse's speed */
 };
@@ -94,8 +100,8 @@ static struct
 	struct port_window_moment made_at;
 	int tapped;
 	unsigned long tap_reads;
-	/* the presses whose end is still to come: each one's step, with that moment
-	   in its time */
+	/* The presses still to be released. Each is a copy of its step, with the
+	   time of the release in at. */
 	struct port_window_step held[PORT_WINDOW_SCRIPT_HELD];
 	int held_count;
 	/* the mouse's speed, and when its motion was last given */
@@ -114,7 +120,8 @@ void port_window_script_counts(struct port_window_script_counts *counts)
 
 /* ---- the file ---- */
 
-/* seconds (12.5) or a whole number of the game's reads (600r) */
+/* Parse a time into *when. Return 1 if the whole word gives seconds
+   (12.5) or a whole number of gamepad reads (600r), otherwise 0. */
 static int port_window_script_when(const char *word, struct port_window_when *when)
 {
 	char *end;
@@ -127,7 +134,9 @@ static int port_window_script_when(const char *word, struct port_window_when *wh
 	return *end == 0;
 }
 
-/* the mouse's speed: a number (strtod takes the words nan and inf too, which are none) */
+/* Parse a mouse speed in pixels per second into *speed. Return 1 if
+   the whole word is a number from -1e9 through 1e9, otherwise 0.
+   The range check also rejects nan and inf, which strtod accepts. */
 static int port_window_script_speed(const char *word, double *speed)
 {
 	char *end;
@@ -135,7 +144,8 @@ static int port_window_script_speed(const char *word, double *speed)
 	return end != word && *end == 0 && *speed >= -1e9 && *speed <= 1e9;
 }
 
-/* the line cut into its words, up to a remark: how many fit in WORDS */
+/* Cut the line into words, up to a remark. Return the number of words,
+   at most PORT_WINDOW_SCRIPT_WORDS. */
 static int port_window_script_words(char *line, char *words[PORT_WINDOW_SCRIPT_WORDS])
 {
 	int count = 0;
@@ -154,7 +164,8 @@ static int port_window_script_words(char *line, char *words[PORT_WINDOW_SCRIPT_W
 	return count;
 }
 
-/* what the words behind the action say: null, or what is wrong with them */
+/* Parse the words after the action into step. Return NULL, or a message
+   that says what is wrong with them. */
 static const char *port_window_script_rest(struct port_window_step *step, char *const *words, int count)
 {
 	if (step->action == PORT_WINDOW_STEP_RELEASE || step->action == PORT_WINDOW_STEP_CLOSE)
@@ -163,7 +174,7 @@ static const char *port_window_script_rest(struct port_window_step *step, char *
 	{
 		if (count != 1 || (strcmp(words[0], "up") != 0 && strcmp(words[0], "down") != 0))
 			return "wheel takes up or down";
-		step->input.code = words[0][0] == 'u' ? 1 : 2;
+		step->input.code = words[0][0] == 'u' ? PORT_WINDOW_WHEEL_UP : PORT_WINDOW_WHEEL_DOWN;
 		return NULL;
 	}
 	if (step->action == PORT_WINDOW_STEP_MOUSE)
@@ -179,8 +190,10 @@ static const char *port_window_script_rest(struct port_window_step *step, char *
 	return count == 1 ? NULL : "too many words";
 }
 
-/* one line of the script: 1 a step, 0 nothing, -1 a line that cannot be read
-   and WHY */
+/* Parse one script line into step. The caller must set step->action to
+   zero and step->hold to the default duration before the call.
+   Return 1 for a step, 0 for a blank line or a comment, and -1 for an
+   invalid line. Set *why to the error message on failure or NULL otherwise. */
 static int port_window_script_line(char *line, struct port_window_step *step, const char **why)
 {
 	char *words[PORT_WINDOW_SCRIPT_WORDS];
@@ -231,7 +244,7 @@ static void port_window_script_lines(int follow)
 		struct port_window_step step = {.hold = {PORT_WINDOW_SCRIPT_HOLD, 0}};
 		const char *why;
 		const long at = ftell(port_window_script.file);
-		int kind, whole;
+		int parsed, whole;
 		if (!port_window_script_next_line(line, sizeof(line), &whole))
 			break;
 		if (follow && !whole)
@@ -240,31 +253,32 @@ static void port_window_script_lines(int follow)
 			break;
 		}
 		step.line = ++port_window_script.lines;
-		kind = port_window_script_line(line, &step, &why);
-		if (kind > 0 && port_window_script.count == PORT_WINDOW_SCRIPT_STEPS)
+		parsed = port_window_script_line(line, &step, &why);
+		if (parsed > 0 && port_window_script.count == PORT_WINDOW_SCRIPT_STEPS)
 		{
-			kind = -1;
+			parsed = -1;
 			why = "the script holds no more steps";
 		}
-		if (kind > 0)
+		if (parsed > 0)
 		{
 			port_window_script.steps[port_window_script.count++] = step;
 			__atomic_add_fetch(&port_window_script_counted.steps, 1, __ATOMIC_RELAXED);
 		}
-		else if (kind < 0)
+		else if (parsed < 0)
 		{
 			__atomic_add_fetch(&port_window_script_counted.refused, 1, __ATOMIC_RELAXED);
 			fprintf(stderr, "port window: key script: line %d left out: %s\n", step.line, why);
 		}
 	}
-	/* (a move forgets that the end was met, so what is written behind it is seen
-	   at the next look) */
+	/* Seek to the current position to clear the end-of-file flag.
+	   The next read can then pick up any lines appended to the script. */
 	fseek(port_window_script.file, ftell(port_window_script.file), SEEK_SET);
 	fflush(stderr);
 }
 
-/* a followed file's new lines. Once every step is made, new ones take their
-   places */
+/* Read the new lines of a followed file, at most once every
+   PORT_WINDOW_SCRIPT_LOOK seconds. Do nothing if no file is followed.
+   Once every step is made, new ones take their places. */
 static void port_window_script_more(double seconds)
 {
 	if (!port_window_script.file || seconds - port_window_script.looked_at < PORT_WINDOW_SCRIPT_LOOK)
@@ -323,18 +337,26 @@ static void port_window_script_press(const struct port_window_step *step, int do
 		port_window_button(step->input.code, down, 1);
 }
 
-static int port_window_script_reached(const struct port_window_when *when, const struct port_window_moment *now)
+/* Read the script clock in the step's units, gamepad reads or seconds. */
+static double port_window_script_clock(const struct port_window_moment *now, int in_reads)
 {
-	return (when->in_reads ? (double)now->reads : now->seconds) >= when->value;
+	return in_reads ? (double)now->reads : now->seconds;
 }
 
-/* Fill the gap with the last press so the caller can check the same slot again. */
+static int port_window_script_reached(const struct port_window_when *when, const struct port_window_moment *now)
+{
+	return port_window_script_clock(now, when->in_reads) >= when->value;
+}
+
+/* Remove held press i. The last press takes its slot, so the caller must
+   check the same slot again. */
 static void port_window_script_remove_held(int i)
 {
 	port_window_script.held[i] = port_window_script.held[--port_window_script.held_count];
 }
 
-/* the presses whose time is over: whether there was one */
+/* Release each held press whose time is over. Return 1 if there was one,
+   otherwise 0. */
 static int port_window_script_let_go(const struct port_window_moment *now)
 {
 	int i = 0, any = 0;
@@ -359,7 +381,7 @@ static int port_window_script_due(const struct port_window_step *step, const str
 {
 	struct port_window_when at = step->at;
 	if (step->relative)
-		at.value += at.in_reads ? (double)port_window_script.made_at.reads : port_window_script.made_at.seconds;
+		at.value += port_window_script_clock(&port_window_script.made_at, at.in_reads);
 	if (!port_window_script_reached(&at, now))
 		return 0;
 	if (step->action == PORT_WINDOW_STEP_TAP) /* Leave at least two reads between taps. The game can hold a tap longer. */
@@ -373,10 +395,10 @@ static void port_window_script_hold(const struct port_window_step *step, const s
 	struct port_window_step *held = &port_window_script.held[port_window_script.held_count++];
 	*held = *step;
 	held->at = step->hold;
-	held->at.value += step->hold.in_reads ? (double)now->reads : now->seconds;
+	held->at.value += port_window_script_clock(now, step->hold.in_reads);
 }
 
-/* a key let go by a step of its own has no end to come */
+/* Drop the pending release of a key or button that an up step lets go. */
 static void port_window_script_unhold(const struct port_window_input *input)
 {
 	int i = 0;
@@ -407,6 +429,8 @@ static void port_window_script_make(const struct port_window_step *step, const s
 		port_window_script_say(step, "up", now);
 		break;
 	case PORT_WINDOW_STEP_TAP:
+		/* Send both events now. The player code can queue the press for a read.
+		   A release step can discard it before that read. */
 		port_window_script_press(step, 1);
 		port_window_script_press(step, 0);
 		port_window_script.tapped = 1;
@@ -420,9 +444,12 @@ static void port_window_script_make(const struct port_window_step *step, const s
 		port_window_script_say(step, what, now);
 		break;
 	case PORT_WINDOW_STEP_WHEEL:
-		port_window_wheel(step->input.code == 1 ? 1 : -1, 1);
-		port_window_script_say(step, step->input.code == 1 ? "the wheel up a notch" : "the wheel down a notch", now);
+	{
+		const int up = step->input.code == PORT_WINDOW_WHEEL_UP;
+		port_window_wheel(up ? 1 : -1, 1);
+		port_window_script_say(step, up ? "the wheel up a notch" : "the wheel down a notch", now);
 		break;
+	}
 	case PORT_WINDOW_STEP_RELEASE:
 		port_window_all_up();
 		port_window_script.held_count = 0;
@@ -436,7 +463,8 @@ static void port_window_script_make(const struct port_window_step *step, const s
 	}
 }
 
-/* the next step, when its time has come: whether it was made */
+/* Make the next step if its time has come. Return 1 if it was made,
+   otherwise 0. */
 static int port_window_script_next(const struct port_window_moment *now)
 {
 	const struct port_window_step *step = &port_window_script.steps[port_window_script.next];

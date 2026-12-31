@@ -1,31 +1,23 @@
-// A checkpoint and a core file on their way back into the game, from a disk that fails: the file stops halfway, or brings
-// something else than what was written.
-// @with src/game_state_cache.cpp
+// Check that the game restores a checkpoint or a core file and retries a checkpoint with the wrong header.
+// If all checkpoint reads are short or have the wrong header, or the full core read fails,
+// the game must send the player to the menu and leave the running game's body intact.
+// After a checkpoint the player also hears why.
+// After a core file only the log says it.
+// @with src/saves/game_state_cache.cpp
 
-#include "../../../src/game_state_memory.cpp"
+#include "../../../src/saves/game_state_memory.cpp"
 #include "../network_limits/limits.h"
 #include "game_state_test.h"
 
 enum { ON_DISK = 0x07070707, HALF = k_game_state_size / 2, READS_BEYOND_TIMEOUT = 1000000000 };
 
-static s_arena_header on_disk;                  /* the header that the file holds */
+static s_saved_state_header on_disk;                  /* the header that the file holds */
 static dword readable;                          /* so many of the file's bytes can be read */
 static long bad_reads;                          /* so many reads bring another header first */
-static long menus, loads, told;
-static s_current_game running;
+static long menus;
 
-s_current_game *g_current_game = &running;
-s_main_globals main_globals;
-
-bool __stdcall version_is_compatible(char const *) { return true; }
-bool __stdcall session_options_are_valid(s_game_options const *) { return true; }
-bool __stdcall session_options_match(s_game_options const *, s_game_options const *) { return true; }
-bool __stdcall structure_change(short, bool) { return true; }
-void game_state_modules_call_before_load(dword) { loads++; }
-void game_state_modules_call_after_load(dword) {}
 void network_session_manager_reset(void) {}
 void __stdcall main_menu_request(long) { menus++; }
-extern "C" void __cdecl port_game_note(char const *) { told++; }
 void file_path_append_name(char *, char const *) {}
 void file_path_string_cut_last_part(char *) {}
 char *__cdecl csprintf_1024(char *buffer, char const *, ...) { return buffer; }
@@ -42,7 +34,7 @@ static dword bytes_from_disk(void *memory, dword size)
 	if (bad_reads > 0)
 	{
 		bad_reads--;
-		((s_arena_header *)memory)->map_identifier++;
+		((s_saved_state_header *)memory)->map_identifier++;
 	}
 	return count;
 }
@@ -63,8 +55,7 @@ static void begin(void)
 {
 	on_disk = *begin_level();
 	readable = k_game_state_size;
-	bad_reads = menus = loads = told = 0;
-	running.is_running = true;
+	bad_reads = menus = 0;
 	main_globals.reset_map = false;
 	g_game_state_globals.has_selected_save = true;
 	g_game_state_globals.saved_headers[0] = on_disk;
@@ -80,7 +71,7 @@ static bool is_loaded(void)
 
 static bool goes_to_the_menu(void)
 {
-	return loads == 0 && menus == 1 && told == 1 && !main_globals.reset_map && body_is_filled_with(IN_THE_GAME);
+	return loads == 0 && menus == 1 && !main_globals.reset_map && body_is_filled_with(IN_THE_GAME);
 }
 
 static void port_test(void)
@@ -103,16 +94,16 @@ static void port_test(void)
 	begin();
 	readable = HALF;
 	game_state_restore_selected_save(0);
-	limit_check(goes_to_the_menu(), "half a checkpoint leads to the menu and leaves the running game whole");
+	limit_check(goes_to_the_menu() && player_told == 1, "half a checkpoint leads to the menu and leaves the running game whole");
 
 	begin();
 	readable = HALF;
 	game_state_restore_from_core_file("core");
-	limit_check(goes_to_the_menu(), "so does half a core file");
+	limit_check(goes_to_the_menu() && reports == 1, "so does half a core file");
 
 	begin();
 	/* Without GAME_BUILD the game retries until the header matches or the test times out. */
 	bad_reads = READS_BEYOND_TIMEOUT;
 	game_state_restore_selected_save(0);
-	limit_check(goes_to_the_menu(), "a checkpoint that no read brings leads to the menu");
+	limit_check(goes_to_the_menu() && player_told == 1, "a checkpoint that no read brings leads to the menu");
 }

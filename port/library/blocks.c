@@ -6,7 +6,7 @@
 #include "format.h"
 #include <string.h>
 
-/* The two records as the game declares them (include/zlib_inflate_streams.h).
+/* The two records as the game declares them (include/base/zlib_inflate_streams.h).
    For every new stream the game sets the tables, the window and the checksum's
    callback, and puts mode back to block_fresh. */
 struct s_block_state {
@@ -29,7 +29,7 @@ struct s_inflate_stream {
 	dword input_left;
 	dword total_input;
 	byte *output;
-	dword output_size;
+	dword output_left;
 	dword total_output;
 	const char *message;
 	void *state;
@@ -48,12 +48,15 @@ typedef char check_stream_size[sizeof(struct s_inflate_stream) == 0x38 ? 1 : -1]
    This one has none: everything lies in the tables' space. */
 enum { block_fresh = 0, block_started = 1 };
 
+/* Size the tables for all fixed codes, including the reserved symbols (see fixed_trees). */
+enum { fixed_literal_codes = 288, fixed_distance_codes = 32, max_code_bits = 15 };
+
 /* Codes of equal width have consecutive values in symbol order.
    count gives the number of codes of each width. symbol lists their symbols
    from shortest code to longest. depth is the longest code's width. */
 struct tree {
-	unsigned short count[16];
-	unsigned short symbol[288];
+	unsigned short count[max_code_bits + 1];
+	unsigned short symbol[fixed_literal_codes];
 	unsigned depth;
 };
 
@@ -69,14 +72,17 @@ struct reader {
 	unsigned history; /* how many bytes of the window are written */
 	unsigned literal_count, distance_count, width_count, index;
 	unsigned length, distance, extra, value;
-	byte widths[288 + 32];
+	byte widths[fixed_literal_codes + fixed_distance_codes];
 	struct tree literals, distances, width_codes;
 };
 
-typedef char check_table_space[sizeof(struct reader) <= 8 * 1440 ? 1 : -1];
+/* zlib_block_decoder_create in zlib_inflate_streams.cpp allocates this table. */
+enum { inflate_table_entry_size = 8, inflate_table_capacity = 1440 };
+typedef char check_table_space[sizeof(struct reader) <= inflate_table_entry_size * inflate_table_capacity ? 1 : -1];
 
-/* Fills the bit buffer with just enough bytes for the current field.
-   What follows the last block is the game's to read. */
+/* Reads input until the bit buffer holds width bits. Returns 1, or 0 if the
+   input runs out first. It takes just enough bytes for the current field,
+   because what follows the last block is the game's to read. */
 static int fill_bits(struct s_block_state *block, struct s_inflate_stream *stream, unsigned width)
 {
 	while (block->bit_count < width) {
@@ -102,7 +108,7 @@ static unsigned take_bits(struct s_block_state *block, unsigned width)
    With allow_single, an empty tree or a single one-bit code also passes. */
 static int make_tree(struct tree *tree, const byte *width, unsigned count, int allow_single)
 {
-	unsigned next[16] = {0};
+	unsigned next[max_code_bits + 1] = {0};
 	int unused = 1;
 	memset(tree->count, 0, sizeof(tree->count));
 	tree->depth = 0;
@@ -147,35 +153,49 @@ static int read_symbol(struct s_block_state *block, struct s_inflate_stream *str
 	return invalid_code;
 }
 
-/* The widths that RFC 1951 (3.2.6) gives a block with fixed codes. */
+/* Builds the trees of a block with fixed codes from the widths in RFC 1951
+   (3.2.6). There are 288 codes for literals and lengths and 32 for distances.
+   The last two of each have no meaning, and read_codes rejects them. */
 static void fixed_trees(struct reader *reader)
 {
 	memset(reader->widths, 8, 144);
 	memset(reader->widths + 144, 9, 112);
 	memset(reader->widths + 256, 7, 24);
 	memset(reader->widths + 280, 8, 8);
-	make_tree(&reader->literals, reader->widths, 288, 0);
-	memset(reader->widths, 5, 32);
-	make_tree(&reader->distances, reader->widths, 32, 0);
+	make_tree(&reader->literals, reader->widths, fixed_literal_codes, 0);
+	memset(reader->widths, 5, fixed_distance_codes);
+	make_tree(&reader->distances, reader->widths, fixed_distance_codes, 0);
+}
+
+/* Account for bytes just written to the output and window, at most up to the window's end. */
+static inline void advance_output(struct s_block_state *block, struct s_inflate_stream *stream,
+	struct reader *reader, unsigned count)
+{
+	unsigned window = block->window_end - block->window;
+	stream->output += count;
+	stream->output_left -= count;
+	stream->total_output += count;
+	block->write += count;
+	if (block->write == block->window_end)
+		block->write = block->window;
+	block->read = block->write;
+	reader->history += count;
+	if (reader->history > window)
+		reader->history = window;
 }
 
 /* One byte, to the output and to the window. */
 static void emit(struct s_block_state *block, struct s_inflate_stream *stream,
 	struct reader *reader, byte value)
 {
-	*stream->output++ = value;
-	--stream->output_size;
-	++stream->total_output;
-	*block->write++ = value;
-	if (block->write == block->window_end)
-		block->write = block->window;
-	block->read = block->write;
-	if (reader->history < (unsigned)(block->window_end - block->window))
-		++reader->history;
+	*stream->output = value;
+	*block->write = value;
+	advance_output(block, stream, reader, 1);
 }
 
-/* Discard any padding bits after the last block. Between blocks, keep
-   the remaining bits for the next header. */
+/* Sets the step that follows a block: the next block's header, or done after
+   the last block. Discard any padding bits after the last block. Between
+   blocks, keep the remaining bits for the next header. */
 static void end_block(struct reader *reader, struct s_block_state *block)
 {
 	reader->step = block->last ? done : header;
@@ -204,17 +224,16 @@ static int read_stored(struct reader *reader, struct s_block_state *block, struc
 		reader->step = stored_bytes;
 	}
 	while (reader->length) {
-		if (!stream->input_left || !stream->output_size)
+		if (!stream->input_left || !stream->output_left)
 			return 0;
 		/* as far as the input, the output and the window's end allow */
-		unsigned window = block->window_end - block->window;
 		unsigned count = block->window_end - block->write;
 		if (count > reader->length)
 			count = reader->length;
 		if (count > stream->input_left)
 			count = stream->input_left;
-		if (count > stream->output_size)
-			count = stream->output_size;
+		if (count > stream->output_left)
+			count = stream->output_left;
 		/* byte by byte, as the input and the output may overlap */
 		const byte *from = stream->input;
 		byte *to = stream->output, *history = block->write;
@@ -226,14 +245,7 @@ static int read_stored(struct reader *reader, struct s_block_state *block, struc
 		stream->input += count;
 		stream->input_left -= count;
 		stream->total_input += count;
-		stream->output += count;
-		stream->output_size -= count;
-		stream->total_output += count;
-		block->write += count;
-		if (block->write == block->window_end)
-			block->write = block->window;
-		block->read = block->write;
-		reader->history += count < window - reader->history ? count : window - reader->history;
+		advance_output(block, stream, reader, count);
 		reader->length -= count;
 	}
 	end_block(reader, block);
@@ -330,7 +342,7 @@ static int read_codes(struct reader *reader, struct s_block_state *block, struct
 			}
 			break;
 		case literal_byte:
-			if (!stream->output_size)
+			if (!stream->output_left)
 				return 0;
 			emit(block, stream, reader, (byte)reader->value);
 			reader->step = next_symbol;
@@ -362,7 +374,7 @@ static int read_codes(struct reader *reader, struct s_block_state *block, struct
 		case copy_match:
 			/* A match longer than its distance copies bytes that it has just written. */
 			while (reader->length) {
-				if (!stream->output_size)
+				if (!stream->output_left)
 					return 0;
 				unsigned write_offset = block->write - block->window;
 				const byte *source = block->write;
@@ -385,6 +397,7 @@ static int read_codes(struct reader *reader, struct s_block_state *block, struct
    out, or invalid_block. */
 static int read_blocks(struct reader *reader, struct s_block_state *block, struct s_inflate_stream *stream)
 {
+	enum { block_type_stored = 0, block_type_fixed = 1, block_type_dynamic = 2 };
 	for (;;) {
 		int result;
 		switch (reader->step) {
@@ -393,15 +406,15 @@ static int read_blocks(struct reader *reader, struct s_block_state *block, struc
 				return 0;
 			block->last = take_bits(block, 1);
 			switch (take_bits(block, 2)) {
-			case 0:
+			case block_type_stored:
 				take_bits(block, block->bit_count % 8); /* the length begins with a new byte */
 				reader->step = stored_length;
 				break;
-			case 1:
+			case block_type_fixed:
 				fixed_trees(reader);
 				reader->step = next_symbol;
 				break;
-			case 2:
+			case block_type_dynamic:
 				reader->step = dynamic_counts;
 				break;
 			default:
@@ -438,6 +451,8 @@ static int read_blocks(struct reader *reader, struct s_block_state *block, struc
 }
 
 /* Decode until the last block, an error, or a pause for input or output space.
+   Return stream_end after the last block, invalid_block for damaged data and
+   invalid_stream if the tables, the window or a needed buffer is missing.
    On a pause, return 0 if any bytes were read or written, otherwise result.
    The caller supplies result to account for work it did before this call. */
 long __stdcall zlib_block_decoder_run(struct s_block_state *, struct s_inflate_stream *, long)
@@ -445,7 +460,7 @@ long __stdcall zlib_block_decoder_run(struct s_block_state *, struct s_inflate_s
 long __stdcall zlib_block_decoder_run(struct s_block_state *block, struct s_inflate_stream *stream, long result)
 {
 	if (!block || !stream || !block->tables || !block->window || block->window_end <= block->window ||
-		(!stream->output && stream->output_size) || (!stream->input && stream->input_left))
+		(!stream->output && stream->output_left) || (!stream->input && stream->input_left))
 		return invalid_stream;
 	struct reader *reader = block->tables;
 	if (block->mode == block_fresh) {
@@ -454,16 +469,16 @@ long __stdcall zlib_block_decoder_run(struct s_block_state *block, struct s_infl
 		reader->step = header;
 	}
 	byte *start = stream->output;
-	dword room = stream->output_size, available = stream->input_left;
+	dword room = stream->output_left, available = stream->input_left;
 	int status = read_blocks(reader, block, stream);
-	if (room != stream->output_size && block->checksum_function)
+	if (room != stream->output_left && block->checksum_function)
 		stream->checksum = block->checksum =
-			block->checksum_function(block->checksum, start, room - stream->output_size);
+			block->checksum_function(block->checksum, start, room - stream->output_left);
 	if (status == invalid_block) {
 		stream->message = "invalid compressed block";
 		reader->step = bad;
 	}
-	if (!status && available == stream->input_left && room == stream->output_size)
+	if (!status && available == stream->input_left && room == stream->output_left)
 		return result;
 	return status;
 }

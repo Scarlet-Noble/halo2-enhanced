@@ -2,16 +2,22 @@
    or a server. The three libraries share this code: outputs_test_alsa.c,
    outputs_test_pulse.c and, for Windows, outputs_test_wave.c.
 
-   Start with setup, which reads the settings and resets the playback clock.
-   Each write calls take to set the time when the last frame finishes.
-   ahead uses that time and the PC's clock to count the frames still to play.
+   Start with setup, which runs each time the output opens. It reads the
+   settings for the recording, the pace, failed writes and the held write, and
+   resets the playback clock. SOUND_STAND_IN_LOSE is read once for each load of
+   the library. The other settings are read by the calls that use them.
+   Each write that schedules playback calls take to set the time when the
+   last frame finishes. A stuck Windows device accepts blocks without
+   scheduling them. ahead uses the finish time and the PC's clock to count
+   the frames still to play.
 
    The settings come from the environment.
 
    SOUND_STAND_IN_RECORD=FILE   the frames taken go there as raw 16-bit words,
        the calls to FILE.calls, one a line, and the steps of the question for
        the speakers to FILE.speakers. A write that comes after the device has
-       played everything is a line too: "underrun" (the kernel library's) or
+       played everything is a line too. On Windows a pause can log the gap
+       before the write. The line says "underrun" (the kernel library's) or
        "dry", with how long the device had nothing, the frames it took before,
        how long since the write before, and the most it held in hand after any
        of the last ten writes. All times are in microseconds.
@@ -22,7 +28,8 @@
    SOUND_STAND_IN_DELAY_MS=N    it says that each sound is heard N ms after it
        has played it, as a wireless headset's is
    SOUND_STAND_IN_SLOW=N        plays N times slower
-   SOUND_STAND_IN_PPM=N         plays N parts in a million fast, below 0 slow
+   SOUND_STAND_IN_PPM=N         plays N parts per million faster. Negative values
+       slow playback. Values outside -99999 through 99999 count as zero.
    SOUND_STAND_IN_REFUSE=alsa, pulse or wave refuses the device; six (alsa and
        wave) only a format of more than two channels
    SOUND_STAND_IN_FAIL_AFTER=N  every write after the first N fails; 0: none;
@@ -31,8 +38,11 @@
    SOUND_STAND_IN_STALL=WHAT:MS a call takes so much longer: the device's open
        (open), and in the Linux libraries the question for the speakers (ask)
        or the last sound's wait (drain); several with commas between
-   SOUND_STAND_IN_LOSE=N:MS:HOW after N writes to the first device it is gone,
-       and none opens for MS milliseconds. HOW is
+   SOUND_STAND_IN_LOSE=N:MS:HOW simulates one device loss lasting MS milliseconds.
+       The write, stuck and shape modes trigger the loss on the write after
+       the first N. The other modes start with the device unavailable.
+       During the loss, attempts to open the device fail except in the
+       shape and halfway modes. HOW selects the behavior.
          write    the next write fails, as on a card that was pulled out;
          stuck    (wave) writes are taken and nothing plays any more. Reset,
                   unprepare and close fail. The device writes a pattern into
@@ -43,17 +53,20 @@
          absent   there is none from the start;
          taken    (wave) the same, with the answer for a device of another program's;
          halfway  (wave) the same, but it opens and then refuses to be held still
-   SOUND_STAND_IN_LOST          20 digits: until when there is no device. The
-       Linux outputs let their library go with the device, and this file's
-       memory with it, so the time is kept here
+   SOUND_STAND_IN_LOST          20 digits, all 0 from the test: until when there
+       is no device, in microseconds on the monotonic clock. The stand-in writes
+       over these digits in the environment itself. The Linux outputs let their
+       library go with the device, and this file's memory with it, so the time
+       is kept here
    SOUND_STAND_IN_SPEAKERS      what the host says of its speakers. The server:
        its sink's channel map ("1,2,3,7,5,6"), fail to refuse the connection,
        never to give no answer. The kernel library: the device's fewest and
        most channels and the maps it offers ("2-8/3,4/3,4,5,6,7,8"), or fail.
        Windows: the mix format's channels and its hexadecimal mask ("6:3f"),
        none for no default device, or fail. Unset, a stereo host.
-       FILE.speakers always appends each step separately so the log survives
-       a library unload between the query and playback. */
+       FILE.speakers gets the steps only when this is set. Each step is
+       appended by itself, with or without SOUND_STAND_IN_APPEND, so the log
+       survives a library unload between the query and playback. */
 #ifndef PORT_SOUND_OUTPUTS_TEST_HOST_H
 #define PORT_SOUND_OUTPUTS_TEST_HOST_H
 
@@ -69,7 +82,7 @@
 #include <time.h>
 #include "../runtime/monotonic.h"
 
-enum { rate = 48000 };
+enum { rate = 48000, max_speaker_positions = 8 };
 /* A frame's bytes, from the device's open: the stereo pair's 4 unless it
    asks for six channels. */
 static unsigned frame_bytes = 4;
@@ -77,9 +90,9 @@ static unsigned frame_bytes = 4;
 static FILE *frames_file, *calls_file;
 static unsigned slow;
 /* SOUND_STAND_IN_PPM, and the part of a microsecond carried from one
-   write's time to the next: without it short blocks would make the device
-   up to 20 parts in a million fast. Even at zero PPM, rounding down each
-   wave block makes the clock follower repeat frames in long runs. */
+   write's time to the next. Rounding down each write can make the device
+   run fast. At zero PPM a full 480-frame block takes exactly 10,000
+   microseconds at normal speed. */
 static long ppm;
 static double carry_us;
 /* The frames given a time to play and those times added up, listed at the
@@ -103,7 +116,7 @@ static unsigned long in_hand[in_hand_writes];
 static unsigned in_hand_next;
 /* Listed at the close ("least"): the least left to play at an unpaused
    write after the first second of sound, in microseconds (how near it was
-   to running dry), and the smallest write before the last over the whole run. */
+   to running dry), and the smallest write before the last since this device opened. */
 static unsigned long least_left;
 static unsigned least_written, last_written;
 /* SOUND_STAND_IN_HOLD: the write after hold_after is held hold_ms. */
@@ -169,7 +182,8 @@ static void setup(void)
     }
 }
 
-/* One sleep: under Wine a millisecond's sleep lasts up to a few. */
+/* Sleeps MS milliseconds in one call. Under Wine a sleep of one millisecond
+   can last a few, so many short ones would take too long. */
 static void sleep_ms(unsigned long ms)
 {
     const struct timespec pause = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000};
@@ -187,7 +201,8 @@ static void held_up(void)
     }
 }
 
-/* SOUND_STAND_IN_STALL: each call named there takes its time. */
+/* Sleeps for the specified number of milliseconds for each entry in
+   SOUND_STAND_IN_STALL whose name matches WHAT. */
 static void stall(const char *what)
 {
     size_t length = strlen(what);
@@ -211,8 +226,9 @@ static const char *speakers_setting(void)
     return setting && *setting ? setting : NULL;
 }
 
-/* One step of the speaker question, listed when the setting is given. */
-static void asked(const char *text)
+/* Appends TEXT, one step of the speaker query, to FILE.speakers. Does nothing
+   unless SOUND_STAND_IN_SPEAKERS and SOUND_STAND_IN_RECORD are set. */
+static void log_speaker_step(const char *text)
 {
     const char *record = getenv("SOUND_STAND_IN_RECORD");
     char name[1024];
@@ -226,11 +242,11 @@ static void asked(const char *text)
     }
 }
 
-/* A comma list of up to 8 numbers; how many were read. */
+/* Reads up to max_speaker_positions comma-separated positions into OUT and returns the count. */
 static inline unsigned numbers(const char *text, unsigned *out)
 {
     unsigned count = 0;
-    while (text && *text && count < 8) {
+    while (text && *text && count < max_speaker_positions) {
         char *end;
         out[count++] = (unsigned)strtoul(text, &end, 10);
         if (end == text)
@@ -265,41 +281,48 @@ static void finish(const char *what)
     frames_file = calls_file = NULL;
 }
 
-/* SOUND_STAND_IN_LOSE (above): what is lost and how, whether it has been,
-   until when the device is lost. */
+/* These settings simulate one device loss per run (SOUND_STAND_IN_LOSE above).
+   gone says the device is lost. gone_until gives its return time in
+   microseconds. It stays set after recovery so lost_now cannot trigger
+   another loss. */
 enum { lose_none, lose_write, lose_stuck, lose_absent };
 enum { deadline_digits = 20 };
 static int lose_how, lose_read, lose_taken, lose_halfway, lose_shape, gone, stuck;
 static unsigned long lose_after, lose_ms, lose_writes;
 static uint64_t gone_until;
 
-static char *lost_place(void)
+static char *saved_deadline_text(void)
 {
     char *place = getenv("SOUND_STAND_IN_LOST");
     return place && strlen(place) == deadline_digits ? place : NULL;
 }
 
-/* until when the device is lost, as an earlier load of this library kept it;
-   0 for none (the Windows build's headers have no call for 64 bits) */
+/* Returns the time until which the device is lost, as an earlier load of this
+   library saved it in SOUND_STAND_IN_LOST, or 0 if none is saved. It reads the
+   digits by hand because the Windows build's headers have no call that reads
+   a 64-bit number. */
 static uint64_t lost_before(void)
 {
-    const char *place = lost_place();
+    const char *place = saved_deadline_text();
     uint64_t time = 0;
     while (place && *place >= '0' && *place <= '9')
         time = time * 10 + (uint64_t)(*place++ - '0');
     return time;
 }
 
-/* Save the device's return time so a reload can resume the same wait. */
+/* Sets the device's return time to lose_ms from now. Also writes it over the
+   digits of SOUND_STAND_IN_LOST in the environment, if they are there, so a
+   reload can resume the same wait. */
 static void save_loss_deadline(void)
 {
     gone_until = port_monotonic_us() + (uint64_t)lose_ms * 1000;
-    char *place = lost_place();
+    char *place = saved_deadline_text();
     if (place)
         snprintf(place, deadline_digits + 1, "%0*llu", deadline_digits, (unsigned long long)gone_until);
 }
 
-static void lose_setting(void)
+/* Read the loss settings once per library load and resume any wait saved by the previous load. */
+static void read_loss_setting(void)
 {
     const char *setting = getenv("SOUND_STAND_IN_LOSE");
     char *end;
@@ -315,10 +338,16 @@ static void lose_setting(void)
     lose_ms = *end == ':' ? strtoul(end + 1, &end, 10) : 0;
     if (*end != ':')
         return;
-    lose_taken = !strcmp(end + 1, "taken");
-    lose_halfway = !strcmp(end + 1, "halfway");
-    lose_shape = !strcmp(end + 1, "shape");
-    lose_how = !strcmp(end + 1, "write") || lose_shape ? lose_write : !strcmp(end + 1, "stuck") ? lose_stuck : lose_absent;
+    const char *how = end + 1;
+    lose_taken = !strcmp(how, "taken");
+    lose_halfway = !strcmp(how, "halfway");
+    lose_shape = !strcmp(how, "shape");
+    if (!strcmp(how, "write") || lose_shape)
+        lose_how = lose_write;
+    else if (!strcmp(how, "stuck"))
+        lose_how = lose_stuck;
+    else
+        lose_how = lose_absent;
     if (lose_how == lose_absent && !gone) {
         gone = 1;
         save_loss_deadline();
@@ -344,13 +373,15 @@ static int lost_now(void)
 /* Returns whether the simulated device is still lost. */
 static int still_gone(void)
 {
-    lose_setting();
+    read_loss_setting();
     if (gone && port_monotonic_us() >= gone_until)
         gone = stuck = 0;
     return gone;
 }
 
-/* The frames the device holds that have not played yet. */
+/* Estimates how many frames remain if playback continues at the device's
+   pace. Counts at most one minute of playback. Uses the current time
+   even when the device is paused. */
 static unsigned long ahead(void)
 {
     uint64_t now = port_monotonic_us();
@@ -381,8 +412,18 @@ static unsigned long play_us(unsigned long frames)
     return whole;
 }
 
-/* A device that was given frames and has played them all has run dry:
-   listed as what, how long ago (us) and after how many frames. */
+/* Caps logged durations at the same value on 32-bit and 64-bit hosts. */
+static unsigned long logged_us(uint64_t duration)
+{
+    const unsigned long max_logged_us = 4000000000ul;
+    return duration > max_logged_us ? max_logged_us : (unsigned long)duration;
+}
+
+/* Returns 1 and logs WHAT if playback has started, the device is running
+   and the last frame's finish time has passed. Returns 0 otherwise.
+   The log gives the time without sound, the number of frames taken,
+   the time since the last write and the most playback time left after
+   any of the last ten writes. Times are in microseconds. */
 static int ran_dry(const char *what)
 {
     uint64_t now = port_monotonic_us();
@@ -393,15 +434,16 @@ static int ran_dry(const char *what)
     unsigned long most = 0;
     for (unsigned i = 0; i < in_hand_writes; ++i)
         most = in_hand[i] > most ? in_hand[i] : most;
-    snprintf(line, sizeof(line), "%s %lu %lu %lu %lu", what, dry > 4000000000u ? 4000000000ul : (unsigned long)dry,
-             taken, gap > 4000000000u ? 4000000000ul : (unsigned long)gap, most);
+    snprintf(line, sizeof(line), "%s %lu %lu %lu %lu", what, logged_us(dry), taken, logged_us(gap), most);
     note(line);
     return 1;
 }
 
-/* Frames play after the ones already taken; a device that waits for room
-   takes them when they fit in its buffer (or it is empty), sleeping until
-   then. In a minute of steady playback this costs the output thread about
+/* Schedules the frames after those already taken and records them if
+   DATA is nonnull and the recording file is open.
+   With ROOM zero it takes the frames at once. Otherwise it sleeps until
+   the frames fit in the buffer or the buffer is empty.
+   In a minute of steady playback this costs the output thread about
    100 wakeups per second, compared with 750 when it polls every millisecond. */
 static void take(const void *data, unsigned frames, unsigned long room)
 {
@@ -420,7 +462,7 @@ static void take(const void *data, unsigned frames, unsigned long room)
     taken += frames;
     /* a paused device holds all it took; a playing one what is still to play */
     uint64_t held_us = play_end - now;
-    in_hand[in_hand_next] = held_us > 4000000000u ? 4000000000ul : (unsigned long)held_us;
+    in_hand[in_hand_next] = logged_us(held_us);
     in_hand_next = (in_hand_next + 1) % in_hand_writes;
     last_write = paused ? port_monotonic_us() : now;
     if (frames_file && data)

@@ -10,18 +10,21 @@
    levels allowed. Both comparisons use the direct reads as the reference.
 
    Each draw is a random stage: compressed blocks of the three kinds, 32-bit
-   texels, a palette's indices, greys or pairs in the swizzled order, or 32-bit
-   texels in rows, of any size and number of levels, flat or a cube map, under
-   any address mode, with point or linear filtering, on random bytes; some of
+   texels, a palette's indices, grays or pairs in the swizzled order, or 32-bit
+   texels in rows, flat or a cube map. Linear textures are at most 200 by 120
+   with one level. Other textures have power-of-two sides up to 256 and one
+   to eight levels. Signed pairs exclude border addressing. The test uses
+   point or linear filtering on random bytes. Some of
    the bytes are written over between draws, so blocks a tile kept change under
    it. Two draws in three try the last draw's place, so its levels are kept
-   worked out; what is told of the bytes written over is what the rasteriser
+   worked out; what is told of the bytes written over is what the rasterizer
    tells: that memory's own change, a change anywhere, or, before some draw
    writes it, that draws write it. Its spans walk along rows near each other,
    as a triangle's do (some jump anywhere, some coordinates are NaN or far
    away), and each goes three ways, in three bands of their own: all four parts
    and the counts must be the same bits. How many spans went the shorter way is
-   counted too, by kind, and how many could try it on cube maps. After each
+   counted too, by kind, and how many cube map spans have a flat reader
+   available, even when the lanes select different faces. After each
    draw apart from cube maps the kept levels' bytes are compared with the
    memory. First come the kinds of notice in a fixed order (test_notices) and
    the marks of notices of some memory alone, in lists of several lengths with
@@ -60,8 +63,8 @@
 #include "test_random.h"
 #include "test_target.h"
 
-enum { TEST_ADDRESS_MIRROR = 2 };
-
+/* the bytes kept for a cube map's face: room for 256 by 256 words and the
+   smaller levels, which take a third more */
 #define TEST_FACE (3u << 17)
 #define TEST_BYTES (6 * TEST_FACE + 64)
 
@@ -85,7 +88,9 @@ static void test_fill(size_t from, size_t past)
 static struct port_sampler test_held[TEST_HELD];
 static unsigned test_place;   /* the last draw's; often the next one's too, written over between them */
 
-/* the texture's levels read from the memory alone (KEPT 0), or as a draw's */
+/* Set how the texture's levels are read. With KEPT 0 they are read from the
+   memory alone. Else the choice is open again, as when a draw begins, and a
+   reader can ask the cache. */
 static void test_kept(struct port_plan_texture *t, int kept)
 {
 	unsigned face, level;
@@ -97,7 +102,14 @@ static void test_kept(struct port_plan_texture *t, int kept)
 	}
 }
 
-/* some bytes written over, as the game or a draw writes them */
+/* Write over some bytes, as the game or a draw does, and tell the cache.
+   WAY is what the cache is told:
+     0      before the write, that a draw writes this memory (the first eight
+            places alone, else 3)
+     1      a change anywhere
+     2      a change anywhere, with every draw done
+     3 to 7 a change of just these bytes
+   Now and then a palette entry changes too, and WAY becomes 1. */
 static void test_write(void)
 {
 	/* (at a texture's first bytes, or anywhere) */
@@ -142,7 +154,10 @@ static inline __attribute__((always_inline)) void test_random_filters(struct por
 	s->mip_filter = s->mip_reads ? D3DTEXF_POINT + test_next(2) : D3DTEXF_NONE;
 }
 
-/* a stage of any kind; its levels one after another in each face */
+/* Make a stage of any kind, or take the texture held at its place, and give
+   it address modes and filters. A texture's levels lie one after another in
+   each face. WHICH picks from KINDS: the first five are compressed blocks,
+   the last two lie in rows, and the rest are swizzled. */
 static void test_stage(void)
 {
 	static int const kinds[] = { PORT_TEXEL_DXT1, PORT_TEXEL_DXT3, PORT_TEXEL_DXT5, PORT_TEXEL_DXT1, PORT_TEXEL_DXT5,
@@ -187,13 +202,16 @@ way:
 	s->address_w = D3DTADDRESS_WRAP;
 	s->border = test_next(0x10000) * 0x10001u;
 	test_random_filters(s);
-	test_pixel.texture_modes[0] = s->cube ? 3 : 1;
+	test_pixel.texture_modes[0] = s->cube ? PORT_MODE_CUBE : PORT_MODE_FLAT;
 }
 
 /* Check which cached levels a reported memory change marks. A level
    should be marked if the range touches any byte of the level or its
    palette. The test uses made-up addresses and never reads their memory.
    Many ranges start or end close to a level's boundaries.
+   Every level's checked is set to 7 before a change is reported. The
+   report marks a level by setting checked to 0, so a 7 that stays is a
+   level left alone.
    Clear the table of cached levels before returning. Return the number
    of incorrect marks plus one if fewer than 2000 overlaps occur. */
 static unsigned long test_marks(void)
@@ -244,9 +262,12 @@ static unsigned long test_marks(void)
 	return wrong + (marked < 2000);
 }
 
-/* each way the memory under a kept level changes, once in a fixed order: a
-   palette's texture read until it is kept, then told of and written over;
-   the next read must have the new bytes. The ways that went wrong */
+/* Check six ways to report a change to a cached texture or its palette.
+   Return the number of cases that fail. Each case reads the texture
+   until the cache holds it, reports a change and writes new bytes.
+   If a draw writes the texture, the next lookup must return port_kept_none
+   so the reader uses memory directly. In the other cases the cached
+   texels must reflect the new bytes. */
 static unsigned long test_notices(void)
 {
 	static BYTE __attribute__((aligned(16))) bytes[6][64 * 64];
@@ -326,18 +347,23 @@ static int test_cached_texel_matches(struct port_sampler const *s)
 	return kept && kept->texels && memcmp(kept->texels, s->bits, 4) == 0;
 }
 
-/* a level that draws keep reading while the time stands still, as a loading
-   screen's: it is worked out once four reads some way apart have counted, and
-   not by reads that follow each other at once; it still follows a write told
-   of; and memory draws wrote is a texture's again when none has for long. The
-   ways that went wrong */
+/* Check that the cache can recognize repeated reads of a level while
+   port_kept_epoch stays fixed, as on a loading screen. Return the number
+   of failed checks, including any change to port_kept_epoch.
+
+   Each draw advances port_kept_beats. The cache builds a level after
+   four reads spaced at least PORT_KEPT_APART beats apart. Reads on
+   consecutive draws must not suffice. A reported change must update
+   the cached texels. A draw that writes the memory must prevent caching
+   until the write is old enough. Check this again after the beat counter
+   advances by more than half its range. */
 static unsigned long test_beats(void)
 {
 	static BYTE __attribute__((aligned(16))) bytes[64 * 64 * 4];
 	struct port_sampler s;
 	struct port_plan_level l;
 	struct port_kept_level const *k = port_kept_none;
-	unsigned long wrong = 0, now = port_kept_now;
+	unsigned long wrong = 0, now = port_kept_epoch;
 	unsigned i, beat;
 	memset(&s, 0, sizeof(s));
 	s.on = s.swizzled = 1;
@@ -389,12 +415,14 @@ static unsigned long test_beats(void)
 	}
 	port_kept_beats += ~0ul / 4 * 3;
 	wrong += !test_cached_texel_matches(&s);
-	return wrong + (now != port_kept_now);
+	return wrong + (now != port_kept_epoch);
 }
 
-/* a volume in the first stage: every format of a texel a byte, two or four,
-   sides of 1 to 32, every address mode on every side, borders of one number, of
-   a grey with an alpha of its own and of any colour */
+/* Set up a random volume for the first stage. Choose among formats
+   that use one, two or four bytes per texel. Each side ranges from
+   1 to 32 texels and can use any of the four address modes. The border
+   can have one value for all channels, a gray value with its own alpha
+   or any color. */
 static void test_random_volume(struct port_sampler *s)
 {
 	static int const kinds[] = { PORT_TEXEL_AY8, PORT_TEXEL_AY8, PORT_TEXEL_ARGB8888, PORT_TEXEL_XRGB8888, PORT_TEXEL_Y8, PORT_TEXEL_A8,
@@ -420,7 +448,7 @@ static void test_random_volume(struct port_sampler *s)
 	test_random_filters(s);
 }
 
-/* A span has two four-part colours, four coordinates per texture stage and a fog factor. */
+/* A span has two four-part colors, four coordinates per texture stage and a fog factor. */
 enum
 {
 	TEST_STAGE0_U = 8, TEST_STAGE0_V, TEST_STAGE0_W, TEST_STAGE0_Q,
@@ -461,11 +489,12 @@ TEST_STEPS static unsigned test_volume_span(struct port_sampler const *s, struct
 {
 	TEST_W(vec) in[TEST_INPUT_COUNT], lods[PORT_TEXTURE_STAGES], got[16][4];
 	port_wide4_vec in4[TEST_INPUT_COUNT], lods4[PORT_TEXTURE_STAGES], got4[2][16][4];
+	struct port_wide_read const *read = &port_wide_bands[0].reads[0];
 	unsigned lane, part, k, bad = 0;
 	test_random_span(s, in, lods);
 	memset(test_counts, 0, sizeof(test_counts));
 	test_pixel.counts = &test_counts[0];
-	TEST_W(texture)(&test_plan, &test_pixel, in, lods, 255, 0, 0, 2, got);
+	TEST_W(texture)(read, in, lods, 255, got);
 	test_pixel.counts = &test_counts[1];
 	for (k = 0; k < 2; k++)
 	{
@@ -474,7 +503,7 @@ TEST_STEPS static unsigned test_volume_span(struct port_sampler const *s, struct
 		for (part = TEST_STAGE0_U; part <= TEST_STAGE0_Q; part++)
 			memcpy(&in4[part], (float *)&in[part] + 4 * k, sizeof(in4[0]));
 		memcpy(&lods4[0], (float *)&lods[0] + 4 * k, sizeof(lods4[0]));
-		port_wide4_texture(&test_plan, &test_pixel, in4, lods4, 15, 0, 0, 2, got4[k]);
+		port_wide4_texture(read, in4, lods4, 15, got4[k]);
 	}
 	test_pixel.counts = &test_counts[2];
 	for (lane = 0; lane < 8; lane++)
@@ -501,14 +530,16 @@ TEST_STEPS static unsigned test_volume_span(struct port_sampler const *s, struct
 static int test_plan_of(void)
 {
 	test_pixel.program = 1;
-	test_pixel.definition.PSCombinerCount = 0x11001;
+	test_pixel.definition.PSCombinerCount = TEST_SEPARATE_CONSTANTS | 1;
 	test_plan.busy = 0;
 	return port_plan_begin_in(&test_plan, &test_pixel) && test_plan.wide;
 }
 
 /* volumes against the plain read of each pixel (port_sample_volume). Half of
    the spans start over a wider range, often well outside. The parts are
-   asked for as a program does, all of them or some. The spans that went wrong */
+   asked for as a program does, all of them or some. Return the number of
+   spans that went wrong. If the plan or volume reader is unavailable,
+   stop and add one failure. */
 static unsigned long test_volumes(unsigned long *spans, unsigned long *bordered)
 {
 	struct port_sampler *s = &test_pixel.samplers[0];
@@ -519,12 +550,13 @@ static unsigned long test_volumes(unsigned long *spans, unsigned long *bordered)
 		unsigned span;
 		memset(&test_pixel, 0, sizeof(test_pixel));
 		test_random_volume(s);
-		test_pixel.texture_modes[0] = 2;
+		test_pixel.texture_modes[0] = PORT_MODE_VOLUME;
 		if (!test_plan_of() || !t->fetch_volume)
 			return wrong + 1;
 		t->parts = t->held = test_next(3) ? 15 : 1 + 2 * test_next(8);
-		t->held |= (t->alpha_one ? 8 : 0) | (t->grey == 4 ? 15 : t->grey == 3 ? 7 : 0);
+		t->held |= (t->alpha_one ? 8 : 0) | (t->gray == 4 ? 15 : t->gray == 3 ? 7 : 0);
 		t->own = port_wide_own(t);
+		port_wide_band_begin(&test_plan, 0, &test_pixel);
 		for (span = 0; span < 12; span++, ++*spans)
 		{
 			unsigned const bad = test_volume_span(s, t, bordered);
@@ -598,13 +630,34 @@ static int test_alike(TEST_W(vec) const a[16][4], TEST_W(vec) const b[16][4], st
 	return memcmp(a[PORT_REG_T0], b[PORT_REG_T0], sizeof(a[0])) == 0 && memcmp(of_a, of_b, sizeof(*of_a)) == 0;
 }
 
+/* Whether the counts of a cube map's eight reads are those that port_lookup_lod gives them one by one. LODS has their
+   levels: each above 0 counts as a texture made smaller, and each above a quarter also as a read past the first level. */
+static int test_counted(TEST_W(vec) const *lods, struct port_pixel_counts const *counts)
+{
+	unsigned lane, minified = 0, past = 0;
+	for (lane = 0; lane < 8; lane++)
+	{
+		float const lod = ((float const *)lods)[lane];
+		minified += lod > 0.0f;
+		past += lod > 0.25f;
+	}
+	return counts->lookups_minified == minified && counts->lookups_past_level0 == past;
+}
+
 /* the counts of the spans taken: a flat texture's by its kind of read (enum port_flat_read), and cube maps' */
 enum { TEST_CUBES = PORT_FLAT_PAIRS + 1, TEST_WAYS };
 
-/* a span read at once, by the reads that take any lanes from the memory, and
-   by those from the kept levels; how many of the other two differ from the
-   second. TAKEN: the reads at once by their kind, and the cube map spans that
-   can try them; *KEPT: spans whose first lane's level is kept */
+/* Read one span three ways and return how many comparisons fail.
+   Two of them compare the texels and the counts of the first and the
+   third way with the second, the general reader's direct memory reads.
+   For a cube map one more compares the first way's counts with the
+   levels of the eight pixels. The first way can read eight pixels at
+   once. The third can use cached levels.
+   TAKEN counts successful eight-pixel reads by kind and cube map
+   spans with a flat reader available, even when the lanes select
+   different faces. For non-cube textures with a flat read
+   available, *KEPT counts spans where the level selected by the
+   first lane's integer level index has cached texels. */
 TEST_STEPS static unsigned test_span(struct test_line *line, int fresh, struct port_plan_texture *t, unsigned long taken[TEST_WAYS],
 	unsigned long *kept)
 {
@@ -621,19 +674,19 @@ TEST_STEPS static unsigned test_span(struct test_line *line, int fresh, struct p
 		t->flat = way ? PORT_FLAT_NONE : flat;
 		if (way)
 			test_kept(t, way == 2);
-		TEST_W(texture)(&test_plan, &test_pixel, in, lods, 255, way, 0, test_pixel.texture_modes[0], got[way]);
+		TEST_W(texture)(&port_wide_bands[way].reads[0], in, lods, 255, got[way]);
 	}
 	t->flat = flat;
 	/* (before the read below, which counts too) */
 	wrong = !test_alike(got[0], got[1], &test_counts[0], &test_counts[1]) +
-		!test_alike(got[2], got[1], &test_counts[2], &test_counts[1]);
+		!test_alike(got[2], got[1], &test_counts[2], &test_counts[1]) + (s->cube && !test_counted(&lods[0], &test_counts[0]));
 	if (flat && s->cube)
 		taken[TEST_CUBES]++;
 	else if (flat)
 	{
 		struct port_kept_level const *level = t->level[(int)((float *)&lods[0])[0]].kept;
-		taken[flat] += TEST_W(flat)(&test_pixel, t, s, t->level, in[TEST_STAGE0_U], in[TEST_STAGE0_V],
-			&lods[0], 255, 0, 0, got[0][0]) != 0;
+		taken[flat] += TEST_W(flat)(&port_wide_bands[0].reads[0], t->level, in[TEST_STAGE0_U], in[TEST_STAGE0_V],
+			lods[0], 255, got[0][0]) != 0;
 		*kept += level && level->texels;
 	}
 	return wrong;
@@ -680,7 +733,8 @@ static unsigned long test_draws(unsigned long draws)
 		/* every part read, whatever the program */
 		t->parts = t->held = 15;
 		t->own = port_wide_own(t);
-		port_wide_band_begin(&test_plan, 0);
+		for (i = 0; i < 3; i++)
+			port_wide_band_begin(&test_plan, i, &test_pixel);   /* (a band for each way) */
 		test_new_line(&line);
 		for (i = 0; i < 24; i++, spans++)
 			wrong += test_span(&line, i % 8 == 0, t, taken, &kept);

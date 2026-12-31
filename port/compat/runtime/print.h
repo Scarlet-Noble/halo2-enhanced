@@ -71,6 +71,12 @@ static void port_put_float(struct port_output *out, const struct port_spec *spec
 		port_pad(out, ' ', pad);
 }
 
+/* Return true if the conversion reads a signed value and allows a sign prefix. */
+static int port_integer_is_signed(unsigned int conversion)
+{
+	return conversion == 'd' || conversion == 'i';
+}
+
 /* Write an integer with its sign or prefix and field padding.
    Build the digits backward. Precision sets the minimum digit count
    and overrides zero padding. The sign or hex prefix precedes zeros. */
@@ -81,7 +87,7 @@ static void port_put_integer(struct port_output *out, const struct port_spec *sp
 	char prefix[3];
 	const char *letters = conversion == 'X' ? "0123456789ABCDEF" : "0123456789abcdef";
 	unsigned int base = conversion == 'o' ? 8 : conversion == 'x' || conversion == 'X' ? 16 : 10;
-	int is_signed = conversion == 'd' || conversion == 'i';
+	const int is_signed = port_integer_is_signed(conversion);
 	int count = 0, zeros, spaces, prefix_length = 0;
 	int i;
 
@@ -122,6 +128,12 @@ static void port_put_integer(struct port_output *out, const struct port_spec *sp
 		port_pad(out, ' ', spaces);
 }
 
+/* Read one unsigned byte or 16-bit character from a string or format. */
+static unsigned int port_text_unit(const void *text, int wide, size_t i)
+{
+	return wide ? ((const port_wchar *)text)[i] : ((const unsigned char *)text)[i];
+}
+
 static void port_put_string(struct port_output *out, const struct port_spec *spec,
                             const void *text, int wide_text)
 {
@@ -134,14 +146,13 @@ static void port_put_string(struct port_output *out, const struct port_spec *spe
 		wide_text = 0;
 	}
 	while ((spec->precision < 0 || length < (size_t)spec->precision) &&
-	       (wide_text ? ((const port_wchar *)text)[length] : ((const char *)text)[length]))
+	       port_text_unit(text, wide_text, length))
 		length++;
 	pad = spec->width > (int)length ? spec->width - (int)length : 0;
 	if (!spec->minus)
 		port_pad(out, spec->zero ? '0' : ' ', pad);
 	for (i = 0; i < length; i++) {
-		unsigned int c = wide_text ? ((const port_wchar *)text)[i]
-		                           : (unsigned char)((const char *)text)[i];
+		unsigned int c = port_text_unit(text, wide_text, i);
 		/* The C locale has only 256 single-byte characters. */
 		if (!out->wide && c > 0xff)
 			c = '?';
@@ -153,7 +164,7 @@ static void port_put_string(struct port_output *out, const struct port_spec *spe
 
 #include "print_float.h"
 
-/* Limit a field whether it comes from digits or an argument. */
+/* The largest width or precision, whether it comes from digits or an argument. */
 #define PORT_MOST_WIDTH 0x1000000
 
 static int port_most_width(int value)
@@ -161,16 +172,11 @@ static int port_most_width(int value)
 	return value > PORT_MOST_WIDTH ? PORT_MOST_WIDTH : value;
 }
 
-static unsigned int port_format_unit(const void *format, int wide, size_t i)
-{
-	return wide ? ((const port_wchar *)format)[i] : (unsigned char)((const char *)format)[i];
-}
-
 static int port_format_number(const void *format, int wide, size_t *i)
 {
 	int value = 0;
 	unsigned int c;
-	while ((c = port_format_unit(format, wide, *i)) >= '0' && c <= '9') {
+	while ((c = port_text_unit(format, wide, *i)) >= '0' && c <= '9') {
 		value = port_most_width(value * 10 + (int)(c - '0'));
 		(*i)++;
 	}
@@ -200,19 +206,19 @@ typedef va_list port_values;
    next character, or i if there is no modifier. */
 static size_t port_read_size(const void *format, int wide, size_t i, struct port_spec *spec)
 {
-	unsigned int c = port_format_unit(format, wide, i);
+	unsigned int c = port_text_unit(format, wide, i);
 	if (c == 'h' || c == 'w' || c == 'L') {
 		spec->size = c == 'w' ? 'l' : (int)c;
 		return i + 1;
 	}
 	if (c == 'l') {
-		int twice = port_format_unit(format, wide, i + 1) == 'l';
+		int twice = port_text_unit(format, wide, i + 1) == 'l';
 		spec->size = twice ? port_size_64 : 'l';
 		return i + 1 + (size_t)twice;
 	}
 	if (c == 'I') {
-		unsigned int d1 = port_format_unit(format, wide, i + 1);
-		unsigned int d2 = d1 ? port_format_unit(format, wide, i + 2) : 0;
+		unsigned int d1 = port_text_unit(format, wide, i + 1);
+		unsigned int d2 = d1 ? port_text_unit(format, wide, i + 2) : 0;
 		if (d1 == '6' && d2 == '4') {
 			spec->size = port_size_64;
 			return i + 3;
@@ -233,13 +239,13 @@ static inline size_t port_read_spec(const void *format, int wide, size_t i, port
 	memset(spec, 0, sizeof(*spec));
 	spec->precision = -1;
 	for (;;) {
-		c = port_format_unit(format, wide, i);
+		c = port_text_unit(format, wide, i);
 		if (c != '-' && c != '+' && c != ' ' && c != '#' && c != '0')
 			break;
 		port_add_flag(spec, &flag_count, (char)c);
 		i++;
 	}
-	if (port_format_unit(format, wide, i) == '*') {
+	if (port_text_unit(format, wide, i) == '*') {
 		spec->width = PORT_VALUE(*arguments, int);
 		/* A negative width implies the '-' flag. Cap it before negating. */
 		if (spec->width < 0) {
@@ -252,9 +258,9 @@ static inline size_t port_read_spec(const void *format, int wide, size_t i, port
 		spec->width = port_format_number(format, wide, &i);
 	}
 
-	if (port_format_unit(format, wide, i) == '.') {
+	if (port_text_unit(format, wide, i) == '.') {
 		i++;
-		if (port_format_unit(format, wide, i) == '*') {
+		if (port_text_unit(format, wide, i) == '*') {
 			spec->precision = port_most_width(PORT_VALUE(*arguments, int));
 			i++;
 		} else {
@@ -264,7 +270,7 @@ static inline size_t port_read_spec(const void *format, int wide, size_t i, port
 	spec->minus = port_has_flag(spec, '-');
 	spec->zero = port_has_flag(spec, '0');
 	i = port_read_size(format, wide, i, spec);
-	spec->conversion = port_format_unit(format, wide, i);
+	spec->conversion = port_text_unit(format, wide, i);
 	return i;
 }
 
@@ -303,9 +309,10 @@ static void port_convert_character(struct port_output *out, struct port_spec *sp
    Use 64 bits for I64 and ll, 16 for h and 32 for any other size. */
 static void port_convert_integer(struct port_output *out, struct port_spec *spec, port_values *arguments)
 {
-	const int is_signed = spec->conversion == 'd' || spec->conversion == 'i';
+	const int is_signed = port_integer_is_signed(spec->conversion);
 	unsigned long long magnitude;
 	long long value;
+	int negative;
 	if (spec->size == port_size_64) {
 		value = PORT_VALUE(*arguments, long long);
 	} else {
@@ -315,8 +322,9 @@ static void port_convert_integer(struct port_output *out, struct port_spec *spec
 		else if (!is_signed)
 			value = (unsigned int)value;
 	}
-	magnitude = is_signed && value < 0 ? 0 - (unsigned long long)value : (unsigned long long)value;
-	port_put_integer(out, spec, spec->conversion, magnitude, is_signed && value < 0);
+	negative = is_signed && value < 0;
+	magnitude = negative ? 0 - (unsigned long long)value : (unsigned long long)value;
+	port_put_integer(out, spec, spec->conversion, magnitude, negative);
 }
 
 static inline void port_convert(struct port_output *out, struct port_spec *spec, port_values *arguments)
@@ -370,7 +378,7 @@ static int port_format(void *buffer, int wide, size_t count, const void *format,
 	size_t i = 0;
 	for (;;) {
 		struct port_spec spec;
-		unsigned int c = port_format_unit(format, wide, i++);
+		unsigned int c = port_text_unit(format, wide, i++);
 		if (!c)
 			break;
 		if (c != '%') {
@@ -410,13 +418,15 @@ int port_values_sprintf(char *buffer, const char *format, port_values values)
 	return port_format(buffer, 0, (size_t)0x7fffffff, format, values);
 }
 
+#define PORT_PRINTF_MAX_BYTES (64 * 1024 * 1024)
+
 int port_values_printf(const char *format, port_values values)
 {
 	size_t room = 1024;
 	char *text = malloc(room);
 	int length = -1;
 	/* port_format says -1 as long as the text does not fit */
-	while (text && (length = port_format(text, 0, room, format, values)) < 0 && room < 0x4000000) {
+	while (text && (length = port_format(text, 0, room, format, values)) < 0 && room < PORT_PRINTF_MAX_BYTES) {
 		free(text);
 		room *= 4;
 		text = malloc(room);

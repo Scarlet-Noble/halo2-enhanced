@@ -1,9 +1,8 @@
-/* A player without a starting place tries to spawn beside a teammate. Check the order of the attempts
-   and when a player can try again. */
+/* In a campaign with extra players, a player without a starting place can start beside a teammate.
+   Sharing a starting place requires at least one on the level. A kept unit can try again without one.
+   Check the order of the attempts and when a player can try again. */
 
 #include "game.h"
-
-bool __stdcall player_spawn_unit(long player_index);
 
 static void who_begins_beside_whom()
 {
@@ -30,7 +29,7 @@ static void no_room_at_the_start()
 	blocked = 1 << 0;
 	check(campaign_start_beside_teammate(HANDLE(3)) && attempts == 2 && moved_to == 1 && !hidden_units(),
 		"a second teammate has room");
-	blocked = (1 << MOST_PLAYERS) - 1;
+	blocked = k_all_players;
 	check(!campaign_start_beside_teammate(HANDLE(3)) && attempts == 5 && hidden_units() == 1 << 3 &&
 		PLAYER(3)->kept_unit_index == HANDLE(3), "no room beside any teammate");
 	blocked = (1 << 0) | (1 << 1);

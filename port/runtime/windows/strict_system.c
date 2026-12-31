@@ -3,18 +3,20 @@
    selected system calls here. Start with the test settings and counters
    below the imported calls. For each redirected call, look for its name
    with the port_strict_ prefix. port_strict_GetProcAddress substitutes
-   the message window and clock calls.
+   the message window and clock calls and CloseHandle.
    The tests control the following cases.
 
    - Reject plain paths of 260 characters or more (error 3), or 248 when
      creating a folder (error 206). Both counts exclude the final zero.
+     The disk space query skips the length check for plain network share paths.
    - Reject extended paths ("\\?\" prefix) containing a forward slash or
      a "." or ".." component (error 123).
-   - port_strict_hold counts failures caused by another program holding
-     a file. Opening, deleting or moving a file gives error 32. Removing
+   - port_strict_hold is how many more calls fail because another program
+     holds a file. Each failure takes one off.
+     Opening, deleting or moving a file gives error 32. Removing
      a folder gives error 145. Skip the first port_strict_let attempts
      so the test can reach a later step.
-   - port_strict_full counts moves that fail with a full disk (error 112).
+   - port_strict_full is how many more moves fail with a full disk (error 112).
      Only moves without the replace-existing flag count.
    - A nonnegative port_strict_room limits writes except to standard error.
      A partial write uses the remaining bytes and reports failure with
@@ -32,8 +34,8 @@
    - port_strict_pending simulates a deleted file that is still open.
      Each call that checks for this condition decrements a positive count
      and fails with error 5 and status 0xc0000056.
-   - port_strict_mapped counts cuts of a file that fail because another
-     program has the file mapped (error 1224).
+   - port_strict_mapped is how many more requests to set a file's length
+     fail because another program has the file mapped (error 1224).
    - port_strict_empty set: a search finds nothing at all, as at the top of
      an empty drive, where there is no "." either.
    - port_strict_unlisted, where it is not 0, is the system's error for every
@@ -41,11 +43,17 @@
    - port_strict_link set: every name is a link's, whose own entry has
      another time and no size, as Windows gives it. Under Wine a link of the
      Linux host looks like the file it names.
+   - port_strict_synced set: every name has the mark of a link too, and the
+     tag of a file that a service keeps the same on several PCs.
+   - port_strict_two_bytes set: the program's code page writes the letter
+     U+80FD with the two bytes 94 5C, as Japanese Shift JIS does,
+     and all else as UTF-8. 5C is the backslash's
+     number. The program lies in a folder with that letter's name.
    - Memory asked for at an address past the highest one the system says it
      gives the program (GetSystemInfo) is refused (error 487), as a 32-bit
      Windows refuses everything from 0x80000000 up. Wine maps it.
-   - port_strict_stopped counts allocation requests in another process
-     that fail with error 487. This simulates an address already occupied
+   - port_strict_stopped is how many more allocation requests in another
+     process fail with error 487. This simulates an address already occupied
      when the new process is created.
    - ResumeThread checks that the child thread has a suspend count of one.
      Otherwise the parent exits with status 90. It exits with status 91
@@ -60,18 +68,23 @@
      A console write waits up to a minute for port_strict_selecting
      to clear, as if the player has selected text in the window.
      port_strict_lines counts completed writes.
+     port_strict_closed counts calls to CloseHandle with the last console
+     handle opened, even if the close fails.
+     NtClose does not know a console handle of a Windows before 8.
    - A nonzero port_strict_language overrides the user's UI language.
    - Hide GetSystemTimePreciseAsFileTime to simulate Windows before 8.
      port_strict_lacked counts lookups of that call. A nonzero
      port_strict_time supplies the time returned by the fallback clock.
 
-   port_strict_refused counts the names refused for their form, so the test
-   sees that no call was given one. Built only for Windows, only by
-   port/runtime/test.py. */
+   port_strict_refused counts paths that strict_name rejects. The test
+   checks that this count stays zero. The separate check for a share's
+   final backslash does not count toward it. Built only for Windows,
+   only by port/runtime/test.py. */
 
 #ifdef _WIN32
 
 #include "../host_windows_calls.h"
+#include "new_process.h"
 
 PORT_IMPORT int __stdcall DeleteFileW(const unsigned short *path);
 PORT_IMPORT int __stdcall MoveFileExW(const unsigned short *from, const unsigned short *to, unsigned long flags);
@@ -84,19 +97,16 @@ PORT_IMPORT int __stdcall GetVolumeInformationByHandleW(void *file, unsigned sho
 	unsigned long *serial, unsigned long *longest_name, unsigned long *flags, unsigned short *system,
 	unsigned long system_size);
 PORT_IMPORT int __stdcall SetFileInformationByHandle(void *file, int kind, const void *data, unsigned long size);
+PORT_IMPORT int __stdcall GetFileInformationByHandleEx(void *file, int kind, void *data, unsigned long size);
 PORT_IMPORT void *__stdcall VirtualAllocEx(void *process, void *address, size_t size, unsigned long type,
 	unsigned long protection);
 PORT_IMPORT unsigned long __stdcall ResumeThread(void *thread);
-PORT_IMPORT void __stdcall GetStartupInfoW(void *start);
-PORT_IMPORT int __stdcall CreateProcessW(const unsigned short *program, unsigned short *line, void *process_rules,
-	void *thread_rules, int inherit, unsigned long flags, void *environment, const unsigned short *folder, void *start,
-	void *process);
+PORT_IMPORT void __stdcall GetStartupInfoW(struct port_start_up *start);
 PORT_IMPORT int __stdcall AssignProcessToJobObject(void *job, void *process);
 PORT_IMPORT int __stdcall SetProcessShutdownParameters(unsigned long level, unsigned long flags);
 PORT_IMPORT __declspec(noreturn) void __stdcall ExitProcess(unsigned int status);
 PORT_IMPORT void *__stdcall MapViewOfFileEx(void *section, unsigned long access, unsigned long offset_high,
 	unsigned long offset_low, size_t size, void *address);
-PORT_IMPORT void __stdcall GetSystemInfo(void *information);
 PORT_IMPORT int __stdcall SleepConditionVariableSRW(void **variable, void **lock, unsigned long milliseconds,
 	unsigned long flags);
 PORT_IMPORT void __stdcall AcquireSRWLockShared(void **lock);
@@ -108,13 +118,19 @@ PORT_IMPORT unsigned short __stdcall GetUserDefaultUILanguage(void);
 intptr_t __cdecl _wfindfirst64(const unsigned short *pattern, void *data);
 unsigned long *__cdecl __doserrno(void);
 
-/* the test's settings and the counts it reads (host_layer_test.c) */
+/* The test's settings and the counts it reads (host_layer_test.c). The
+   first comment of this file explains most of them.
+   port_strict_shared_locks counts the shared locks that the tested code takes.
+   port_strict_box_open is 1 while a message window is open. The test sets
+   it to 0 to close the window. port_strict_boxes counts the windows opened,
+   port_strict_boxes_most is the most that were open at once, and
+   port_strict_box_text holds the first 399 UTF-16 code units of the last one's text, or all of it if shorter. */
 int port_strict_hold, port_strict_old, port_strict_early, port_strict_link, port_strict_refused;
 const char *port_strict_disk;
-int port_strict_shared;
+int port_strict_shared_locks;
 uint64_t port_strict_time;
 int port_strict_pending, port_strict_empty, port_strict_renames, port_strict_full, port_strict_let;
-int port_strict_mapped, port_strict_unlisted;
+int port_strict_mapped, port_strict_unlisted, port_strict_synced, port_strict_two_bytes, port_strict_closed;
 int port_strict_stopped, port_strict_window, port_strict_lines, port_strict_language, port_strict_lacked;
 int port_strict_room = -1;
 volatile int port_strict_selecting;
@@ -125,8 +141,9 @@ unsigned short port_strict_box_text[400];
    queries, so that the rename is one step to them */
 static void *strict_names; /* SRWLOCK */
 
-/* sets the thread's last error, which Windows keeps in its thread
-   information block at 0x34 (the call for it has a name of the game's) */
+/* Sets the thread's last error and returns 0, which a refused call can
+   return as its own result. Windows keeps the error in the thread's
+   information block at 0x34 (the call for it has a name of the game's). */
 static int strict_refuse(unsigned long error)
 {
 	__asm__ volatile("movl %0, %%fs:0x34" : : "r"(error));
@@ -160,6 +177,68 @@ static int strict_name(const unsigned short *path, int limit)
 	return 1;
 }
 
+enum { STRICT_FILE_IS_LINK = 0x400 }; /* a file's attribute: the mark of a link */
+
+/* ---- a code page with letters of two bytes ---- */
+
+enum { STRICT_UTF8 = 65001, STRICT_LETTER = 0x80fd, STRICT_FIRST_BYTE = 0x94, STRICT_SECOND_BYTE = 0x5c };
+static const char strict_letter_in_utf8[] = "\xe8\x83\xbd";
+
+int __stdcall port_strict_IsDBCSLeadByte(unsigned char byte)
+{
+	return port_strict_two_bytes && byte == STRICT_FIRST_BYTE;
+}
+
+/* Puts the letter's three bytes of UTF-8 in the place of its two and leaves the rest to Windows, whose result it returns.
+   It does so only for a text that ends with a zero (length -1). */
+int __stdcall port_strict_MultiByteToWideChar(unsigned int code_page, unsigned long flags, const char *text, int length,
+	unsigned short *wide, int wide_length)
+{
+	static __thread char utf8[8192];
+	int at = 0;
+	if (!port_strict_two_bytes || length != -1)
+		return MultiByteToWideChar(code_page, flags, text, length, wide, wide_length);
+	for (; *text && at < (int)sizeof(utf8) - 4; text++)
+		if ((unsigned char)text[0] == STRICT_FIRST_BYTE && text[1] == STRICT_SECOND_BYTE)
+		{
+			memcpy(utf8 + at, strict_letter_in_utf8, sizeof(strict_letter_in_utf8) - 1);
+			at += sizeof(strict_letter_in_utf8) - 1;
+			text++;
+		}
+		else
+			utf8[at++] = *text;
+	utf8[at] = 0;
+	return MultiByteToWideChar(STRICT_UTF8, flags, utf8, -1, wide, wide_length);
+}
+
+/* The other way round: Windows writes UTF-8, and the letter's two bytes take the place of its three. Returns the length
+   after that. With SIZE 0, which asks for the length alone, the letter still counts as three. */
+int __stdcall port_strict_WideCharToMultiByte(unsigned int code_page, unsigned long flags, const unsigned short *wide,
+	int wide_length, char *text, int size, const char *instead, int *used_instead)
+{
+	char *at = text;
+	int length = WideCharToMultiByte(code_page, flags, wide, wide_length, text, size, instead, used_instead);
+	if (!port_strict_two_bytes || !size || length <= 0)
+		return length;
+	while ((at = strstr(at, strict_letter_in_utf8)) != NULL)
+	{
+		*at++ = (char)STRICT_FIRST_BYTE;
+		*at++ = STRICT_SECOND_BYTE;
+		memmove(at, at + 1, strlen(at));
+		length--;
+	}
+	return length;
+}
+
+unsigned long __stdcall port_strict_GetModuleFileNameW(void *module, unsigned short *name, unsigned long size)
+{
+	static const unsigned short program[] = {'C', ':', '\\', STRICT_LETTER, '\\', 'a', '.', 'e', 'x', 'e', 0};
+	if (!port_strict_two_bytes || size < sizeof(program) / sizeof(program[0]))
+		return GetModuleFileNameW(module, name, size);
+	memcpy(name, program, sizeof(program));
+	return sizeof(program) / sizeof(program[0]) - 1;
+}
+
 /* 1 when another program holds the file for this call */
 static int strict_held(unsigned long error)
 {
@@ -188,14 +267,17 @@ static int strict_pending(void)
 	return 1;
 }
 
+static void *strict_window; /* the text window's handle that was opened last */
+
 void *__stdcall port_strict_CreateFileW(const unsigned short *path, unsigned long access, unsigned long share,
 	void *security, unsigned long disposition, unsigned long flags, void *template_file)
 {
 	void *file;
 	if (port_strict_window && path[0] == 'C' && path[1] == 'O' && path[2] == 'N' && path[6] == '$' && !path[7])
 	{
+		/* the text window's name, CONOUT$: the NUL device stands in for it */
 		static const unsigned short nowhere[] = {'N', 'U', 'L', 0};
-		return CreateFileW(nowhere, access, share, security, disposition, flags, template_file);
+		return strict_window = CreateFileW(nowhere, access, share, security, disposition, flags, template_file);
 	}
 	if (!strict_name(path, 260) || strict_held(32) || strict_pending())
 		return PORT_INVALID_HANDLE;
@@ -249,10 +331,23 @@ int __stdcall port_strict_GetFileAttributesExW(const unsigned short *path, int l
 	{
 		/* Mark the entry as a link. Words 5 and 6 hold its last write
 		   time, and words 7 and 8 hold its size. */
-		words[0] |= 0x400;
+		words[0] |= STRICT_FILE_IS_LINK;
 		words[5] = words[6] = 0x01000000;
 		words[7] = words[8] = 0;
 	}
+	if (port_strict_synced)
+		words[0] |= STRICT_FILE_IS_LINK;
+	return 1;
+}
+
+int __stdcall port_strict_GetFileInformationByHandleEx(void *file, int kind, void *data, unsigned long size)
+{
+	enum { ASK_TAG = 9 };
+	unsigned long *words = data;
+	if (kind != ASK_TAG || size != 2 * sizeof(*words) || !(port_strict_link || port_strict_synced))
+		return GetFileInformationByHandleEx(file, kind, data, size);
+	words[0] = STRICT_FILE_IS_LINK;
+	words[1] = port_strict_link ? 0xa000000cul : 0x9000001aul; /* a link, and a file of OneDrive's */
 	return 1;
 }
 
@@ -271,7 +366,7 @@ int __stdcall port_strict_GetVolumeInformationByHandleW(void *file, unsigned sho
 void __stdcall port_strict_AcquireSRWLockShared(void **lock)
 {
 	AcquireSRWLockShared(lock);
-	__atomic_add_fetch(&port_strict_shared, 1, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&port_strict_shared_locks, 1, __ATOMIC_RELAXED);
 }
 
 int __stdcall port_strict_GetDiskFreeSpaceExW(const unsigned short *path, uint64_t *available, uint64_t *total,
@@ -317,47 +412,53 @@ struct strict_rename
 	unsigned short name[1];
 };
 
-/* the rename by POSIX's rule, made with the plain calls: the old file moved
-   aside, the new one in, the old one deleted, all behind the names' lock.
-   Moving aside replaces any file at the destination's ".strict" name. */
-static int strict_rename(void *file, const struct strict_rename *words, unsigned long size)
+/* Simulates a POSIX rename with ordinary Windows calls. Returns 1 if
+   the source moves to the destination, or 0 with the last error set.
+   Under the names lock, move the old destination aside, move the source
+   into place and delete the old file. If the second move fails, try to
+   restore the old destination. Moving aside replaces any file at the
+   destination's ".strict" name. */
+static int strict_rename(void *file, const struct strict_rename *rename_info, unsigned long size)
 {
 	static const unsigned char after[] = ".strict";
-	static unsigned short from[1200], aside[1200];
+	enum { path_capacity = 1200 };
+	static unsigned short from[path_capacity], aside[path_capacity];
 	const unsigned long allowed = PORT_RENAME_REPLACE | PORT_RENAME_POSIX | PORT_RENAME_IGNORE_READONLY;
-	const unsigned long delete_words = PORT_DELETE_FILE | PORT_DELETE_POSIX | PORT_DELETE_IGNORE_READONLY;
-	unsigned long length = 0, i;
-	unsigned long there_words[9];
+	const unsigned long delete_flags = PORT_DELETE_FILE | PORT_DELETE_POSIX | PORT_DELETE_IGNORE_READONLY;
+	unsigned long length = 0, from_length, i;
+	unsigned long attributes[9];
 	int moved_aside, good = 0;
-	while (words->name[length] && length < 1100)
+	while (length < PORT_HOST_WIDE_SIZE && rename_info->name[length])
 		length++;
-	if ((words->flags & ~allowed) || !(words->flags & PORT_RENAME_POSIX) || words->root || words->bytes != length * 2 ||
-		size < offsetof(struct strict_rename, name) + words->bytes || size < sizeof(*words))
+	if ((rename_info->flags & ~allowed) || !(rename_info->flags & PORT_RENAME_POSIX) || rename_info->root ||
+		rename_info->bytes != length * sizeof(rename_info->name[0]) || size < sizeof(*rename_info) ||
+		size < offsetof(struct strict_rename, name) + rename_info->bytes)
 		return strict_refuse(87);
-	if (!strict_name(words->name, 260))
+	if (!strict_name(rename_info->name, 260))
 		return 0;
-	if (GetFileAttributesExW(words->name, 0, there_words) && (there_words[0] & PORT_ATTRIBUTE_DIRECTORY))
+	if (GetFileAttributesExW(rename_info->name, 0, attributes) && (attributes[0] & PORT_ATTRIBUTE_DIRECTORY))
 		return strict_refuse(5); /* a folder is not replaced */
 	AcquireSRWLockExclusive(&strict_names);
 	for (i = 0; i < length; i++)
-		aside[i] = words->name[i];
+		aside[i] = rename_info->name[i];
 	for (i = 0; i < sizeof(after); i++)
 		aside[length + i] = after[i];
-	if (GetFinalPathNameByHandleW(file, from, 1200, 0) - 1 < 1199 &&
-		!(GetFileAttributesExW(from, 0, there_words) && (there_words[0] & PORT_ATTRIBUTE_DIRECTORY) &&
-		GetFileAttributesExW(words->name, 0, there_words)))
+	from_length = GetFinalPathNameByHandleW(file, from, path_capacity, 0);
+	if (from_length > 0 && from_length < path_capacity &&
+		!(GetFileAttributesExW(from, 0, attributes) && (attributes[0] & PORT_ATTRIBUTE_DIRECTORY) &&
+		GetFileAttributesExW(rename_info->name, 0, attributes)))
 	{
-		moved_aside = MoveFileExW(words->name, aside, PORT_MOVEFILE_REPLACE_EXISTING);
-		good = MoveFileExW(from, words->name, 0);
+		moved_aside = MoveFileExW(rename_info->name, aside, PORT_MOVEFILE_REPLACE_EXISTING);
+		good = MoveFileExW(from, rename_info->name, 0);
 		if (moved_aside && good)
 		{
 			void *old = CreateFileW(aside, PORT_ACCESS_DELETE, PORT_SHARE_ALL, NULL, PORT_OPEN_EXISTING,
 				PORT_OPEN_LINK_ITSELF, NULL);
-			SetFileInformationByHandle(old, PORT_CHANGE_DELETE_EX, &delete_words, sizeof(delete_words));
+			SetFileInformationByHandle(old, PORT_CHANGE_DELETE_EX, &delete_flags, sizeof(delete_flags));
 			NtClose(old);
 		}
 		else if (moved_aside)
-			MoveFileExW(aside, words->name, 0);
+			MoveFileExW(aside, rename_info->name, 0);
 	}
 	ReleaseSRWLockExclusive(&strict_names);
 	if (!good)
@@ -384,9 +485,8 @@ int __stdcall port_strict_SetFileInformationByHandle(void *file, int kind, const
    the last error set otherwise */
 static int strict_address(const void *address, size_t size)
 {
-	unsigned long information[9] = {0};
-	GetSystemInfo(information);
-	return !address || (uint64_t)(uintptr_t)address + size <= (uint64_t)information[3] + 1 || strict_refuse(487);
+	return !address || (uint64_t)(uintptr_t)address + size <= (uint64_t)port_host_highest_address() + 1 ||
+		strict_refuse(487);
 }
 
 void *__stdcall port_strict_VirtualAllocEx(void *process, void *address, size_t size, unsigned long type,
@@ -401,40 +501,43 @@ void *__stdcall port_strict_VirtualAllocEx(void *process, void *address, size_t 
 	return strict_address(address, size) ? VirtualAllocEx(process, address, size, type, protection) : NULL;
 }
 
-/* a program started by a shortcut's key (PORT_TEST_KEY): the key stands in
-   the place of the standard input's handle, and a flag says so. STARTUPINFOW
-   is 68 bytes: its flags are at 44, the three handles at 56 */
-void __stdcall port_strict_GetStartupInfoW(void *start)
+#define START_HAS_KEY 0x200 /* STARTF_USEHOTKEY */
+
+/* Simulates a launch by shortcut key. Windows puts the key in the standard input slot. */
+void __stdcall port_strict_GetStartupInfoW(struct port_start_up *start)
 {
 	GetStartupInfoW(start);
 	if (getenv("PORT_TEST_KEY"))
 	{
-		*(unsigned long *)((char *)start + 44) |= 0x200;
-		*(unsigned long *)((char *)start + 56) = 0x647; /* Ctrl+Alt+G */
+		start->flags |= START_HAS_KEY;
+		start->input = (void *)0x647; /* Ctrl+Alt+G */
 	}
 }
 
 /* Rejects invalid standard handle settings before creating a child process.
    The shortcut key and standard handles share a slot. A child given standard handles must inherit them. */
 int __stdcall port_strict_CreateProcessW(const unsigned short *program, unsigned short *line, void *process_rules,
-	void *thread_rules, int inherit, unsigned long flags, void *environment, const unsigned short *folder, void *start,
-	void *process)
+	void *thread_rules, int inherit, unsigned long flags, void *environment, const unsigned short *folder,
+	struct port_start_up *start, struct port_process *process)
 {
-	const unsigned long has = *(const unsigned long *)((const char *)start + 44);
-	if ((has & 0x300) == 0x300 || ((has & 0x100) && !inherit))
+	if ((start->flags & START_USES_HANDLES) && ((start->flags & START_HAS_KEY) || !inherit))
 		return strict_refuse(87);
 	return CreateProcessW(program, line, process_rules, thread_rules, inherit, flags, environment, folder, start, process);
 }
 
-/* a Windows before 8, where the process that made this one is in a job
-   already (PORT_TEST_ONE_JOB) */
+/* Refuses job assignment when PORT_TEST_ONE_JOB is set.
+   This simulates Windows before 8 when the parent process already belongs
+   to a job. The call returns 0 and sets error 5. Otherwise it passes the
+   request to Windows. */
 int __stdcall port_strict_AssignProcessToJobObject(void *job, void *process)
 {
 	return getenv("PORT_TEST_ONE_JOB") ? strict_refuse(5) : AssignProcessToJobObject(job, process);
 }
 
-/* the process that waits is to be ended after the one it waits for at a
-   sign-out: in the range below the one each process starts with (0x280) */
+/* This process's shutdown level, as last set. Each process starts at 0x280.
+   At a sign-out the process that waits is to be ended after the one it waits
+   for, so its level must be in the range below. port_strict_ResumeThread
+   checks that. */
 static unsigned long strict_level = 0x280;
 
 int __stdcall port_strict_SetProcessShutdownParameters(unsigned long level, unsigned long flags)
@@ -493,8 +596,8 @@ unsigned short __stdcall port_strict_GetUserDefaultUILanguage(void)
 	return port_strict_language ? (unsigned short)port_strict_language : GetUserDefaultUILanguage();
 }
 
-/* a message window: its text is kept, and it stays until the test, the
-   player here, closes it (port_strict_box_open made 0) */
+/* a message window: up to 399 UTF-16 code units of its text are kept,
+   and it stays until the test, the player here, closes it (port_strict_box_open made 0) */
 static int __stdcall strict_box(void *owner, const unsigned short *text, const unsigned short *title, unsigned int kind)
 {
 	static volatile int open_boxes;
@@ -516,6 +619,13 @@ static int __stdcall strict_box(void *owner, const unsigned short *text, const u
 	return 1;
 }
 
+static int __stdcall strict_close(void *handle)
+{
+	if (handle == strict_window)
+		__atomic_fetch_add(&port_strict_closed, 1, __ATOMIC_SEQ_CST);
+	return NtClose(handle) >= 0;
+}
+
 typedef void (__stdcall *strict_clock_call)(uint64_t *);
 static strict_clock_call strict_clock;
 static void __stdcall strict_time(uint64_t *units)
@@ -530,6 +640,8 @@ port_library_call __stdcall port_strict_GetProcAddress(void *library, const char
 {
 	if (strcmp(name, "MessageBoxW") == 0)
 		return (port_library_call)strict_box;
+	if (strcmp(name, "CloseHandle") == 0)
+		return (port_library_call)strict_close;
 	if (strcmp(name, "GetSystemTimeAsFileTime") == 0)
 	{
 		strict_clock = (strict_clock_call)GetProcAddress(library, name);
@@ -546,13 +658,13 @@ intptr_t __cdecl port_strict_wfindfirst64(const unsigned short *pattern, void *d
 {
 	if (port_strict_unlisted)
 	{
-		*_errno() = 22;
+		*_errno() = EINVAL;
 		strict_refuse((unsigned long)port_strict_unlisted);
 		return -1;
 	}
 	if (!port_strict_empty && strict_name(pattern, 260))
 		return _wfindfirst64(pattern, data);
-	*_errno() = 2;
+	*_errno() = ENOENT;
 	return -1;
 }
 
@@ -571,7 +683,7 @@ int __cdecl port_strict_write(int handle, const void *data, unsigned int size)
 		_write(handle, data, part);
 	}
 	*__doserrno() = error;
-	*_errno() = error == 112 ? 28 : 22;
+	*_errno() = error == 112 ? ENOSPC : EINVAL;
 	return -1;
 }
 

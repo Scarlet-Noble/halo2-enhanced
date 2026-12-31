@@ -1,8 +1,15 @@
-/* port/graphics/passed_test.cpp: a test of the list the device keeps of what
-   the game sets and it passes over (graphics_passed.c, which says how sets and
-   draws are counted; HALO2_PORT_PASSED_OVER). It draws one small scene and
-   checks the counts. test.py runs it with the setting and without, and reads
-   the list it leaves. The program's argument says which run it is:
+/* port/graphics/passed_test.cpp: tests the device's list of what the game asks
+   for and the drawing code ignores or handles with a fallback.
+   graphics_passed.c says how settings and draws are counted.
+   HALO2_PORT_PASSED_OVER turns the list on. The program draws one small scene
+   and checks the counts. test.py runs it with the setting and without, and
+   reads the list it leaves.
+
+   Start at main. The counts add up over the whole run, so a group of checks
+   can rely on the groups before it. Keep their order. A draw, a clear or a
+   setting added to one group can change the counts that later groups expect.
+
+   The program's argument says which run it is:
 
    on      the scene's counts are checked, a function below for each part tested
    off     the setting is absent or "0", and nothing is counted
@@ -12,29 +19,31 @@
    beside  as on, and another thread ends the program while this one goes on
            drawing, as a closed window does. The list written then is put
            aside, for test.py to look at (it is whole), and none comes after it
-   full    as on, but after the checks every write to a file fails, as on a
+   full    as on, but after the checks a file cannot grow. This simulates a
            full disk. The list of an earlier run must stay as it was, with no
            half of a new one beside it
 
-   Every run prints the same three pixels of the scene (the line "note
-   pixel"), which test.py compares: counting changes no pixel. */
+   Every run prints three pixels on the "note pixel" line. test.py checks
+   that counting leaves those three pixels unchanged. */
 
-#include "test_drawing.h"
+#include "test_scenes.h"
 
 enum
 {
-	WIDTH = 640, HEIGHT = 480
+	WIDTH = 640, HEIGHT = 480,
+	DRAW_AFTER_RENAME_US = 200000, DRAW_BEFORE_EXIT_US = 100000,
+	WIREFRAME_FILL = 0x1b01, UNKNOWN_BLEND_FACTOR = 0x309, UNKNOWN_RENDER_STATE = 0x60
 };
 
-/* a corner at a place of the window, with its colour and texture coordinates */
+/* a corner at a place of the window, with its color and texture coordinates */
 static void corner(float x, float y, DWORD color, float u, float v)
 {
-	D3DDevice_SetVertexDataColor(9, color);
-	D3DDevice_SetVertexData4f(2, u, v, 0.0f, 1.0f);
-	D3DDevice_SetVertexData4f(D3DVSDE_VERTEX, (x - 320.0f) / 320.0f, (240.0f - y) / 240.0f, 0.5f, 1.0f);
+	D3DDevice_SetVertexDataColor(TEST_COLOR_INPUT, color);
+	D3DDevice_SetVertexData4f(texture_program[0].from, u, v, 0.0f, 1.0f);
+	send_position(D3DVSDE_VERTEX, x, y);
 }
 
-/* one draw: a square of 32 pixels in one colour, the texture once across it */
+/* one draw: a square of 32 pixels in one color, the texture once across it */
 static void sheet(float x, float y, DWORD color)
 {
 	D3DDevice_Begin(D3DPT_QUADLIST);
@@ -49,29 +58,25 @@ static D3DSurface *back, *depth;
 static DWORD g_pixels[WIDTH * HEIGHT];
 static D3DPIXELSHADERDEF g_def;
 
-/* a program that shows the first stage's texel, or the vertex colour where it
-   READS no stage; COMPARE is its compare word */
+/* Select a pixel program that shows the first stage's texel, or the vertex color
+   if READS is 0. COMPARE is its compare word (PSCompareMode), for texture modes
+   that compare the coordinates with 0. The device supports none of these modes
+   and only counts the draws whose word is not 0. */
 static void program(int reads, DWORD compare)
 {
-	memset(&g_def, 0, sizeof(g_def));
-	g_def.PSTextureModes = reads ? 1 : 0;
-	g_def.PSCombinerCount = 0x11100;
-	g_def.PSCompareMode = compare;
-	g_def.PSFinalCombinerInputsABCD = reads ? 8 : 4;
-	g_def.PSFinalCombinerInputsEFG = (0x10 | (reads ? 8 : 4)) << 8;
-	D3DDevice_SetPixelShaderProgram(&g_def);
+	show_register(&g_def, reads ? MODE_FLAT : 0, reads ? T0 : V0, 0, compare);
 }
 
 /* the first stage's texel under the fog: the final sum weighs it against
-   the fog's colour by the fog factor (A the fog register's alpha, B the
-   texel, C the fog's colour) */
+   the fog's color by the fog factor (A the fog register's alpha, B the
+   texel, C the fog's color) */
 static void fog_program(void)
 {
 	memset(&g_def, 0, sizeof(g_def));
-	g_def.PSTextureModes = 1;
-	g_def.PSCombinerCount = 0x11100;
-	g_def.PSFinalCombinerInputsABCD = (0x13u << 24) | (8u << 16) | (3u << 8);
-	g_def.PSFinalCombinerInputsEFG = 0x18u << 8;
+	g_def.PSTextureModes = MODE_FLAT;
+	g_def.PSCombinerCount = FINAL_COMBINER_ONLY;
+	g_def.PSFinalCombinerInputsABCD = combiner_inputs(ALPHA_INPUT | FOG_REGISTER, T0, FOG_REGISTER);
+	g_def.PSFinalCombinerInputsEFG = (ALPHA_INPUT | T0) << 8;
 	D3DDevice_SetPixelShaderProgram(&g_def);
 }
 
@@ -86,8 +91,11 @@ static DWORD pixel(int x, int y)
    those of the three calls counted apart */
 static unsigned long row[5], totals[6], others[3];
 
-/* whether a state (a render state where STAGE is below 0) has these counts: its
-   sets by their four kinds, and the draws made under a value of the last two */
+/* Return 1 if all five counts for this state match. A negative stage selects
+   a render state. The first four counts cover values the device uses (done),
+   values that match what it does anyway (same), unknown values of states it
+   reads (value), and other settings it ignores (over). The last count covers
+   draws affected by a setting in the value or over group. */
 static int row_is(int stage, DWORD state, unsigned long done, unsigned long same, unsigned long value,
 	unsigned long over, unsigned long draws)
 {
@@ -117,7 +125,7 @@ static int totals_are(unsigned long draws, unsigned long clears, unsigned long b
 static D3DTexture *g_texture;
 
 /* the targets, the program and the states of the scene, and a texture of one
-   colour on the first stage */
+   color on the first stage */
 static void set_scene(void)
 {
 	D3DLOCKED_RECT r;
@@ -127,24 +135,20 @@ static void set_scene(void)
 	load_own_program(texture_program, 1);
 	set_window_constants(WIDTH, HEIGHT, DEPTH_STEPS);
 	set_viewport(0, 0, WIDTH, HEIGHT);
-	D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, 0x1010101);
+	D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, WRITE_ALL);
 	D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, 0);
 	D3DDevice_SetRenderState(D3DRS_ALPHATESTENABLE, 0);
 	D3DDevice_SetRenderState(D3DRS_ZENABLE, 0);
 	D3DDevice_SetRenderState(D3DRS_STENCILENABLE, 0);
 	D3DDevice_SetRenderState(D3DRS_CULLMODE, 0);
-	g_texture = D3DDevice_CreateTexture2(16, 16, 1, 1, 0, (D3DFORMAT)0x12, D3DRTYPE_TEXTURE);
+	g_texture = D3DDevice_CreateTexture2(16, 16, 1, 1, 0, LINEAR_ARGB, D3DRTYPE_TEXTURE);
 	D3DTexture_LockRect(g_texture, 0, &r, NULL, 0);
 	for (int y = 0; y < 16; y++)
 		for (int x = 0; x < 16; x++)
 			((DWORD *)((BYTE *)r.pBits + y * r.Pitch))[x] = 0xff40c080u;
 	D3DTexture_UnlockRect(g_texture, 0);
 	/* (the third address mode is left as it is: a flat read does not use it) */
-	D3DDevice_SetTextureStageState(0, D3DTSS_ADDRESSU, D3DTADDRESS_CLAMP);
-	D3DDevice_SetTextureStageState(0, D3DTSS_ADDRESSV, D3DTADDRESS_CLAMP);
-	D3DDevice_SetTextureStageState(0, D3DTSS_MAGFILTER, D3DTEXF_POINT);
-	D3DDevice_SetTextureStageState(0, D3DTSS_MINFILTER, D3DTEXF_POINT);
-	D3DDevice_SetTextureStageState(0, D3DTSS_MIPFILTER, D3DTEXF_NONE);
+	set_sampler_filters(0, D3DTEXF_POINT, D3DTEXF_NONE, D3DTADDRESS_CLAMP, D3DTADDRESS_CLAMP);
 	D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAKILL, 0);
 	D3DDevice_SetTexture(0, g_texture);
 	program(1, 0);
@@ -153,21 +157,21 @@ static void set_scene(void)
 /* Clear the scene and draw its first textured square with three unsupported states or values. */
 static void start_sample_scene(void)
 {
-	D3DDevice_Clear(0, NULL, 0xf3, 0xff102030, 1.0f, 0);
-	D3DDevice_SetRenderState(D3DRS_FILLMODE, 0x1b01);
-	D3DDevice_SetRenderState(D3DRS_SRCBLEND, 0x309);
+	D3DDevice_Clear(0, NULL, CLEAR_ALL, 0xff102030, 1.0f, 0);
+	D3DDevice_SetRenderState(D3DRS_FILLMODE, WIREFRAME_FILL);
+	D3DDevice_SetRenderState(D3DRS_SRCBLEND, UNKNOWN_BLEND_FACTOR);
 	D3DDevice_SetTextureStageState(0, D3DTSS_COLORKEYOP, 1);
 	sheet(100, 100, 0xffffffff);
 }
 
-enum { SAMPLE_TEXEL = 116 * WIDTH + 116, SAMPLE_COLOUR = 116 * WIDTH + 216, SAMPLE_CLEAR = 116 * WIDTH + 300 };
+enum { SAMPLE_TEXEL = 116 * WIDTH + 116, SAMPLE_COLOR = 116 * WIDTH + 216, SAMPLE_CLEAR = 116 * WIDTH + 300 };
 
 /* Report the textured square, the bare square and the background from one readback. */
 static void report_samples(void)
 {
 	port_backend_read_back_buffer((unsigned char *)g_pixels, sizeof(g_pixels));
 	printf("note pixel %08lx %08lx %08lx\n", (unsigned long)g_pixels[SAMPLE_TEXEL],
-		(unsigned long)g_pixels[SAMPLE_COLOUR], (unsigned long)g_pixels[SAMPLE_CLEAR]);
+		(unsigned long)g_pixels[SAMPLE_COLOR], (unsigned long)g_pixels[SAMPLE_CLEAR]);
 }
 
 /* without the setting: the same scene, and nothing counted */
@@ -188,7 +192,7 @@ static void nothing_counted(void)
 static void three_kinds(void)
 {
 	TEST_CHECK("passed", "a read state with a value its reader knows: done", row_is(-1, D3DRS_CULLMODE, 1, 0, 0, 0, 0));
-	D3DDevice_Clear(0, NULL, 0xf3, 0xff102030, 1.0f, 0);
+	D3DDevice_Clear(0, NULL, CLEAR_ALL, 0xff102030, 1.0f, 0);
 	TEST_CHECK("passed", "a clear is counted", totals_are(0, 1, 0, 0, 0, 0));
 	/* lighting off is what a device of vertex programs does anyway */
 	D3DDevice_SetRenderState(D3DRS_LIGHTING, 0);
@@ -198,7 +202,7 @@ static void three_kinds(void)
 	TEST_CHECK("passed", "the same state with another value: over", row_is(-1, D3DRS_LIGHTING, 0, 1, 0, 1, 0));
 	D3DDevice_SetRenderState(D3DRS_LIGHTING, 0);
 	/* triangles as lines (0x1b01) where the device fills them */
-	D3DDevice_SetRenderState(D3DRS_FILLMODE, 0x1b01);
+	D3DDevice_SetRenderState(D3DRS_FILLMODE, WIREFRAME_FILL);
 	TEST_CHECK("passed", "a state not read, with another value: over", row_is(-1, D3DRS_FILLMODE, 0, 0, 0, 1, 0));
 	sheet(100, 100, 0xffffffff);
 	TEST_CHECK("passed", "a draw under it is counted for it", row_is(-1, D3DRS_FILLMODE, 0, 0, 0, 1, 1) &&
@@ -211,23 +215,25 @@ static void three_kinds(void)
 		row_is(-1, D3DRS_FILLMODE, 0, 1, 0, 1, 1));
 }
 
-/* a state read before the game set it */
+/* Check which draws are counted for a state that they read before the game has set it.
+   At the end, check a state that graphics_passed.c has no rule for. */
 static void states_never_set(void)
 {
 	/* Both draws in three_kinds read the unset depth clip control and the
-	   cull mode set by set_scene. Neither uses the depth test, lines or stage 1. */
+	   cull mode set by set_scene. Neither uses the depth test, points or stage 1. */
 	TEST_CHECK("passed", "a read state never set: each draw is counted for it",
 		port_passed_unset_of(-1, D3DRS_DEPTHCLIPCONTROL) == 2);
 	TEST_CHECK("passed", "a state that was set: none", port_passed_unset_of(-1, D3DRS_CULLMODE) == 0 &&
-		port_passed_unset_of(-1, D3DRS_COLORWRITEENABLE) == 0 && port_passed_unset_of(0, D3DTSS_ADDRESSU) == 0);
+		port_passed_unset_of(-1, D3DRS_COLORWRITEENABLE) == 0 && port_passed_unset_of(-1, D3DRS_LINEWIDTH) == 0 &&
+		port_passed_unset_of(0, D3DTSS_ADDRESSU) == 0);
 	TEST_CHECK("passed", "a state read under a switch that is off, or by another kind of draw: none",
-		port_passed_unset_of(-1, D3DRS_ZFUNC) == 0 && port_passed_unset_of(-1, D3DRS_LINEWIDTH) == 0 &&
+		port_passed_unset_of(-1, D3DRS_ZFUNC) == 0 && port_passed_unset_of(-1, D3DRS_POINTSPRITEENABLE) == 0 &&
 		port_passed_unset_of(-1, D3DRS_SHADOWFUNC) == 0);
 	TEST_CHECK("passed", "a state not read: none", port_passed_unset_of(-1, D3DRS_SPECULARENABLE) == 0);
 	TEST_CHECK("passed", "a stage state never set, on the stage the draws read",
 		port_passed_unset_of(0, D3DTSS_MAXANISOTROPY) == 2);
 	TEST_CHECK("passed", "and on a stage they do not read: none", port_passed_unset_of(1, D3DTSS_MAXANISOTROPY) == 0);
-	TEST_CHECK("passed", "a stage state read by another kind of read (the border's colour, the pushing mode's "
+	TEST_CHECK("passed", "a stage state read by another kind of read (the border's color, the pushing mode's "
 		"matrix): none",
 		port_passed_unset_of(0, D3DTSS_BORDERCOLOR) == 0 && port_passed_unset_of(0, D3DTSS_BUMPENVMAT00) == 0);
 	D3DDevice_SetRenderState(D3DRS_DEPTHCLIPCONTROL, 0);
@@ -238,18 +244,20 @@ static void states_never_set(void)
 	TEST_CHECK("passed", "once set, no draw more", port_passed_unset_of(-1, D3DRS_DEPTHCLIPCONTROL) == 2);
 	TEST_CHECK("passed", "with the depth test on, its function is read", port_passed_unset_of(-1, D3DRS_ZFUNC) == 1);
 	/* a state the game's source does not name */
-	D3DDevice_SetRenderState((D3DRENDERSTATETYPE)0x60, 7);
+	D3DDevice_SetRenderState((D3DRENDERSTATETYPE)UNKNOWN_RENDER_STATE, 7);
 	sheet(100, 100, 0xffffffff);
-	TEST_CHECK("passed", "a state with no rule: over, and its draws counted", row_is(-1, 0x60, 0, 0, 0, 1, 1));
-	D3DDevice_SetRenderState((D3DRENDERSTATETYPE)0x60, 0);
+	TEST_CHECK("passed", "a state with no rule: over, and its draws counted", row_is(-1, UNKNOWN_RENDER_STATE, 0, 0, 0, 1, 1));
+	D3DDevice_SetRenderState((D3DRENDERSTATETYPE)UNKNOWN_RENDER_STATE, 0);
 }
 
-/* a reader's value, and the reader's switch */
+/* Check that the device counts an unknown blend factor when it is set
+   and counts draws under that factor only while blending is on.
+   Check that a draw reads the blend color only with a constant factor. */
 static void values_and_switches(void)
 {
-	/* 0x309 is just past the recognised range 0x300 to 0x308.
+	/* 0x309 is just past the recognized range 0x300 to 0x308.
 	   The blend uses its default factor of 1. */
-	D3DDevice_SetRenderState(D3DRS_SRCBLEND, 0x309);
+	D3DDevice_SetRenderState(D3DRS_SRCBLEND, UNKNOWN_BLEND_FACTOR);
 	TEST_CHECK("passed", "a read state with a value its reader does not know: value",
 		row_is(-1, D3DRS_SRCBLEND, 0, 0, 1, 0, 0));
 	sheet(100, 100, 0xffffffff);
@@ -264,8 +272,8 @@ static void values_and_switches(void)
 	sheet(100, 100, 0xffffffff);
 	D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, 0);
 	TEST_CHECK("passed", "a factor the reader knows: done, and no draw more", row_is(-1, D3DRS_SRCBLEND, 1, 0, 1, 0, 2));
-	/* the blend's constant colour, never set: three draws were blended, none by it */
-	TEST_CHECK("passed", "the blend's colour, not set: not read by a blend with no constant factor",
+	/* the blend's constant color, never set: three draws were blended, none by it */
+	TEST_CHECK("passed", "the blend's color, not set: not read by a blend with no constant factor",
 		port_passed_unset_of(-1, D3DRS_BLENDCOLOR) == 0);
 	D3DDevice_SetRenderState(D3DRS_SRCBLEND, D3DBLEND_CONSTANTCOLOR);
 	D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, 1);
@@ -275,10 +283,13 @@ static void values_and_switches(void)
 	TEST_CHECK("passed", "and read by one with a constant factor", port_passed_unset_of(-1, D3DRS_BLENDCOLOR) == 1);
 }
 
-/* a stage's states */
+/* Check that an ignored color key counts against a draw only when
+   the draw reads that stage's texture. Also check how the device
+   counts coordinate choices, unknown address modes and reads of
+   unset stage states. */
 static void stage_states(void)
 {
-	/* a colour key: the texel's own colour is drawn, not the key's answer */
+	/* a color key: the texel's own color is drawn, not the key's answer */
 	D3DDevice_SetTextureStageState(0, D3DTSS_COLORKEYOP, 1);
 	D3DDevice_SetTextureStageState(1, D3DTSS_COLORKEYOP, 1);
 	TEST_CHECK("passed", "a stage state not read, with another value: over",
@@ -305,34 +316,34 @@ static void stage_states(void)
 	sheet(100, 100, 0xffffffff);
 	TEST_CHECK("passed", "a stage state's value its reader does not know: value, its draw counted",
 		row_is(0, D3DTSS_ADDRESSU, 1, 0, 1, 0, 1));
-	/* the border's address mode reads the border's colour, which was never set */
+	/* the border's address mode reads the border's color, which was never set */
 	D3DDevice_SetTextureStageState(0, D3DTSS_ADDRESSU, D3DTADDRESS_BORDER);
 	sheet(100, 100, 0xffffffff);
-	TEST_CHECK("passed", "with the border's address mode the border's colour is read",
+	TEST_CHECK("passed", "with the border's address mode the border's color is read",
 		port_passed_unset_of(0, D3DTSS_BORDERCOLOR) == 1);
 	D3DDevice_SetTextureStageState(0, D3DTSS_ADDRESSU, D3DTADDRESS_CLAMP);
 	TEST_CHECK("passed", "the third address mode, not set: not read by a flat texture's read",
 		port_passed_unset_of(0, D3DTSS_ADDRESSW) == 0);
 }
 
-/* the draws whose program reads the fog register, and those of them whose
-   vertex program writes no fog output */
+/* Check the count of draws with fog on whose pixel program reads the fog register,
+   and the count of those among them whose vertex program writes no fog output. */
 static void fog_factor(void)
 {
 	unsigned long fog[2];
 	port_passed_fog(fog);
 	TEST_CHECK("passed", "control: no draw has read the fog register", fog[0] == 0 && fog[1] == 0);
-	/* the fog's colour, not set yet: read with fog on by a program that
+	/* the fog's color, not set yet: read with fog on by a program that
 	   reads the fog register, and by no other */
 	D3DDevice_SetRenderState(D3DRS_FOGENABLE, 1);
 	sheet(400, 100, 0xffffffff);
-	TEST_CHECK("passed", "the fog's colour, not set: not read by a program that does not read the fog register",
+	TEST_CHECK("passed", "the fog's color, not set: not read by a program that does not read the fog register",
 		port_passed_unset_of(-1, D3DRS_FOGCOLOR) == 0);
 	fog_program();
 	sheet(400, 100, 0xffffffff);
 	TEST_CHECK("passed", "and read by one that does", port_passed_unset_of(-1, D3DRS_FOGCOLOR) == 1);
 	port_passed_fog(fog);
-	/* this test's vertex program writes a place, a colour and one
+	/* this test's vertex program writes a place, a color and one
 	   stage's coordinates, and no fog output */
 	TEST_CHECK("passed", "with fog on such a draw is counted, and as one whose vertex program wrote no fog output",
 		fog[0] == 1 && fog[1] == 1);
@@ -346,7 +357,7 @@ static void fog_factor(void)
 	sheet(400, 100, 0xffffffff);
 	port_passed_fog(fog);
 	TEST_CHECK("passed", "with fog on it is again", fog[0] == 2 && fog[1] == 2);
-	TEST_CHECK("passed", "the factor is then 1: the pixel is the texel, with nothing of the fog's colour",
+	TEST_CHECK("passed", "the factor is then 1: the pixel is the texel, with nothing of the fog's color",
 		pixel(416, 116) == 0xff40c080);
 	program(1, 0);
 	sheet(400, 100, 0xffffffff);
@@ -375,17 +386,18 @@ static void picture_and_totals(void)
 	TEST_CHECK("passed", "a draw whose program has a compare word", totals_are(draws + 3, 2, 2, 1, 1, 0));
 	program(1, 0);
 	report_samples();
-	TEST_CHECK("passed", "the scene is drawn as the device draws it: the texel, the bare colour, the clear",
-		g_pixels[SAMPLE_TEXEL] == 0xff40c080 && g_pixels[SAMPLE_COLOUR] == 0xff0000ff &&
+	TEST_CHECK("passed", "the scene is drawn as the device draws it: the texel, the bare color, the clear",
+		g_pixels[SAMPLE_TEXEL] == 0xff40c080 && g_pixels[SAMPLE_COLOR] == 0xff0000ff &&
 		g_pixels[SAMPLE_CLEAR] == 0xff102030);
 	/* a clear of the depth alone, then one with a bit past the six known */
-	D3DDevice_Clear(0, NULL, 1, 0, 1.0f, 0);
+	D3DDevice_Clear(0, NULL, CLEAR_DEPTH, 0, 1.0f, 0);
 	TEST_CHECK("passed", "a clear of known bits has no unknown one", totals_are(draws + 3, 3, 2, 1, 1, 0));
-	D3DDevice_Clear(0, NULL, 0x101, 0, 1.0f, 0);
+	D3DDevice_Clear(0, NULL, CLEAR_DEPTH | 0x100, 0, 1.0f, 0);
 	TEST_CHECK("passed", "a clear with a bit the clear does not know", totals_are(draws + 3, 4, 2, 1, 1, 1));
 }
 
-/* the scissors, the back buffer's scale and the constant mode */
+/* Check that calls for scissors, the back buffer's scale and the constant mode are
+   counted only when their arguments differ from the game's own. */
 static void calls_counted_apart(void)
 {
 	port_passed_others(others);
@@ -393,7 +405,7 @@ static void calls_counted_apart(void)
 	static LONG rectangle[4] = { 10, 10, 20, 20 };
 	D3DDevice_SetScissors(0, FALSE, NULL);
 	D3DDevice_SetBackBufferScale(1.0f, 1.0f);
-	D3DDevice_SetShaderConstantMode(0x11);
+	D3DDevice_SetShaderConstantMode(D3DSCM_192CONSTANTS | D3DSCM_NORESERVEDCONSTANTS);
 	port_passed_others(others);
 	TEST_CHECK("passed", "the game's own three calls are not counted", !others[0] && !others[1] && !others[2]);
 	D3DDevice_SetScissors(1, FALSE, rectangle);
@@ -401,15 +413,16 @@ static void calls_counted_apart(void)
 	D3DDevice_SetBackBufferScale(0.5f, 1.0f);
 	D3DDevice_SetBackBufferScale(1.0f, 1.0f);
 	D3DDevice_SetShaderConstantMode(0);
-	D3DDevice_SetShaderConstantMode(0x11);
+	D3DDevice_SetShaderConstantMode(D3DSCM_192CONSTANTS | D3DSCM_NORESERVEDCONSTANTS);
 	port_passed_others(others);
 	TEST_CHECK("passed", "a scissor rectangle, a smaller back buffer and another constant mode are, once each",
 		others[0] == 1 && others[1] == 1 && others[2] == 1);
 }
 
-/* Register put_aside first so it runs after the report's exit handler.
-   Rename the final report, then give the drawing thread time to expose
-   any further write at the original path. */
+/* In "beside" mode, rename the final report at exit, then give the drawing
+   thread time to expose any further write at the original path.
+   Register put_aside before the report registers its own exit handler, so
+   that put_aside runs after it. */
 extern "C" int __cdecl atexit(void (__cdecl *function)(void));
 extern "C" int __cdecl rename(const char *from, const char *to);
 static void __cdecl put_aside(void)
@@ -418,13 +431,14 @@ static void __cdecl put_aside(void)
 	char aside[1100];
 	sprintf(aside, "%s.last", path);
 	rename(path, aside);
-	usleep(200000);
+	usleep(DRAW_AFTER_RENAME_US);
 }
 
 extern "C" int __cdecl pthread_create(unsigned long *thread, void const *attributes,
 	void *(__cdecl *start)(void *), void *argument);
 
-/* In "full" mode the disk takes nothing more: every write to a file fails from here on. */
+/* Simulate a full disk by setting the file size limit to zero.
+   Writes that would grow a file fail. */
 struct file_limit { unsigned long now, most; };
 extern "C" int __cdecl setrlimit(int which, file_limit const *limit);
 typedef void (__cdecl *signal_answer)(int);
@@ -438,9 +452,9 @@ static void fill_the_disk()
 }
 
 /* In "beside" mode, exit from this thread while the main thread draws. */
-static void *__cdecl ends(void *)
+static void *__cdecl end_program(void *)
 {
-	usleep(100000);
+	usleep(DRAW_BEFORE_EXIT_US);
 	port_vulkan_end();
 	exit(test_failures != 0);
 	return NULL;
@@ -485,7 +499,7 @@ int main(int count, char **words)
 	if (beside)
 	{
 		unsigned long thread;
-		if (pthread_create(&thread, NULL, ends, NULL) != 0)
+		if (pthread_create(&thread, NULL, end_program, NULL) != 0)
 			return 1;
 		for (;;)
 			sheet(300, 300, 0xff00ff00);
