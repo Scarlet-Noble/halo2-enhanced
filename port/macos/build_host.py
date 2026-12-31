@@ -27,7 +27,7 @@ LEFT_OUT = re.compile(r"windows|alsa\.c|pulse\.c|evdev|older_linux|arm_faults|ss
                       r"runtime/player|"
                       r"library/(blocks|checksum|encode|pages)|online/voice_")
 # libm: the same rules on both sides, and no addresses
-MATH = "acos asin atan atan2 cos exp fmod log log10 pow sin sqrt tan".split()
+MATH = "acos asin atan atan2 ceil cos exp floor fmod log log10 pow sin sqrt tan".split()
 
 # llvm-nm reports local and global names in the image, but only exported code and data for the host table.
 IMAGE_DEFINITIONS = "BbDdRrGgSsTtWwVv"
