@@ -2614,6 +2614,11 @@ static int port_shadow_eye_enclosed(float const eye[3])
 	return hits >= PORT_ENCLOSED_LEAST;
 }
 
+/* Whether the camera of the last picture was inside a craft of a cutscene, and of this one. With the little that is left on a
+   body's own shaded side, a marine sitting in a Pelican was black */
+static int port_eye_in_craft, port_eye_in_craft_next;
+#define PORT_SHADOW_LEFT_IN_CRAFT 178     /* (of 255, as in Cairo's cutscenes) */
+
 static int port_shadow_eye_within(void)
 {
 	float low[3] = { INFINITY, INFINITY, INFINITY }, high[3] = { -INFINITY, -INFINITY, -INFINITY };
@@ -2637,7 +2642,12 @@ static int port_shadow_eye_within(void)
 	}
 	radius_squared = port_shadow_dot(half, half);
 	if (radius_squared > 1.0f && fabsf(to[0]) < half[0] && fabsf(to[1]) < half[1] && fabsf(to[2]) < half[2])
-		return port_shadow_eye_enclosed(eye);
+	{
+		int const enclosed = port_shadow_eye_enclosed(eye);
+		if (enclosed && shadow.vehicle)
+			port_eye_in_craft_next = 1;
+		return enclosed;
+	}
 	return !shadow.keeps_dark_side && radius_squared <= PORT_CLOSE_UP_LARGEST * PORT_CLOSE_UP_LARGEST &&
 		port_shadow_dot(to, to) < radius_squared;
 }
@@ -4568,6 +4578,8 @@ void port_stencil_shadow_objects(void)
 		port_stencil_shadow_fills_wait();
 	memcpy(port_lamps_seen, port_lamps_next, sizeof(port_lamps_seen));
 	port_lamps_seen_count = port_lamps_seen_next;
+	port_eye_in_craft = port_eye_in_craft_next;
+	port_eye_in_craft_next = 0;
 	port_lamps_seen_next = port_lamps_ahead_count = 0;
 	port_lamps_given = 0;
 	kept.object_count = 0;
@@ -4583,6 +4595,8 @@ void port_stencil_shadow_object(int32_t object, float strength, int seen, int ki
 	shadow.keeps_dark_side = (kind & 2) != 0;
 	shadow.in_cutscene = (kind & 4) != 0;
 	shadow.own_left = (float)(kind >> 8 & 255) / 255.0f;
+	if (port_eye_in_craft && shadow.in_cutscene && !(kind & (1 | 8)) && (kind >> 8 & 255) < PORT_SHADOW_LEFT_IN_CRAFT)
+		shadow.own_left = PORT_SHADOW_LEFT_IN_CRAFT / 255.0f;
 	shadow.body = -1;
 	{
 		float const in_shadow = (float)(kind >> 24 & 127) / 127.0f, covered = port_shadow_covered(object & 0xffff);
