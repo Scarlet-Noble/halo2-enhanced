@@ -719,29 +719,11 @@ static long trailer_caster(s_object_common_datum const *object)
 	real const over = object->position.z - object->bounds_center.z;
 	return object->object_type == _object_kind_scenery && over > k_trailer_bomb_away && object->bounds_radius > 0.8f ? k_trailer_bomb : k_trailer_no_caster;
 }
-/* What is left of a character's light in their own shade in Cairo's cutscenes, of 255, but not in the trailer's rooms. With
-   the little that is left elsewhere, a white dress coat had hard pale patches and a dark face could not be seen */
-#define k_cairo_left_on_body 178
-#define k_cairo_left_in_the_dim 235        /* (and nearly all of it where there is little light to take) */
-static long stencil_shadow_cairo_body(long left, s_lighting_record const *lighting)
+/* Solid shadows: a character's own shade is as dark in a cutscene as in play. But for the front shot of Chief at the
+   trailer's lever, which has the game's own light */
+static long stencil_shadow_cutscene_body(long left)
 {
-	if (trailer_face_shot())
-		return 255;
-	/* (and so in the cutscenes of the Oracle, the Quarantine Zone and High Charity: with a fifth left, black armor in a dim hall
-	   was black, and Chief beside Cortana was flat blue, for the warm light on him is not the one that casts) */
-	char const *const name = cache_file_globals.header.name;
-	bool const level_keeps_light = g_cutscene_globals && g_cutscene_globals->is_playing && cache_file_globals.loaded &&
-		(!strncmp(name, "01", 2) || ((!strncmp(name, "04b", 3) || !strncmp(name, "06b", 3) || !strncmp(name, "07b", 3)))) &&
-		!trailer_scene_plays();
-	if (!level_keeps_light)
-		return left;
-	real const all = stencil_brightness(&lighting->primary_color) + stencil_brightness(&lighting->secondary_color) +
-		stencil_brightness(&lighting->ambient_color);
-	real const dim = (0.40f - all) / (0.40f - 0.24f);
-	/* (High Charity: nearly all, or Chief's visor turns from gold to brown beside Cortana) */
-	long const least = !strncmp(name, "07b", 3) ? k_cairo_left_in_the_dim : k_cairo_left_on_body +
-		(long)((k_cairo_left_in_the_dim - k_cairo_left_on_body) * (dim < 0.0f ? 0.0f : dim > 1.0f ? 1.0f : dim));
-	return left < least ? least : left;
+	return trailer_face_shot() ? 255 : left;
 }
 /* light that comes from less than this over the floor (or from below, as the script has it twice) leaves no shadow there */
 #define k_trailer_flat -0.2f
@@ -1016,6 +998,9 @@ bool __stdcall object_shadow_render(long object_index, real input_alpha)
 				bool includes_children = object->object_type != _object_kind_vehicle || port_stencil_shadow_all_lights();
 				real strength = !lighting ? 0.0f : !port_stencil_shadow_all_lights() ? lighting->shadow_intensity :
 					stencil_shadow_object_strength(lighting, object->object_type) * stencil_shadow_not_glow(lighting);
+				/* (solid: any shadow of a fifth or more is a full one, and a weaker one still fades out) */
+				if (port_stencil_shadow_all_lights())
+					strength = strength * 5.0f < 1.0f ? strength * 5.0f : 1.0f;
 				long const trailer = lighting ? trailer_caster(object) : k_trailer_no_caster;
 				if (trailer == k_trailer_bomb && strength < k_trailer_bomb_least)
 					strength = k_trailer_bomb_least;
@@ -1037,7 +1022,7 @@ bool __stdcall object_shadow_render(long object_index, real input_alpha)
 								(object->object_type == _object_kind_vehicle ? k_stencil_object_is_vehicle : 0) |
 								(stencil_shadow_flies(object) ? k_stencil_object_flies : 0) |
 								((object->object_type == _object_kind_biped || object->object_type == _object_kind_creature) && port_stencil_shadow_all_lights() ?
-									stencil_shadow_cairo_body(stencil_shadow_left_on_body(object_index, lighting, false), lighting) << 8 | stencil_shadow_body_weight(object) << 16 |
+									stencil_shadow_cutscene_body(stencil_shadow_left_on_body(object_index, lighting, false)) << 8 | stencil_shadow_body_weight(object) << 16 |
 									(stencil_shadow_left_on_body(object_index, lighting, true) >> 1) << 24 : 0));
 						// Fit a cylinder around the object and its attachments along the shadow direction.
 						vector3f const *direction = &lighting->shadow_direction;
