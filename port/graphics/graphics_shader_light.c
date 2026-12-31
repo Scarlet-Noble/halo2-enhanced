@@ -433,7 +433,7 @@ static void port_wall_lamps_light(struct port_fragment *f)
 	uint32_t const zero = port_const_f(s, 0.0f), one = port_const_f(s, 1.0f), coord = port_load(s, s->t_vec4, f->frag_coord);
 	uint32_t const w = port_inverse(s, port_extract(s, coord, 3));
 	uint32_t place[2], rows[3], at[3], along[3], down[3], normal[3], length, turn, side, number, number_next, count, light[3], sum[3];
-	uint32_t before, header, test, body, near, after, end, vector, to[3], away, part, lit, facing;
+	uint32_t before, header, test, body, near, after, again, end, vector, to[3], away, part, lit, facing;
 	int c;
 	for (c = 0; c < 2; c++)
 	{
@@ -465,7 +465,7 @@ static void port_wall_lamps_light(struct port_fragment *f)
 		normal[c] = port_mul(s, normal[c], turn);
 
 	before = port_new_id(s), header = port_new_id(s), test = port_new_id(s), body = port_new_id(s), near = port_new_id(s);
-	after = port_new_id(s), end = port_new_id(s), number = port_new_id(s), number_next = port_new_id(s);
+	after = port_new_id(s), again = port_new_id(s), end = port_new_id(s), number = port_new_id(s), number_next = port_new_id(s);
 	for (c = 0; c < 3; c++)
 	{
 		light[c] = port_new_id(s);
@@ -475,10 +475,10 @@ static void port_wall_lamps_light(struct port_fragment *f)
 	PORT_OP(s, &s->code, OP_LABEL, before);
 	PORT_OP(s, &s->code, OP_BRANCH, header);
 	PORT_OP(s, &s->code, OP_LABEL, header);
-	PORT_OP(s, &s->code, OP_PHI, s->t_int, number, port_const_int(s, 0), before, number_next, after);
+	PORT_OP(s, &s->code, OP_PHI, s->t_int, number, port_const_int(s, 0), before, number_next, again);
 	for (c = 0; c < 3; c++)
-		PORT_OP(s, &s->code, OP_PHI, s->t_float, light[c], zero, before, sum[c], after);
-	PORT_OP(s, &s->code, 246u, end, after, 0);                                /* (the loop's merge) */
+		PORT_OP(s, &s->code, OP_PHI, s->t_float, light[c], zero, before, sum[c], again);
+	PORT_OP(s, &s->code, 246u, end, again, 0);                                /* (the loop's merge) */
 	PORT_OP(s, &s->code, OP_BRANCH, test);
 	PORT_OP(s, &s->code, OP_LABEL, test);
 	PORT_OP(s, &s->code, OP_BRANCH_IF, port_relation(s, OP_FLESS, port_unary(s, OP_CONVERT_S_TO_F, s->t_float, number), count), body, end);
@@ -492,9 +492,11 @@ static void port_wall_lamps_light(struct port_fragment *f)
 		away = port_wall_lamps_dot(s, to, to);
 		part = port_sub(s, one, port_mul(s, away, port_extract(s, vector, 3)));
 		facing = port_wall_lamps_dot(s, to, normal);
+		/* (the condition first: nothing may stand between the merge and its branch, and a card's compiler can crash on it) */
+		lit = port_binary_bool(s, OP_AND, port_relation(s, OP_FGREATER, part, zero),
+			port_relation(s, OP_FGREATER, facing, zero));
 		PORT_OP(s, &s->code, OP_MERGE, after, 0);
-		PORT_OP(s, &s->code, OP_BRANCH_IF, port_binary_bool(s, OP_AND, port_relation(s, OP_FGREATER, part, zero),
-			port_relation(s, OP_FGREATER, facing, zero)), near, after);
+		PORT_OP(s, &s->code, OP_BRANCH_IF, lit, near, after);
 		PORT_OP(s, &s->code, OP_LABEL, near);
 		vector = port_wall_lamps_vector(f, port_binary_int(s, OP_IADD, first, port_const_int(s, 1)));
 		lit = port_mul(s, port_mul(s, part, part), port_mul(s, facing,
@@ -506,6 +508,9 @@ static void port_wall_lamps_light(struct port_fragment *f)
 		for (c = 0; c < 3; c++)
 			PORT_OP(s, &s->code, OP_PHI, s->t_float, sum[c], light[c], body, lamp[c], near);
 	}
+	/* (a block of its own goes round: the branch above may not join where the loop continues) */
+	PORT_OP(s, &s->code, OP_BRANCH, again);
+	PORT_OP(s, &s->code, OP_LABEL, again);
 	PORT_OP(s, &s->code, OP_IADD, s->t_int, number_next, number, port_const_int(s, 1));
 	PORT_OP(s, &s->code, OP_BRANCH, header);
 	PORT_OP(s, &s->code, OP_LABEL, end);
