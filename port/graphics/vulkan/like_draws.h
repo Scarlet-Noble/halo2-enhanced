@@ -23,7 +23,8 @@ static int port_vk_held_takes(VkPipeline pipeline, VkRect2D const *scissor, floa
 		if (port_vk_held.views[stage] != (textures[stage] ? textures[stage]->view : VK_NULL_HANDLE) ||
 			port_vk_held.samplers[stage] != samplers[stage])
 			return 0;
-	return memcmp(port_vk_uniforms[0], port_vk_uniforms[1], sizeof(port_vk_uniforms[0])) == 0;
+	/* (the same pipeline: both have lamps or neither) */
+	return memcmp(port_vk_uniforms[0], port_vk_uniforms[1], port_vk_uniforms_size) == 0;
 }
 
 /* Copies the pixel state and disables work unnecessary for a depth-only pass. Blending has no effect.

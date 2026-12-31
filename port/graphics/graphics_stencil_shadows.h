@@ -19,6 +19,16 @@ int port_stencil_shadow_draw(D3DPRIMITIVETYPE primitive, struct port_vertex_out 
 void port_stencil_shadow_test(int on);
 /* The states and the pixel program of such a surface set (1), and the game's put back (0) */
 void port_stencil_shadow_sunless(int on);
+/* The white lamps of the level that light the surface at hand in the draw of its painted light (stencil_shadow_objects.cpp):
+   the texture stage that reads that light, -1 for none; the texture there; and each lamp's place, one over its reach
+   squared, its colour and one more */
+struct port_wall_lamps
+{
+	int can, stage, count;       /* can: the shaders are those that do it */
+	struct D3DBaseTexture *texture;
+	float lamps[30][8];
+};
+extern struct port_wall_lamps port_wall_lamps;
 int port_stencil_shadow_second(int on);
 /* what of a piece of the level is drawn for the lamp at hand, 0 for nothing */
 int port_stencil_shadow_some(D3DPRIMITIVETYPE *primitive, unsigned *count, uint16_t const **indices);

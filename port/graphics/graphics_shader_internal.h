@@ -378,6 +378,7 @@ struct port_fragment
 	/* the depth buffer's depth part as an input attachment (with
 	   key->depth_read): the variable */
 	uint32_t depth_target;
+	uint32_t lamps[3];           /* with key->lamps: the light of the lamps at the pixel */
 	uint32_t lods[PORT_TEXTURE_STAGES];   /* the level of detail of each stage's read */
 	/* each stage's four coordinates at the pixel and their changes across
 	   one pixel in x and in y, from the triangle's planes, for the stages

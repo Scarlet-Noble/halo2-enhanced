@@ -66,6 +66,9 @@ static inline __m128 port_vk_light_places(__m128 at)
 		_mm_set1_ps(1.0f / (float)port_vk_half));
 }
 
+/* the draw's shader reads w (port_wall_lamps_light): it is given where the corners' are all the same too */
+static int port_vk_corners_own_w;
+
 PORT_VK_WIDE void port_vk_light_store(struct port_vk_corners const *from, __m128 x, __m128 y, __m128 z, __m128 over,
 	float *out)
 {
@@ -110,7 +113,7 @@ PORT_VK_WIDE int port_vk_light_within(struct port_pixel_state const *pixel, stru
 		return 0;
 	if (pixel->depth == 2)
 		z = port_vk_light_depth_w(pixel, w);
-	over = (_mm_movemask_ps(_mm_cmpeq_ps(w, _mm_shuffle_ps(w, w, _MM_SHUFFLE(0, 0, 0, 0)))) & 7) == 7 ? one : w;
+	over = !port_vk_corners_own_w && (_mm_movemask_ps(_mm_cmpeq_ps(w, _mm_shuffle_ps(w, w, _MM_SHUFFLE(0, 0, 0, 0)))) & 7) == 7 ? one : w;
 	port_vk_light_store(from, _mm_mul_ps(from->x, scale), _mm_mul_ps(from->y, scale), z, over, out);
 	return 1;
 }
@@ -123,7 +126,7 @@ static inline int port_vk_record_light(struct port_pixel_state const *pixel, str
 {
 	__m128 const w = from->w, turned = _mm_shuffle_ps(w, w, _MM_SHUFFLE(3, 0, 2, 1));
 	int const through_w = (_mm_movemask_ps(_mm_cmpgt_ps(w, _mm_setzero_ps())) & 7) == 7 &&
-		(_mm_movemask_ps(_mm_cmpeq_ps(w, turned)) & 3) != 3;
+		(port_vk_corners_own_w || (_mm_movemask_ps(_mm_cmpeq_ps(w, turned)) & 3) != 3);
 	int const end = port_vk_light_end(pixel, w);
 	/* (what is not drawn: its three corners to one line beside the window) */
 	__m128 x = end == PORT_VK_OUTSIDE ? _mm_set1_ps(-4.0f) : port_vk_light_places(from->x), y = port_vk_light_places(from->y);

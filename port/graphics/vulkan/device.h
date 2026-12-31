@@ -124,6 +124,7 @@ static void port_vk_light_choose(void)
 		tiles |= (memory.memoryTypes[k].propertyFlags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) != 0;
 	port_vk_light = asked && (*asked == '0' || *asked == '1') && !asked[1] ? *asked == '1' :
 		port_vk_picture_lines || (tiles && narrow && !has.words[PORT_VK_FEATURE_SHADER_INT64]);
+	port_wall_lamps.can = port_vk_light;
 	port_vk_slants = port_vk_light && has.words[PORT_VK_FEATURE_SAMPLER_ANISOTROPY];
 	port_vk_clamps = port_vk_light && has.words[PORT_VK_FEATURE_DEPTH_CLAMP];
 	if (port_vk_light)

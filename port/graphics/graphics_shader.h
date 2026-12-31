@@ -104,6 +104,9 @@ struct port_shader_key
 	/* 1: the draw's blue goes to the image of the depth buffer's stencil bytes, which has one channel (the first:
 	   vulkan/stencil_bytes.h) */
 	int stencils;
+	/* the stage, and one more, that reads the level's painted light where the light of lamps is added to it
+	   (port_wall_lamps_light), 0 for none. In the lighter way alone */
+	int lamps;
 };
 /* the shape's part that the pixel state gives, all the rest 0 */
 void port_shader_key_of(struct port_pixel_state const *state, struct port_shader_key *key);
@@ -210,7 +213,14 @@ enum
 	PORT_U_STIPPLE_VECTORS = 8,
 	/* with a larger picture alone: one over the scale of the draw's target; then each stage's scale */
 	PORT_U_SCALE = 62,
-	PORT_U_SCALE_VECTORS = 2
+	PORT_U_SCALE_VECTORS = 2,
+	/* with the shape's lamps alone: three vectors that give the way from the eye to a pixel for its w (the picture's x, its y
+	   and 1), the number of lamps beside the first; then two a lamp, its place from the eye with one over its reach
+	   squared, and its colour */
+	PORT_U_LAMPS = 64,
+	PORT_U_LAMPS_FIRST = 3,
+	PORT_U_LAMPS_MOST = 30,
+	PORT_U_LAMPS_VECTORS = PORT_U_LAMPS_FIRST + 2 * PORT_U_LAMPS_MOST
 };
 /* one over a stage's divisors of an image of bytes, put into the draw's uniform vectors (u):
    PORT_U_OVER and PORT_U_OVER_REST */

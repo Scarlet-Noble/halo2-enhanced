@@ -79,6 +79,10 @@ static int port_vk_draw_shape(struct port_vk_draw *draw, uint64_t number)
 	pixel = draw->pixel;
 	port_vk_key_of(pixel, !draw->depth_only, shape);
 	shape->stipple = (DWORD)port_stipple_rows(draw->stipple);
+	stage = port_wall_lamps.stage;
+	if (stage >= 0 && port_vk_light && !draw->depth_only && !shape->stipple && shape->modes[stage] == 1 &&
+		shape->reads & 1u << stage && port_graphics.textures[stage] == port_wall_lamps.texture)
+		shape->lamps = stage + 1;
 	for (stage = 0; stage < PORT_TEXTURE_STAGES; stage++)
 	{
 		DWORD const mode = shape->modes[stage];
@@ -304,6 +308,10 @@ static void port_vk_draw_uniforms(struct port_vk_draw const *draw)
 		port_vk_light_numbers(draw->pixel, &draw->shape, draw->textures, uniforms);
 	if (draw->shape.stipple)
 		memcpy(uniforms + 4 * PORT_U_STIPPLE, draw->stipple, sizeof(draw->stipple));
+	port_vk_uniforms_size = draw->shape.lamps ? PORT_VULKAN_UNIFORM_SLOT : PORT_VULKAN_UNIFORM_PLAIN;
+	if (draw->shape.lamps)
+		port_vk_lamp_numbers(uniforms + 4 * PORT_U_LAMPS);
+	port_vk_corners_own_w = draw->shape.lamps != 0;
 }
 
 /* SOME of the draw's triangles from number FIRST on, their corners written AT these bytes of the part. How many

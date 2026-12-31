@@ -38,9 +38,11 @@
 #define PORT_VULKAN_STAGING_BYTES (32u << 20)    /* the ring the textures' texels pass through */
 #define PORT_VULKAN_UNIFORM_SLOTS 4096           /* one for each draw that is not joined to the one before (like_draws.h):
                                                     four players' 4,600 draws of a frame take some 500 */
-#define PORT_VULKAN_UNIFORM_SLOT 1024            /* PORT_U_VECTORS vectors of four floats (graphics_shader.h) and 8
-                                                    vectors for the stipple pattern's 32 rows, rounded up to 256 bytes, the
-                                                    largest alignment a host may ask of a slot */
+#define PORT_VULKAN_UNIFORM_SLOT 2048            /* PORT_U_VECTORS vectors of four floats (graphics_shader.h), 8 vectors
+                                                    for the stipple pattern's 32 rows and what follows, and the lamps of a
+                                                    wall, rounded up to 256 bytes, the largest alignment a host may ask of
+                                                    a slot */
+#define PORT_VULKAN_UNIFORM_PLAIN 1024           /* of them, what a draw without lamps has */
 #define PORT_VULKAN_PIPELINES 4096
 /* a pixel stage triangle in the corners' buffer: its three corners (the place, the two colours,
    four coordinates, the fog factor, one over w, the place as the software path takes it) and its

@@ -402,6 +402,9 @@ static void port_fragment_stage(struct port_fragment *f, DWORD stage, uint32_t d
 	default:
 		break;
 	}
+	if (key->lamps == (int)stage + 1)
+		for (c = 0; c < 3; c++)
+			t[c] = port_add(s, t[c], f->lamps[c]);
 }
 
 /* Generate the instructions that combine register values into the pixel's color and alpha (port_combine).

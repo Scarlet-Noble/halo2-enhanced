@@ -576,7 +576,7 @@ static int port_vk_why_wanted(void)
 	X(program) X(fog) X(depth) X(alpha_function) X(modes) X(reads) X(dot_mappings) X(input_textures) X(combiners) \
 	X(stage_rgb_in) X(stage_rgb_out) X(stage_alpha_in) X(stage_alpha_out) X(final_abcd) X(final_efg) \
 	X(shadow_functions) X(blend) X(blend_source) X(blend_destination) X(blend_operation) X(depth_read) X(first_lane) \
-	X(stipple) X(fixed) X(kill) X(signs) X(light) X(stencils)
+	X(stipple) X(fixed) X(kill) X(signs) X(light) X(stencils) X(lamps)
 #define PORT_VK_WHY_PIPELINE(X) \
 	X(shader) X(pass) X(write) X(blend) X(source) X(destination) X(operation) X(depth_test) X(depth_write) \
 	X(depth_compare) X(stencil) X(stencil_compare) X(stencil_fail) X(stencil_depth_fail) X(stencil_pass)

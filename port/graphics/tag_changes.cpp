@@ -100,15 +100,15 @@ enum
 #define k_level_lamp_name "\\the level's own lamp"
 s_bolt_light const g_bolt_lights[] =
 {
-	{ "\\plasma_rifle_bolt", 0.9f, { 0.25f, 0.62f, 1.0f } },
-	{ "\\plasma_pistol_bolt", 0.8f, { 0.25f, 1.0f, 0.35f } },
-	{ "\\brute_plasma_rifle_bolt", 0.9f, { 1.0f, 0.32f, 0.26f } },
-	{ "\\plasma_cannon_bolt", 1.3f, { 0.25f, 0.85f, 1.0f } },
-	{ "\\ghost_bolt", 1.0f, { 0.42f, 0.62f, 1.0f } },
-	{ "\\banshee_bolt", 1.0f, { 0.42f, 0.62f, 1.0f } },
-	{ "\\wraith_minigun_bolt", 1.0f, { 0.42f, 0.62f, 1.0f } },
-	{ "\\plasma_turret_bolt", 1.2f, { 1.0f, 0.4f, 0.88f } },
-	{ "\\phantom_turret", 1.2f, { 1.0f, 0.4f, 0.88f } },
+	{ "\\plasma_rifle_bolt", 0.54f, { 0.25f, 0.62f, 1.0f } },
+	{ "\\plasma_pistol_bolt", 0.48f, { 0.25f, 1.0f, 0.35f } },
+	{ "\\brute_plasma_rifle_bolt", 0.54f, { 1.0f, 0.32f, 0.26f } },
+	{ "\\plasma_cannon_bolt", 0.78f, { 0.25f, 0.85f, 1.0f } },
+	{ "\\ghost_bolt", 0.60f, { 0.42f, 0.62f, 1.0f } },
+	{ "\\banshee_bolt", 0.60f, { 0.42f, 0.62f, 1.0f } },
+	{ "\\wraith_minigun_bolt", 0.60f, { 0.42f, 0.62f, 1.0f } },
+	{ "\\plasma_turret_bolt", 0.72f, { 1.0f, 0.4f, 0.88f } },
+	{ "\\phantom_turret", 0.72f, { 1.0f, 0.4f, 0.88f } },
 	{ "\\flak_bolt", 1.3f, { 0.4f, 0.98f, 0.5f } },
 	{ "\\flak_projectile", 1.5f, { 0.4f, 0.98f, 0.5f } },           /* the fuel rod */
 	{ "\\scarab_main_gun_beam", 4.0f, { 0.45f, 1.0f, 0.6f } },     /* (no further: all the level near it casts) */
@@ -119,13 +119,13 @@ s_bolt_light const g_bolt_lights[] =
 	{ "\\light_red_rotate", 6.0f, { 1.0f, 0.06f, 0.04f }, 'scen', "light2", 0, k_turning_beam_flags, 1.3f, 1.7f },
 	{ "\\light_red_rotate_klaxon", 6.0f, { 1.0f, 0.06f, 0.04f }, 'scen', "light1", 0, k_turning_beam_flags, 1.3f, 1.7f },
 	{ "\\light_red_rotate_klaxon", 6.0f, { 1.0f, 0.06f, 0.04f }, 'scen', "light2", 0, k_turning_beam_flags, 1.3f, 1.7f },
-	{ "\\energy_blade", 1.8f, { 0.80f, 0.94f, 1.0f }, 'weap', "flare", k_function_turned_on, k_glow_flags | 0x40, 0.75f }, /* others see it */
-	{ "\\energy_blade", 1.8f, { 0.80f, 0.94f, 1.0f }, 'weap', "flare", k_function_turned_on, k_glow_flags | 0x20, 0.7f }, /* who holds it */
+	{ "\\energy_blade", 1.8f, { 0.80f, 0.94f, 1.0f }, 'weap', "flare", k_function_turned_on, k_glow_flags | 0x40, 0.375f }, /* others see it */
+	{ "\\energy_blade", 1.8f, { 0.80f, 0.94f, 1.0f }, 'weap', "flare", k_function_turned_on, k_glow_flags | 0x20, 0.35f }, /* who holds it */
 	/* (a rifle's hit is 0.05 of this value, and the armor glows brightly from there on) */
 	{ "\\elite", 1.5f, { 0.45f, 0.70f, 1.0f }, 'bipd', "body", k_function_shield_damage, k_glow_flags | k_glow_casts_none, 3.5f },
 	{ "\\dervish", 1.5f, { 0.45f, 0.70f, 1.0f }, 'bipd', "body", k_function_shield_damage, k_glow_flags | k_glow_casts_none, 3.5f },
 	/* (dark: its weapon lights it. The row stays, as a checkpoint names a light by its place) */
-	{ "\\grunt", 0.55f, { 0.30f, 0.62f, 0.78f }, 'bipd', "body", k_function_alive, k_glow_flags | k_glow_casts_none, 0.0f },
+	{ "\\grunt", 0.1f, { 0.0f, 0.0f, 0.0f }, 'bipd', "body", k_function_alive, k_glow_flags | k_glow_casts_none, 0.0f },
 	{ "\\jackal", 1.0f, { 0.35f, 1.0f, 0.85f }, 'bipd', "shield_light", k_function_shield, k_glow_flags | k_glow_casts_none, 0.9f },
 	/* the burst of a shield: a part of its effect */
 	{ "\\elite_shield_depletion", 3.4f, { 0.86f, 0.94f, 1.0f }, 'effe', NULL, 0, k_glow_flags, 1.3f, 0.0f, 0.35f },
@@ -133,11 +133,23 @@ s_bolt_light const g_bolt_lights[] =
 	{ "\\heretic_shield_depletion", 3.4f, { 0.84f, 0.70f, 1.0f }, 'effe', NULL, 0, k_glow_flags, 1.3f, 0.0f, 0.35f },
 	/* the lamps of the level itself (level_lamps_gather, stencil_shadow_objects.cpp): it hangs on nothing */
 	{ k_level_lamp_name, 1.0f, { 1.0f, 1.0f, 1.0f }, 'ligh', NULL, 0, k_glow_flags, 1.0f },
+	/* fires that burn in a level: these are scenery (light_is_a_fire: from the first to the last of them) */
+	{ "\\fire_basic_large", 5.0f, { 1.0f, 0.50f, 0.17f }, 'scen', NULL, 0, k_glow_flags | k_glow_casts_none, 1.1f },
+	{ "\\fire_basic_smoky_large", 5.0f, { 1.0f, 0.50f, 0.17f }, 'scen', NULL, 0, k_glow_flags | k_glow_casts_none, 1.0f },
+	{ "\\fire_basic_medium", 3.6f, { 1.0f, 0.50f, 0.17f }, 'scen', NULL, 0, k_glow_flags | k_glow_casts_none, 0.95f },
+	{ "\\fire_basic_smoky_medium", 3.6f, { 1.0f, 0.50f, 0.17f }, 'scen', NULL, 0, k_glow_flags | k_glow_casts_none, 0.85f },
+	{ "\\fire_basic_small", 2.4f, { 1.0f, 0.50f, 0.17f }, 'scen', NULL, 0, k_glow_flags | k_glow_casts_none, 0.8f },
+	{ "\\pelican_crash_fire", 5.0f, { 1.0f, 0.50f, 0.17f }, 'scen', NULL, 0, k_glow_flags | k_glow_casts_none, 1.1f },
+	/* (after the fires: k_lights_after_fires counts them) */
+	/* The machine gun of the Scorpion. The Warthog's gun and the turret have a light on the weapon, this one has none in any
+	   map: each shot's effect gets one, in the colour of theirs. It hangs on the turret, which casts no shadow of it */
+	{ "\\scorpion\\secondary_fire_bullet", 3.5f, { 0.976f, 0.796f, 0.467f }, 'effe', NULL, 0, k_glow_flags, 1.0f, 0.0f, 0.08f },
 };
+enum { k_fire_lights = 6, k_lights_after_fires = 1 };
 enum { k_bolt_lights = sizeof(g_bolt_lights) / sizeof(g_bolt_lights[0]), k_light_tag_size = 228, k_most_tags = 0x4000,
 	k_most_bolt_attachments = 8, k_attachments = 0x94, k_attachment_size = 0x18,
 	/* no shadow map, no shadow of the bolt itself, never inside a wall, and not one of the three lights at a time */
-	k_bolt_light_flags = 0x8 | 0x1000 | 0x8000 | 0x100000 };
+	k_bolt_light_flags = 0x8 | 0x1000 | 0x8000 | 0x100000 | k_glow_casts_none };
 s_tag_instance g_longer_tags[k_most_tags];
 byte g_bolt_light_tags[k_bolt_lights][k_light_tag_size];
 byte g_bolt_attachments[k_bolt_lights][k_most_bolt_attachments * k_attachment_size];
@@ -250,6 +262,25 @@ real level_panel_light(long tag_index, real colour[3])
 	memcpy(colour, g_panel_lights[g_panel_of_tag[i] - 1].colour, 3 * sizeof(real));
 	return g_panel_lights[g_panel_of_tag[i] - 1].most;
 }
+/* Whether a light is a fire's (stencil_shadow_objects.cpp makes it flicker) */
+bool light_is_a_fire(long tag_index)
+{
+	if (g_tag_instances != g_longer_tags || !cache_file_globals.tags)
+		return false;
+	long const n = (tag_index & 0xffff) - cache_file_globals.tags->instance_count;
+	long const end = k_bolt_lights - k_lights_after_fires;
+	return n >= end - k_fire_lights && n < end;
+}
+/* The same for one beam of a lamp that turns: the light that the alarms of Cairo Station have */
+long level_beam_tag()
+{
+	if (!port_muzzle_light_wanted() || g_tag_instances != g_longer_tags || !cache_file_globals.tags)
+		return NONE;
+	for (long n = 0; n < k_bolt_lights; n++)
+		if (!strcmp(g_bolt_lights[n].name, "\\light_red_rotate"))
+			return g_longer_tags[cache_file_globals.tags->instance_count + n].datum_index;
+	return NONE;
+}
 /* The tag of such a lamp's light, NONE without one */
 long level_lamp_tag()
 {
@@ -309,7 +340,7 @@ void bolt_lights_apply()
 		s_bolt_light const &wanted = g_bolt_lights[n];
 		if (wanted.flags)
 			at<dword>(light, 0) = wanted.flags;
-		if (wanted.scale > 0.0f)
+		if (wanted.scale > 0.0f || wanted.group)             /* (0 is dark for all but a bolt) */
 			at<real>(light, 0x70) = at<real>(light, 0x74) = wanted.scale;
 		if (wanted.group)
 		{
@@ -318,6 +349,9 @@ void bolt_lights_apply()
 			at<long>(light, 0xa0) = NONE;
 			at<short>(light, 0xa4) = 0;
 			at<real>(light, 0xb0) = wanted.duration;
+			/* (a shot's goes out evenly. The light that this one is made after has another curve in each map) */
+			if (wanted.duration > 0.0f && wanted.duration < 0.1f)
+				at<short>(light, 0xb6) = 0;
 			memset(light + 0xc0, 0, 0xdc - 0xc0);
 			/* (dark where the value is none, and at the end of its time) */
 			if (wanted.function || wanted.duration > 0.0f)
@@ -387,7 +421,7 @@ void bolt_lights_apply()
 				burst->tag_index = g_longer_tags[count + n].datum_index;
 				event->parts = parts;
 				event->part_count++;
-				port_tag_note("a shield bursts with light in", cache_file_globals.header.name);
+				port_tag_note(wanted.name, "gives light");
 				continue;
 			}
 			long const had = at<long>(object, k_attachments);
@@ -489,6 +523,8 @@ void map_lights_apply()
 			at<real>(light, 0x4c + 4 * k) = at<real>(light, 0x64 + 4 * k);
 		}
 		at<dword>(light, 0) &= ~2u; /* it has a second colour */
+		if (strstr(name, "\\covenant_carbine\\"))   /* (0.8 in every map: a little brighter) */
+			at<real>(light, 0x70) = at<real>(light, 0x74) = 1.0f;
 		for (long k = 0; k < 3; k++)
 			if (at<short>(light, 0xb8 + 2 * k) > k_flash_fade)
 				at<short>(light, 0xb8 + 2 * k) = k_flash_fade;

@@ -321,6 +321,17 @@ void port_fragment_uniforms(struct port_fragment *f)
 		f->p_uniform_int = port_new_id(s);
 		PORT_OP(s, &s->globals, OP_POINTER, f->p_uniform_int, STORAGE_UNIFORM, s->t_int);
 	}
+	else if (key->lamps)
+	{
+		uint32_t const t_lamps = port_new_id(s);
+		PORT_OP(s, &s->globals, OP_ARRAY, t_lamps, s->t_vec4, port_const_index(s, PORT_U_LAMPS_VECTORS));
+		PORT_OP(s, &s->notes, OP_DECORATE, t_lamps, DECORATION_ARRAY_STRIDE, 16);
+		PORT_OP(s, &s->notes, OP_MEMBER_DECORATE, t_struct, t_scale ? 2 : 1, DECORATION_OFFSET, 16 * PORT_U_LAMPS);
+		if (t_scale)
+			PORT_OP(s, &s->globals, OP_STRUCT, t_struct, t_array, t_scale, t_lamps);
+		else
+			PORT_OP(s, &s->globals, OP_STRUCT, t_struct, t_array, t_lamps);
+	}
 	else if (t_scale)
 		PORT_OP(s, &s->globals, OP_STRUCT, t_struct, t_array, t_scale);
 	else

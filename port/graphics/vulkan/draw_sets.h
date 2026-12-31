@@ -78,7 +78,7 @@ static void port_vk_pixel_uniforms(struct port_pixel_state const *pixel, struct 
 	static float const bytes[4] = { 255.0f, 255.0f, 255.0f, 255.0f };
 	DWORD matrices[PORT_TEXTURE_STAGES][4];
 	int have_matrices = 0, k;
-	memset(uniforms, 0, PORT_VULKAN_UNIFORM_SLOT);
+	memset(uniforms, 0, PORT_VULKAN_UNIFORM_PLAIN);
 	for (k = 0; k < 8; k++)
 	{
 		port_vk_word_color(pixel->definition.PSConstant0[k], uniforms + 4 * (PORT_U_C0 + k));
@@ -164,6 +164,50 @@ static int port_vk_nothing_ready(void)
    slow to read back), so that a draw can be compared with the last one */
 static float port_vk_uniforms[2][PORT_VULKAN_UNIFORM_SLOT / sizeof(float)] __attribute__((aligned(64)));
 static int port_vk_uniforms_now;
+static size_t port_vk_uniforms_size = PORT_VULKAN_UNIFORM_PLAIN;    /* of the draw being recorded */
+
+/* The lamps of a wall (port_wall_lamps), as the shader wants them: from the eye. x * w, y * w and w of a point are its
+   products with three rows of the vertex programs' constants; turned round, they give the way to the point */
+static void port_vk_lamp_numbers(float *u)
+{
+	float const (*c)[4] = (float const (*)[4])port_graphics.vertex_constants;
+	double a[3][4], turned[3][3], over = 0.0, eye[3];
+	int i, k;
+	memset(u, 0, 16 * PORT_U_LAMPS_VECTORS);
+	for (k = 0; k < 4; k++)
+	{
+		a[0][k] = (double)c[0][k] * c[8][0] + (double)c[3][k] * c[8][3];
+		a[1][k] = (double)c[1][k] * c[9][1] + (double)c[3][k] * c[9][3];
+		a[2][k] = c[3][k];
+	}
+	for (i = 0; i < 3; i++)
+	{
+		double const *const p = a[(i + 1) % 3], *const q = a[(i + 2) % 3];
+		for (k = 0; k < 3; k++)
+			turned[i][k] = p[(k + 1) % 3] * q[(k + 2) % 3] - p[(k + 2) % 3] * q[(k + 1) % 3];
+	}
+	for (k = 0; k < 3; k++)
+		over += a[0][k] * turned[0][k];
+	if (over == 0.0)
+		return;
+	for (k = 0; k < 3; k++)
+	{
+		eye[k] = 0.0;
+		for (i = 0; i < 3; i++)
+		{
+			u[4 * i + k] = (float)(turned[i][k] / over);
+			eye[k] -= turned[i][k] / over * a[i][3];
+		}
+	}
+	u[3] = (float)port_wall_lamps.count;
+	for (i = 0; i < port_wall_lamps.count; i++)
+	{
+		float *const to = u + 4 * (PORT_U_LAMPS_FIRST + 2 * i);
+		memcpy(to, port_wall_lamps.lamps[i], sizeof(port_wall_lamps.lamps[i]));
+		for (k = 0; k < 3; k++)
+			to[k] = (float)(port_wall_lamps.lamps[i][k] - eye[k]);
+	}
+}
 
 /* one binding of a set, to be written */
 static void port_vk_set_writes(VkWriteDescriptorSet *write, VkDescriptorSet set, uint32_t binding, VkFlags type,
@@ -220,7 +264,7 @@ static int port_vk_pixel_set(struct port_vulkan_texture *const textures[], VkSam
 	}
 	*set = *kept;
 	memcpy(port_vk_uniform_bytes + (size_t)slot * PORT_VULKAN_UNIFORM_SLOT, port_vk_uniforms[port_vk_uniforms_now],
-		PORT_VULKAN_UNIFORM_SLOT);
+		port_vk_uniforms_size);
 	/* Shader blending reads colour and the early depth test reads depth.
 	   Both use the pass's general layout. A depth-only pass supplies neither input. */
 	memset(attachments, 0, sizeof(attachments));

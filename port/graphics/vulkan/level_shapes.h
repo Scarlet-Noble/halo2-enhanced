@@ -339,6 +339,31 @@ static struct port_vk_level_told
 } *port_vk_level_told;
 static int port_vk_level_told_count, port_vk_level_told_room;
 
+/* The pass that lays a level's painted light on it is drawn with the light of lamps too (port_wall_lamps): that shape beside
+   the one just recorded, whose stage with the painted light has the level's first picture of it */
+int port_level_own(int mode, int way, DWORD *header, DWORD *size);
+static void port_vk_level_pass_lamps(struct port_level_pass const *pass)
+{
+	enum { PORT_LAYER_LIGHTMAP = 3, PORT_SOURCE_LIGHTMAP = 11 };
+	struct port_vk_level_told const *const plain = &port_vk_level_told[port_vk_level_told_count - 1];
+	struct port_vk_level_told *lit;
+	DWORD format, size;
+	int stage;
+	if (pass->layer != PORT_LAYER_LIGHTMAP || !port_wall_lamps.can || plain->record.shape.stipple ||
+		port_vk_level_told_count == port_vk_level_told_room || !port_level_own(PORT_SOURCE_LIGHTMAP, 0, &format, &size))
+		return;
+	for (stage = 0; stage < PORT_TEXTURE_STAGES; stage++)
+		if (plain->record.shape.modes[stage] == 1 && plain->record.shape.reads & 1u << stage &&
+			port_graphics.textures[stage]->Format == format && port_graphics.textures[stage]->Size == size)
+			break;
+	if (stage == PORT_TEXTURE_STAGES)
+		return;
+	lit = &port_vk_level_told[port_vk_level_told_count++];
+	*lit = *plain;
+	lit->record.shape.lamps = stage + 1;
+	lit->hash = port_vk_key_hash(&lit->record, sizeof(lit->record));
+}
+
 /* Records one material pass and its hash for the level's list.
    Returns 1 to continue, even if the software path handles the pass.
    Returns 0 if the list needs more memory and cannot get it. */
@@ -360,6 +385,7 @@ static int port_vk_level_pass(struct port_level_pass const *pass, void *unused)
 		return 1;
 	told->hash = port_vk_key_hash(&told->record, sizeof(told->record));
 	port_vk_level_told_count++;
+	port_vk_level_pass_lamps(pass);
 	return 1;
 }
 

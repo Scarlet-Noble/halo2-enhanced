@@ -298,6 +298,107 @@ static int port_light_colours_alone(struct port_shader_key const *key)
 	return 1;
 }
 
+/* The light of the level's white lamps at the pixel, for the painted light to be added to. A lamp for each draw of a wall, as
+   the game has its lights, was some hundred draws in a room. (Small lights without a shadow all worked out in the one draw
+   of a surface: so do later engines.) The pixel's place comes from its w, and the way its surface faces from how that place
+   changes to the next pixel */
+static uint32_t port_wall_lamps_vector(struct port_fragment *f, uint32_t at)
+{
+	struct port_spirv *s = &f->s;
+	uint32_t const pointer = port_new_id(s);
+	PORT_OP(s, &s->code, OP_ACCESS, s->p_uniform_vec4, pointer, f->uniform, port_const_index(s, port_shader_scaled() ? 2 : 1), at);
+	return port_load(s, s->t_vec4, pointer);
+}
+static uint32_t port_wall_lamps_dot(struct port_spirv *s, uint32_t const a[3], uint32_t const b[3])
+{
+	return port_add(s, port_add(s, port_mul(s, a[0], b[0]), port_mul(s, a[1], b[1])), port_mul(s, a[2], b[2]));
+}
+static void port_wall_lamps_light(struct port_fragment *f)
+{
+	struct port_spirv *s = &f->s;
+	uint32_t const zero = port_const_f(s, 0.0f), one = port_const_f(s, 1.0f), coord = port_load(s, s->t_vec4, f->frag_coord);
+	uint32_t const w = port_inverse(s, port_extract(s, coord, 3));
+	uint32_t place[2], rows[3], at[3], along[3], down[3], normal[3], length, turn, side, number, number_next, count, light[3], sum[3];
+	uint32_t before, header, test, body, near, after, end, vector, to[3], away, part, lit, facing;
+	int c;
+	for (c = 0; c < 2; c++)
+	{
+		place[c] = port_extract(s, coord, c);
+		if (port_shader_scaled())
+			place[c] = port_mul(s, place[c], port_shader_scale_part(f, 0, 0));
+	}
+	for (c = 0; c < 3; c++)
+		rows[c] = port_wall_lamps_vector(f, port_const_index(s, c));
+	count = port_extract(s, rows[0], 3);
+	side = zero;
+	for (c = 0; c < 3; c++)
+	{
+		at[c] = port_mul(s, w, port_add(s, port_extract(s, rows[2], c),
+			port_add(s, port_mul(s, place[0], port_extract(s, rows[0], c)), port_mul(s, place[1], port_extract(s, rows[1], c)))));
+		along[c] = port_unary(s, OP_CHANGE_X, s->t_float, at[c]);
+		down[c] = port_unary(s, OP_CHANGE_Y, s->t_float, at[c]);
+	}
+	for (c = 0; c < 3; c++)
+	{
+		int const a = (c + 1) % 3, b = (c + 2) % 3;
+		normal[c] = port_sub(s, port_mul(s, along[a], down[b]), port_mul(s, along[b], down[a]));
+		side = port_add(s, side, port_mul(s, normal[c], at[c]));
+	}
+	length = port_glsl1(s, GLSL_SQRT, port_add(s, port_const_f(s, 1.0e-30f), port_wall_lamps_dot(s, normal, normal)));
+	/* (towards the eye) */
+	turn = port_mul(s, port_inverse(s, length), port_select(s, port_relation(s, OP_FGREATER, side, zero), port_const_f(s, -1.0f), one));
+	for (c = 0; c < 3; c++)
+		normal[c] = port_mul(s, normal[c], turn);
+
+	before = port_new_id(s), header = port_new_id(s), test = port_new_id(s), body = port_new_id(s), near = port_new_id(s);
+	after = port_new_id(s), end = port_new_id(s), number = port_new_id(s), number_next = port_new_id(s);
+	for (c = 0; c < 3; c++)
+	{
+		light[c] = port_new_id(s);
+		sum[c] = port_new_id(s);
+	}
+	PORT_OP(s, &s->code, OP_BRANCH, before);
+	PORT_OP(s, &s->code, OP_LABEL, before);
+	PORT_OP(s, &s->code, OP_BRANCH, header);
+	PORT_OP(s, &s->code, OP_LABEL, header);
+	PORT_OP(s, &s->code, OP_PHI, s->t_int, number, port_const_index(s, 0), before, number_next, after);
+	for (c = 0; c < 3; c++)
+		PORT_OP(s, &s->code, OP_PHI, s->t_float, light[c], zero, before, sum[c], after);
+	PORT_OP(s, &s->code, 246u, end, after, 0);                                /* (the loop's merge) */
+	PORT_OP(s, &s->code, OP_BRANCH, test);
+	PORT_OP(s, &s->code, OP_LABEL, test);
+	PORT_OP(s, &s->code, OP_BRANCH_IF, port_relation(s, OP_FLESS, port_unary(s, OP_CONVERT_S_TO_F, s->t_float, number), count), body, end);
+	PORT_OP(s, &s->code, OP_LABEL, body);
+	{
+		uint32_t const first = port_binary_int(s, OP_IADD, port_const_index(s, PORT_U_LAMPS_FIRST), port_binary_int(s, OP_IADD, number, number));
+		uint32_t lamp[3];
+		vector = port_wall_lamps_vector(f, first);
+		for (c = 0; c < 3; c++)
+			to[c] = port_sub(s, port_extract(s, vector, c), at[c]);
+		away = port_wall_lamps_dot(s, to, to);
+		part = port_sub(s, one, port_mul(s, away, port_extract(s, vector, 3)));
+		facing = port_wall_lamps_dot(s, to, normal);
+		PORT_OP(s, &s->code, OP_MERGE, after, 0);
+		PORT_OP(s, &s->code, OP_BRANCH_IF, port_binary_bool(s, OP_AND, port_relation(s, OP_FGREATER, part, zero),
+			port_relation(s, OP_FGREATER, facing, zero)), near, after);
+		PORT_OP(s, &s->code, OP_LABEL, near);
+		vector = port_wall_lamps_vector(f, port_binary_int(s, OP_IADD, first, port_const_index(s, 1)));
+		lit = port_mul(s, port_mul(s, part, part), port_mul(s, facing,
+			port_inverse(s, port_glsl1(s, GLSL_SQRT, port_add(s, away, port_const_f(s, 0.0001f))))));
+		for (c = 0; c < 3; c++)
+			lamp[c] = port_add(s, light[c], port_mul(s, lit, port_extract(s, vector, c)));
+		PORT_OP(s, &s->code, OP_BRANCH, after);
+		PORT_OP(s, &s->code, OP_LABEL, after);
+		for (c = 0; c < 3; c++)
+			PORT_OP(s, &s->code, OP_PHI, s->t_float, sum[c], light[c], body, lamp[c], near);
+	}
+	PORT_OP(s, &s->code, OP_IADD, s->t_int, number_next, number, port_const_index(s, 1));
+	PORT_OP(s, &s->code, OP_BRANCH, header);
+	PORT_OP(s, &s->code, OP_LABEL, end);
+	for (c = 0; c < 3; c++)
+		f->lamps[c] = light[c];
+}
+
 /* Builds the lighter fragment shader for the draw's pixel program or vertex color.
    It delays alpha and stipple tests until after texture reads because the card needs neighboring pixels to choose
    the mip level. It leaves depth to the card for early testing unless the draw and buffer need a depth conversion. */
@@ -325,6 +426,8 @@ uint32_t *port_light_fragment(struct port_shader_key const *key, size_t *count)
 	PORT_OP(s, &s->code, OP_FUNCTION, s->t_void, function, 0, s->t_function);
 	PORT_OP(s, &s->code, OP_LABEL, port_new_id(s));
 	port_light_loads(f);
+	if (key->lamps)
+		port_wall_lamps_light(f);
 	if (key->program)
 		port_fragment_program(f, out);
 	else

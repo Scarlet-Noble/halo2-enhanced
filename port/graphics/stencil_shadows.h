@@ -30,7 +30,7 @@ extern "C" void __cdecl port_stencil_shadow_part(long cut_out, unsigned int obje
 /* The piece of the level that is drawn next, by any name that stays the same; 0 for what is no part of it or moves */
 extern "C" void __cdecl port_stencil_shadow_piece(unsigned int piece);
 extern "C" void __cdecl port_stencil_shadow_ground(float const *middle, float const *forward, float const *right,
-	float const *up, float reach, float const *depths);
+	float const *up, float reach, float const *depths, float thin);
 /* The next light shines all round. The object it hangs on casts no shadow from it, nor does the topmost one that carries it
    if it is the body that the player looks out of (NONE: there is none). in_the_open is 0 for a light inside a wall */
 extern "C" void __cdecl port_stencil_shadow_round(float const *at, float radius, long carrier, long carriers_top, int in_the_open);
@@ -43,6 +43,8 @@ extern "C" void __cdecl port_stencil_shadow_level_surface(void const *points, in
 extern "C" void __cdecl port_stencil_shadow_level_end(void);
 /* The posts of a part of the level: lamps, poles, signs. They are given once, each with its surfaces after it, and cast by
    their number: the light, the way it goes, and the ground as above */
+/* The picture so far, before the lights that move, times LEFT: once, as the shadows of the objects end */
+extern "C" void __cdecl port_stencil_shadow_room(float left);
 extern "C" void __cdecl port_stencil_shadow_objects_end(void);
 extern "C" void __cdecl port_stencil_shadow_posts(void);
 extern "C" void __cdecl port_stencil_shadow_post(void);
