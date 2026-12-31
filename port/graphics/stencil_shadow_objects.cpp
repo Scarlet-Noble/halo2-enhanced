@@ -837,6 +837,9 @@ static bool stencil_shadow_opacity(long object_index, real *alpha, bool *is_roun
 	if (!port_stencil_shadow_all_lights())
 		return seen;
 	s_object_common_datum *object = OBJECT_DATUM_AT(object_index);
+	/* (creature_as_body: an infection form in a cutscene, or it is black in a shadow that others stand in) */
+	if (seen && *is_round && object->object_type == _object_kind_creature && g_cutscene_globals && g_cutscene_globals->is_playing)
+		*is_round = false;
 	byte object_opacity, opacity;
 	/* (a dropship's tag switches its shadow off on the object too) */
 	if (!seen && object->parent_index == NONE && stencil_shadow_is_flyer(object->definition_index))
@@ -1033,7 +1036,7 @@ bool __stdcall object_shadow_render(long object_index, real input_alpha)
 								(g_cutscene_globals && g_cutscene_globals->is_playing ? k_stencil_object_in_cutscene : 0) |
 								(object->object_type == _object_kind_vehicle ? k_stencil_object_is_vehicle : 0) |
 								(stencil_shadow_flies(object) ? k_stencil_object_flies : 0) |
-								(object->object_type == _object_kind_biped && port_stencil_shadow_all_lights() ?
+								((object->object_type == _object_kind_biped || object->object_type == _object_kind_creature) && port_stencil_shadow_all_lights() ?
 									stencil_shadow_cairo_body(stencil_shadow_left_on_body(object_index, lighting, false), lighting) << 8 | stencil_shadow_body_weight(object) << 16 |
 									(stencil_shadow_left_on_body(object_index, lighting, true) >> 1) << 24 : 0));
 						// Fit a cylinder around the object and its attachments along the shadow direction.
