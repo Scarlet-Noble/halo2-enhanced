@@ -1,7 +1,6 @@
 /* port/macos/host/stubs.c supplies the calls the Mac build needs from the runtime files it leaves out
    (player.c, memory.c, sse_fixup.c). Messages for the player go to the terminal or the application's log.
-   This file also supplies the network clock, the write call for msvc_runtime.c and error returns for the
-   game's missing compression calls. */
+   This file also supplies a _write call and error returns for the game's missing compression calls. */
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -69,7 +68,8 @@ void port_pages_unlock(void) { pthread_mutex_unlock(&pages); }
 
 /* ---- the rest ---- */
 
-/* Supply the _write call that msvc_runtime.c uses by calling the Mac's write. */
+/* _write by the Mac's write. Nothing calls it now: msvc_runtime.c asks for it only without __ELF__, which build_host.py
+   defines for that file. */
 long port_mac_write(int file, const void *bytes, unsigned long size) __asm__("__write");
 long port_mac_write(int file, const void *bytes, unsigned long size) { return write(file, bytes, size); }
 

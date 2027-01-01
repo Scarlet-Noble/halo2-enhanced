@@ -1,6 +1,7 @@
 /* port/macos/host/memory.c: the console's memory calls on the window (window.c), in the place of port/runtime/memory.c,
-   which does not build here. The rules are that file's: VirtualAlloc's memory lies below 0x80000000, XPhysicalAlloc's
-   block for the physical address a lies at 0x80000000 | a. */
+   which build_host.py leaves out. The rules are that file's: VirtualAlloc's memory lies below 0x80000000,
+   XPhysicalAlloc's block for the physical address a lies at 0x80000000 | a. This file is built without the compiler
+   pass, so it adds the window's base (GUEST_BIAS) to the game's addresses itself. */
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -15,6 +16,7 @@ typedef uint32_t DWORD;
 
 /* ---- pages ---- */
 
+/* The game never asks for an address of its own choice, so such a request is refused. */
 void *host_VirtualAlloc(void *address, DWORD size, DWORD type, DWORD protection)
 {
     (void)type, (void)protection;
@@ -35,9 +37,10 @@ void *host_XPhysicalAlloc(DWORD size, DWORD asked_address, DWORD alignment, DWOR
 void host_MmFreeContiguousMemory(void *address) { window_release(address); }
 
 /* XPhysicalProtect tells the graphics backend when the game reuses physical memory.
-   The backend keeps its own copies of textures. The game's texture cache makes this call when it replaces a picture.
-   For a nonempty range, the registered callback receives all 4 KB console pages the range touches
-   (port/runtime/host_memory.h). The Mac's page protection stays unchanged. */
+   The backend must then drop the pictures it drew there, or it would write them back over the new data. The game's
+   texture cache makes this call, and so do its render targets, maps, state and films (port/runtime/host_memory.h).
+   For a nonempty range, the registered callback receives all 4 KB console pages the range touches.
+   The Mac's page protection stays unchanged. */
 typedef void (*handed_on)(void *address, size_t length, unsigned long protection);
 static handed_on handed_on_call;
 void port_host_physical_protect_call(handed_on call) { __atomic_store_n(&handed_on_call, call, __ATOMIC_RELEASE); }

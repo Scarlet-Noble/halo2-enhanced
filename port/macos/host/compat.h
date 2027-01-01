@@ -41,6 +41,7 @@ int port_mac_show(void *layer, const void *pixels, unsigned width, unsigned heig
                   unsigned to_width, unsigned to_height);
 int port_mac_show_reads(const void *pixels);
 void port_mac_show_forget(const void *pixels);
+/* compat.c */
 int port_mac_yield(void);
 #define sched_yield port_mac_yield
 

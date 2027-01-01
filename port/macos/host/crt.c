@@ -29,7 +29,7 @@ int host_time(int *out)
 #define FILES 64
 static FILE *files[FILES]; /* the open ones; the game's number is one more than the place */
 
-/* the number for a file just opened; 0, and the file is closed, when all are given */
+/* the number for a file just opened; 0 when it did not open, or when all numbers are given, and then it is closed */
 static int register_open_file(FILE *file)
 {
     for (int i = 0; file && i < FILES; ++i)
