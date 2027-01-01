@@ -19,10 +19,8 @@ ROOT = Path(__file__).resolve().parents[3]
 NT_GNU_BUILD_ID = 3
 COMMIT = types.SimpleNamespace(name="0123456789" * 4, time=1800000000, changes=[])
 WINDOWS_FILES = {"halo2-port.exe", "play.cmd", "check-pc.exe", "halo2-settings.exe", "by-hand.txt", "READ ME FIRST.txt", "LICENSE.txt",
-                 "built-from.txt", "recomplauncher.json", "make-report.cmd", "update.cmd", "version.txt",
-                 "chief_models.py"}
-LINUX_FILES = {"halo2-port", "play.sh", "check-pc.sh", "by-hand.txt", "make-report.sh", "version.txt", "READ ME FIRST.txt", "LICENSE.txt", "built-from.txt",
-               "chief_models.py"}
+                 "built-from.txt", "recomplauncher.json", "make-report.cmd", "update.cmd", "version.txt"}
+LINUX_FILES = {"halo2-port", "play.sh", "check-pc.sh", "by-hand.txt", "make-report.sh", "version.txt", "READ ME FIRST.txt", "LICENSE.txt", "built-from.txt"}
 GIVEN_NONE = "The game needs your copy of its files, so it did not start."
 AWKWARD_NAME = "a \"b\" $c `d` 100% \\e '\u0418'"                       # a folder's name that a careless script trips over
 SYSTEMS = {
