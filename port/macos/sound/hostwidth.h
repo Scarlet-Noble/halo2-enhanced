@@ -1,5 +1,6 @@
 /* port/macos/sound/hostwidth.h: lets build.py's sound tests store game pointers
    at the Mac's own pointer width so they can run without a game image.
+   See HOSTWIDTH in build.py. It suppresses game_address.h so the definitions below take its place.
    The game's build never includes this. */
 #define PORT_MACOS_HOSTWIDTH
 #define PORT_ADDRESS(type) type
@@ -7,9 +8,8 @@
 #define PORT_LOAD(type, address) (address)
 typedef unsigned char *port_game_address;
 
-/* stream.c, decoder.c and state.h choose the 4-byte method tables by
-   __aarch64__ itself: take the host-pointer branch there too. Everything that
-   needs the macro to be itself is read first (DWORD and LONG stay 4 bytes). */
+/* Read system_types.h first so DWORD and LONG stay 4 bytes. After the system headers,
+   hide __aarch64__ so stream.c, decoder.c and state.h use full pointers in method tables. */
 #include "system_types.h"
 #include <dirent.h>
 #include <dlfcn.h>

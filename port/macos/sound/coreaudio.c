@@ -4,9 +4,9 @@
    play fills and submits a buffer. done makes it available again.
    port/sound/host_output.c owns the waiting sound and the thread that
    hands it on. That thread makes every call here except done().
-   Both frameworks load at run time, as the other outputs' libraries do.
-   HALO2_PORT_SOUND_COREAUDIO_LIBRARY names one library with the same
-   calls (coreaudio_stand_in.c). */
+   AudioToolbox runs the queue. CoreAudio describes the device.
+   HALO2_PORT_SOUND_COREAUDIO_LIBRARY can supply both sets of calls
+   from one library, even in a build with a stand-in. */
 #include "coreaudio.h"
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudio.h>
@@ -19,7 +19,7 @@
 
 /* Ten blocks of 10 ms: host_output.h's reserve. */
 enum { block_count = sound_host_reserve / sound_host_period };
-/* A block that does not come back this long means the device is lost. */
+/* Give up on a busy block after 100 waits, even if some end early. */
 enum { patience_ms = 1000, wait_interval_ms = 10 };
 
 static struct {
@@ -52,17 +52,19 @@ static int load(void)
         return loaded > 0;
     const char *path = getenv("HALO2_PORT_SOUND_COREAUDIO_LIBRARY");
     int named = path && *path;
-#ifdef PORT_COREAUDIO_STAND_IN /* a test build: the real frameworks are not even named in it */
+#ifdef PORT_COREAUDIO_STAND_IN /* the default for the tests and the silent loader */
     const char *toolbox_path = PORT_COREAUDIO_STAND_IN, *core_path = PORT_COREAUDIO_STAND_IN;
 #else
     const char *toolbox_path = "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox",
                *core_path = "/System/Library/Frameworks/CoreAudio.framework/CoreAudio";
 #endif
+    /* A named library replaces both defaults, even if it fails to load. */
     void *toolbox = dlopen(named ? path : toolbox_path, RTLD_NOW | RTLD_LOCAL);
     void *core = dlopen(named ? path : core_path, RTLD_NOW | RTLD_LOCAL);
     loaded = -1;
     if (!toolbox || !core)
         return 0;
+    /* dlsym returns void *. Each slot needs the function pointer type from the Apple headers. */
     for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
         void *found = dlsym(names[i].core ? core : toolbox, names[i].name);
         if (!found)
@@ -105,11 +107,13 @@ static void *whole_property(AudioDeviceID device, AudioObjectPropertySelector se
     return out;
 }
 
+/* For automatic selection, output.c uses stereo if the device query fails (0). */
 unsigned sound_coreaudio_speakers(void)
 {
     AudioDeviceID device;
     if (!load() || !(device = default_device()))
         return 0;
+    /* One device can split its channels across several buffers. */
     UInt32 size = 0, channels = 0;
     AudioBufferList *streams = whole_property(device, kAudioDevicePropertyStreamConfiguration, &size);
     if (!streams)
@@ -119,27 +123,27 @@ unsigned sound_coreaudio_speakers(void)
     free(streams);
     if (channels < sound_output_most_channels)
         return 2;
-    /* six wires are not yet six speakers: the layout has to name a centre and a low frequency */
+    /* Six channels need not mean surround sound. Look for center and low-frequency effects (LFE). */
     AudioChannelLayout *layout = whole_property(device, kAudioDevicePropertyPreferredChannelLayout, &size);
     if (!layout)
         return 2;
-    int centre = 0, low = 0;
+    int center = 0, lfe = 0;
     AudioChannelLayoutTag tag = layout->mChannelLayoutTag;
     if (tag == kAudioChannelLayoutTag_UseChannelDescriptions) {
         for (UInt32 i = 0; i < layout->mNumberChannelDescriptions; ++i) {
-            centre |= layout->mChannelDescriptions[i].mChannelLabel == kAudioChannelLabel_Center;
-            low |= layout->mChannelDescriptions[i].mChannelLabel == kAudioChannelLabel_LFEScreen;
+            center |= layout->mChannelDescriptions[i].mChannelLabel == kAudioChannelLabel_Center;
+            lfe |= layout->mChannelDescriptions[i].mChannelLabel == kAudioChannelLabel_LFEScreen;
         }
     } else {
-        centre = low = tag == kAudioChannelLayoutTag_MPEG_5_1_A || tag == kAudioChannelLayoutTag_MPEG_5_1_B ||
+        center = lfe = tag == kAudioChannelLayoutTag_MPEG_5_1_A || tag == kAudioChannelLayoutTag_MPEG_5_1_B ||
                        tag == kAudioChannelLayoutTag_MPEG_5_1_C || tag == kAudioChannelLayoutTag_MPEG_5_1_D ||
                        tag == kAudioChannelLayoutTag_MPEG_7_1_A || tag == kAudioChannelLayoutTag_MPEG_7_1_C;
     }
     free(layout);
-    return centre && low ? sound_output_most_channels : 2;
+    return center && lfe ? sound_output_most_channels : 2;
 }
 
-/* What the device itself holds back, in the output's frames. */
+/* Estimate the device delay in output frames. Ignore estimates of a second or more. */
 static unsigned device_latency(AudioDeviceID device)
 {
     UInt32 latency = 0, safety = 0, buffer = 0, size = sizeof(UInt32);
@@ -159,13 +163,13 @@ static unsigned device_latency(AudioDeviceID device)
 
 static AudioQueueRef queue;
 static AudioQueueBufferRef blocks[block_count];
-static unsigned frames_in[block_count]; /* 0: ours; else handed over, not played */
+static unsigned frames_in[block_count]; /* zero when free, otherwise frames reserved until done */
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t returned = PTHREAD_COND_INITIALIZER;
 static unsigned next; /* the block that is filled next */
 static unsigned width; /* channels */
 static unsigned latency; /* the device's own, in frames */
-static int running; /* playing, not paused */
+static int running; /* started and not paused, even if the queue is empty */
 
 /* Marks the returned buffer available and wakes the waiting writer.
    The Audio Queue calls this on its own thread. */
@@ -179,18 +183,18 @@ static void done(void *unused, AudioQueueRef from, AudioQueueBufferRef buffer)
     pthread_mutex_unlock(&lock);
 }
 
-/* The frames handed over and not played, and how many blocks they are. */
-static unsigned in_flight(unsigned *many)
+/* Count the frames and blocks awaiting return. holding adds the device delay separately. */
+static unsigned in_flight(unsigned *queued_blocks)
 {
-    unsigned frames = 0, n = 0;
+    unsigned frames = 0, busy = 0;
     pthread_mutex_lock(&lock);
     for (unsigned i = 0; i < block_count; ++i) {
         frames += frames_in[i];
-        n += frames_in[i] != 0;
+        busy += frames_in[i] != 0;
     }
     pthread_mutex_unlock(&lock);
-    if (many)
-        *many = n;
+    if (queued_blocks)
+        *queued_blocks = busy;
     return frames;
 }
 
@@ -208,12 +212,12 @@ static int take_back(unsigned index)
     return ours;
 }
 
-/* Ends the queue at once, with what it has not played. */
-static void let_go(void)
+/* Stop immediately and discard any sound left in the queue. */
+static void dispose_queue(void)
 {
     if (!queue)
         return;
-    /* without the lock: both wait for callbacks, which take it */
+    /* Leave the lock free so a callback can finish while the queue shuts down. */
     calls.stop(queue, true);
     calls.dispose(queue, true); /* frees the blocks too */
     queue = NULL;
@@ -224,18 +228,20 @@ static void let_go(void)
 
 static int lost(void)
 {
-    let_go();
+    dispose_queue();
     return 0;
 }
 
+/* Return 1 on success, 0 to retry, or -1 if the library calls are unavailable. */
 int sound_coreaudio_open(void)
 {
     AudioDeviceID device;
     if (!load())
         return -1;
-    let_go();
+    dispose_queue();
     if (!(device = default_device()))
         return 0;
+    /* On reopen the channel count must still match the samples waiting in host_output.c. */
     width = sound_output_channels();
     const AudioStreamBasicDescription form = {
         .mSampleRate = sound_output_rate, .mFormatID = kAudioFormatLinearPCM,
@@ -254,6 +260,7 @@ int sound_coreaudio_open(void)
         if (calls.set(queue, kAudioQueueProperty_ChannelLayout, &layout, sizeof(layout)))
             return lost();
     }
+    /* Save the slot in the buffer so done can release it without searching. */
     for (unsigned i = 0; i < block_count; ++i) {
         if (calls.allocate(queue, sound_host_period * 2 * width, &blocks[i]))
             return lost();
@@ -266,23 +273,23 @@ int sound_coreaudio_open(void)
 }
 
 /* Submits one buffer and returns 1 when the queue accepts it and any required start succeeds.
-   Wait for a full reserve before starting playback or restarting after an underrun.
+   Start or restart with ten blocks by default, as few as three for a shorter queue.
    On failure, release the queue and return 0 so the writer can try to reopen the device.
    host_output.h gives the contracts for play, holding and finish. */
 static int play(const int16_t *samples, unsigned frames)
 {
     if (!queue || !take_back(next))
         return lost();
-    unsigned many;
-    in_flight(&many);
-    /* Every block handed over has played: the device ran dry. It is paused
-       until it has its first few blocks again or the output closes. */
-    if (running && !many) {
+    unsigned queued_blocks;
+    in_flight(&queued_blocks);
+    /* Count an empty running queue as an underrun and pause while it refills. */
+    if (running && !queued_blocks) {
         sound_host_underrun();
         if (calls.pause(queue))
             return lost();
         running = 0;
     }
+    /* Mark the block busy before enqueue so a quick callback cannot clear the count first. */
     AudioQueueBufferRef block = blocks[next];
     block->mAudioDataByteSize = frames * 2 * width;
     memcpy(block->mAudioData, samples, block->mAudioDataByteSize);
@@ -291,9 +298,10 @@ static int play(const int16_t *samples, unsigned frames)
     pthread_mutex_unlock(&lock);
     if (calls.enqueue(queue, block, 0, NULL))
         return lost();
+    /* Callbacks may have returned other blocks during the write. */
     next = (next + 1) % block_count;
-    in_flight(&many);
-    if (!running && many >= sound_host_first_writes()) {
+    in_flight(&queued_blocks);
+    if (!running && queued_blocks >= sound_host_first_writes()) {
         if (calls.start(queue, NULL))
             return lost();
         running = 1;
@@ -306,13 +314,14 @@ static unsigned holding(void)
     return in_flight(NULL) + latency;
 }
 
+/* On a normal close, start even a single block because no more writes will come. */
 static void finish(int played)
 {
     if (!queue)
         return;
-    unsigned many;
-    in_flight(&many);
-    if (played && many) {
+    unsigned queued_blocks;
+    in_flight(&queued_blocks);
+    if (played && queued_blocks) {
         if (!running && calls.start(queue, NULL))
             played = 0;
         if (played)
@@ -320,7 +329,7 @@ static void finish(int played)
         for (unsigned i = 0; played && i < block_count; ++i)
             played = take_back((next + i) % block_count);
     }
-    let_go();
+    dispose_queue();
 }
 
 const struct sound_host sound_coreaudio_host = {"coreaudio", play, finish, 0, sound_host_reserve, holding};

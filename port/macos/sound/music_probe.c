@@ -1,5 +1,5 @@
-/* port/macos/sound/music_probe.c: the music's decoder on real data, for
-   build.py, which compares what it writes to OUT with what ffmpeg decodes.
+/* port/macos/sound/music_probe.c decodes build.py's test tone. Start at main.
+   build.py compares OUT with the trimmed FFmpeg output up to the shorter length.
      probe blocks BLOCKS OUT FILE.wma   the decoder alone (no stored pointer):
                                         the form from FILE's header, the
                                         blocks as ffmpeg takes them out
@@ -11,14 +11,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-/* what music.c asks of output.c: there is somebody to hear it */
+/* An active output tells music.c to try the decoder. */
 int sound_output_active(void)
 {
     return 1;
 }
 
-/* a file's first 4 MB; size 0 when it cannot be read */
-static BYTE *load(const char *path, size_t *size)
+/* Read up to 4 MiB. SIZE counts the bytes fread returned, including a partial read. */
+static BYTE *read_prefix(const char *path, size_t *size)
 {
     FILE *in = fopen(path, "rb");
     enum { capacity = 4 << 20 };
@@ -47,7 +47,7 @@ int main(int argc, char **argv)
     if (argc < 4)
         return 2;
     size_t size;
-    BYTE *data = load(argv[2], &size);
+    BYTE *data = read_prefix(argv[2], &size);
     FILE *out = fopen(argv[3], "wb");
     if (!size || !out)
         return 2;
@@ -55,17 +55,17 @@ int main(int argc, char **argv)
     unsigned long written = 0;
     if (argv[1][0] == 'b' && argc > 4) {
         size_t header_size;
-        BYTE *header = load(argv[4], &header_size);
-        /* the mark of the header's part about a sound, as the file has it, and how far behind it the wave format is */
+        BYTE *header = read_prefix(argv[4], &header_size);
+        /* The extracted blocks lack the format. The test file has it 54 bytes after the audio stream ID starts. */
         enum { FORMAT_AT = 54 };
         enum { CHANNELS_AT = 2, SAMPLE_RATE_AT = 4, BYTE_RATE_AT = 8, BLOCK_SIZE_AT = 12, SETTINGS_AT = 18 };
         static const uint8_t audio[16] = {0x40, 0x9e, 0x69, 0xf8, 0x4d, 0x5b, 0xcf, 0x11,
                                           0xa8, 0xfd, 0x00, 0x80, 0x5f, 0x5c, 0x44, 0x2b};
-        size_t at = 0;
-        while (at + sizeof(audio) < header_size && memcmp(header + at, audio, sizeof(audio)))
-            ++at;
-        const BYTE *wave = header + at + FORMAT_AT; /* at the offsets music.c uses */
-        /* The test tone needs only the low 1, 2 and 3 bytes of the channel count and the two rates. */
+        size_t id_offset = 0;
+        while (id_offset + sizeof(audio) < header_size && memcmp(header + id_offset, audio, sizeof(audio)))
+            ++id_offset;
+        const BYTE *wave = header + id_offset + FORMAT_AT; /* at the offsets music.c uses */
+        /* These short reads suffice for the stereo test tone encoded at 44,100 Hz and 128 kbit/s. */
         struct sound_music_form form = {
             .channels = wave[CHANNELS_AT],
             .rate = sound_le16(wave + SAMPLE_RATE_AT),
@@ -78,6 +78,7 @@ int main(int argc, char **argv)
             puts("no decoder");
             return 3;
         }
+        /* A frame can span blocks. Ask for any remaining pairs with a final NULL block. */
         struct sound_music_pairs sound = {NULL, 0, 0};
         for (size_t from = 0; from + form.block <= size; from += form.block)
             if (!sound_music_host.decode(decoder, data + from, form.block, &sound))
@@ -88,6 +89,7 @@ int main(int argc, char **argv)
         printf("blocks of %u, %u channels;", form.block, form.channels);
     } else {
 #ifdef PORT_MACOS_HOSTWIDTH
+        /* Here music.c finds the blocks through the same read callback interface the game uses. */
         struct file file = {data, size};
         struct sound_music *music = sound_music_start(read_file, &file);
         static BYTE buffer[65536];
