@@ -1,7 +1,8 @@
 /* port/macos/drive/look.c: lets driven.py read the memory of the running game. It is a library of its own, put into the
-   loader's process with DYLD_INSERT_LIBRARIES: the application has none of it. A thread answers at the socket that
-   HALO2_PORT_MACOS_LOOK names. A question is two numbers of 4 bytes, an address of the game's and a size; the answer is
-   the size read, 0 where that memory cannot be read, and the bytes. Nothing is written into the game. */
+   loader's process with DYLD_INSERT_LIBRARIES. At load time begin() starts a thread on the socket named by
+   HALO2_PORT_MACOS_LOOK. Reader.read sends a game address and a size, four bytes each. The reply is a four-byte
+   count followed by the bytes. A request over 1 MiB or an incomplete memory read gets just a zero count.
+   Nothing is written into the game. */
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
@@ -17,10 +18,11 @@
 
 #define SIZE_MOST (1u << 20)
 
-static int whole(int s, void *bytes, size_t size, int out)
+/* A stream socket can split either half of the exchange across several calls. */
+static int transfer_all(int client, void *bytes, size_t size, int writing)
 {
     for (char *at = bytes; size;) {
-        ssize_t n = out ? write(s, at, size) : read(s, at, size);
+        ssize_t n = writing ? write(client, at, size) : read(client, at, size);
         if (n <= 0)
             return 0;
         at += n;
@@ -33,39 +35,42 @@ static void *answer(void *listener)
 {
     static char reply[4 + SIZE_MOST];
     for (;;) {
-        int on = 1, s = accept((int)(intptr_t)listener, NULL, NULL);
-        if (s < 0)
+        int on = 1, client = accept((int)(intptr_t)listener, NULL, NULL);
+        if (client < 0)
             return NULL;
-        setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
-        for (uint32_t question[2]; whole(s, question, sizeof(question), 0);) {
+        /* Losing the reader during a write must not stop the game with SIGPIPE. */
+        setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+        for (uint32_t question[2]; transfer_all(client, question, sizeof(question), 0);) {
             mach_vm_size_t got = 0;
             uint32_t size = question[1];
+            /* The base supplies the high bits. A Mach read can fail safely on unmapped game memory. */
             if (size > SIZE_MOST ||
                 mach_vm_read_overwrite(mach_task_self(), GUEST_BIAS | question[0], size,
                                        (mach_vm_address_t)(reply + 4), &got) != KERN_SUCCESS || got != size)
                 size = 0;
             memcpy(reply, &size, 4);
-            if (!whole(s, reply, 4 + size, 1))
+            if (!transfer_all(client, reply, 4 + size, 1))
                 break;
         }
-        close(s);
+        close(client);
     }
 }
 
 __attribute__((constructor)) static void begin(void)
 {
     const char *path = getenv("HALO2_PORT_MACOS_LOOK");
-    struct sockaddr_un at = { .sun_family = AF_UNIX };
+    struct sockaddr_un endpoint = { .sun_family = AF_UNIX };
     pthread_t thread;
-    int s;
-    if (!path || strlen(path) >= sizeof(at.sun_path))
+    int listen_fd;
+    if (!path || strlen(path) >= sizeof(endpoint.sun_path))
         return;
-    strcpy(at.sun_path, path);
+    strcpy(endpoint.sun_path, path);
     unlink(path);
-    s = socket(AF_UNIX, SOCK_STREAM, 0);
-    /* the loader may begin itself anew (host/window.c): a socket left to that one would take calls nobody answers */
-    if (s < 0 || fcntl(s, F_SETFD, FD_CLOEXEC) || bind(s, (struct sockaddr *)&at, sizeof(at)) || listen(s, 1) ||
-        pthread_create(&thread, NULL, answer, (void *)(intptr_t)s))
+    listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    /* Close the listener on exec so a restarted loader (host/window.c) inherits no unanswered socket. */
+    if (listen_fd < 0 || fcntl(listen_fd, F_SETFD, FD_CLOEXEC) ||
+        bind(listen_fd, (struct sockaddr *)&endpoint, sizeof(endpoint)) || listen(listen_fd, 1) ||
+        pthread_create(&thread, NULL, answer, (void *)(intptr_t)listen_fd))
         return;
     pthread_detach(thread);
 }

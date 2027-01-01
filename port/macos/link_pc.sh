@@ -1,16 +1,17 @@
 #!/bin/sh
 # Prepare the x86 object and symbol lists that link_game.py reads from build/port/mac.
-# link.py links the objects alone and skips the link with the host libraries.
+# link.py attempts the object link and skips the link with the host libraries.
 set -e
 cd "$(dirname "$0")/../.."
 LLVM=$(brew --prefix llvm@22)/bin
 tools="$PWD/build/port/macos/tools"
 mkdir -p "$tools"
+# The PC scripts ask for these tools by their Linux names.
 for tool in readelf objcopy nm ar objdump strip; do
     ln -sf "$LLVM/llvm-$tool" "$tools/$tool"
 done
 ln -sf "$LLVM/llvm-cxxfilt" "$tools/c++filt"
-# linker/reuse.py asks ldd for each tool's shared libraries. This Mac build returns an empty list.
+# linker/reuse.py asks ldd for each compiler's shared libraries. This Mac build returns an empty list.
 printf '#!/bin/sh\nexit 0\n' > "$tools/ldd"
 chmod +x "$tools/ldd"
 

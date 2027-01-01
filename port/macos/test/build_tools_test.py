@@ -26,6 +26,7 @@ def load(script):
     """Load one script without running its main function."""
     spec = importlib.util.spec_from_file_location("mac_tool", MAC / script)
     tool = importlib.util.module_from_spec(spec)
+    # The graphics build asks xcrun for the system headers as soon as it loads.
     with patch("subprocess.check_output", return_value="sdk"):
         spec.loader.exec_module(tool)
     return tool
@@ -44,6 +45,7 @@ class BuildTools(unittest.TestCase):
 
     def test_shared_link_script(self):
         """The image and loader both read the PC link's file list, with the loader taking only host C files."""
+        # Empty files suffice because load_build_tools checks only that both prerequisites exist.
         host, game = load("build_host.py"), load("link_game.py")
         (self.out / "objects.rsp").touch()
         (self.out / "guest_bias.dylib").touch()
@@ -60,6 +62,7 @@ class BuildTools(unittest.TestCase):
         gfx.OUT = self.out
         gfx.write_game_program()
         text = (self.out / "game_program.h").read_text()
+        # This checks the word count alone. The values come from graphics/build.py.
         declared = re.search(r"game_program\[(\d+)\]", text)
         self.assertGreater(int(declared.group(1)), 0)
         self.assertEqual(len(re.findall(r"0x[0-9a-fA-F]+", text)), int(declared.group(1)))
@@ -70,17 +73,20 @@ class BuildTools(unittest.TestCase):
         (self.root / "port/macos/host").mkdir(parents=True)
         (self.root / "port/macos/host/compat.c").touch()
         host.port_files = lambda: ["port/sound/sample.c"]
+        # The duplicate tests table order. The other names exercise @ translation, libm and a missing definition.
         (self.out / "stand_ins.txt").write_text("z ?a~b cos missing z\n")
         commands = []
 
         def run(cmd, **options):
             commands.append(cmd)
             output = ""
+            # Only the host query uses -g. Give it both a direct definition and a wrapper for z.
             if cmd[0].endswith("llvm-nm"):
                 output = ("z T\n_host_z T\n?a@b D\n" if "-g" in cmd else
                           "?a~b T 10\n?var D ff\n?ignore U\nplain T 50\n")
             return subprocess.CompletedProcess(cmd, 0, output, "many-arguments host_z\nmany-arguments hidden\n")
 
+        # Both loaders must supply the same names even though only one links the audio frameworks.
         for silent in (False, True):
             commands.clear()
             log = io.StringIO()
@@ -96,6 +102,7 @@ class BuildTools(unittest.TestCase):
             self.assertTrue(table.endswith("    {0, 0},\n};\n"))
             self.assertEqual(log.getvalue(), "4 Mac functions handed to the image, 1 names still lacking\n"
                              "with more than eight arguments: host_z\n")
+            # The wrapper itself must still be able to call the original system functions.
             wrappers = next(cmd for cmd in commands if "port/macos/host/compat.c" in cmd)
             self.assertIn("-fpass-plugin=" + str(self.out / "host_bias.dylib"), wrappers)
             self.assertNotIn("-include", wrappers)
@@ -127,6 +134,7 @@ class BuildTools(unittest.TestCase):
         aside = self.out / "aside"
         aside.mkdir()
         (aside / "00001_a.o").touch()
+        # Only a five-digit prefix is a PC object number. Stripping three would include b twice.
         (self.out / "objects.rsp").write_text("00001_a.o 123_b.o b.o\n")
         sources = game.CompiledSources({"b": "b.cpp", "a": "a.cpp"}, {}, set())
         with contextlib.redirect_stdout(io.StringIO()):
@@ -137,6 +145,7 @@ class BuildTools(unittest.TestCase):
         weak = {}
         game.mark_duplicates(self.out, objects, tables, game.index_definitions(tables), weak)
         self.assertEqual(weak, {a: ["strong"]})
+        # A weak reference (w) leaves x unresolved. A weak definition (V) supplies y.
         game.read_symbols = lambda obj: [("x", "U"), ("x", "w"), ("y", "U"), ("y", "V")]
         with ThreadPoolExecutor(1) as pool:
             missing, data, places = game.find_missing_symbols(pool, [a], [])
@@ -164,6 +173,7 @@ class BuildTools(unittest.TestCase):
         (self.out / "loader").write_bytes(b"HALO2_PORT_MACOS_LIBRARIES")
         (self.out / "game.elf").touch()
         bundle.copy_libraries = lambda frameworks, folder: []
+        # A distinctive minimum shows whether the compiler gets the value from the bundle's files.
         bundle.lowest_system = lambda files: "14.1"
         bundle.icon = lambda *args: None
         commands = []
@@ -177,6 +187,7 @@ class BuildTools(unittest.TestCase):
         self.assertIn("-mmacosx-version-min=14.1", compiles[0])
 
     def test_graphics_trials_and_modes(self):
+        # Only the three *_test.cpp files should enter the header trials.
         gfx = load("graphics/build.py")
         gfx.ROOT, gfx.OUT = self.root, self.out
         for name in ("graphics", "platform", "macos"):
@@ -189,6 +200,7 @@ class BuildTools(unittest.TestCase):
         self.assertEqual(gfx.game_test_sources(), [Path("port/graphics") / (name + "_test.cpp")
                                                    for name in ("bad", "levels", "merge")])
 
+        # The pass needs shared.h beside it even in this temporary source tree.
         def build_pass(cmd):
             if cmd[0].endswith("clang++"):
                 source = Path(cmd[-3])
@@ -200,16 +212,17 @@ class BuildTools(unittest.TestCase):
         gfx.build_device = lambda *args: "device.a"
         gfx.defined = lambda library: ["D3DTest", "unrelated"]
         gfx.write_game_program = lambda: None
-        tried, runs = [], []
+        header_trials, runs = [], []
 
+        # Force bad_test through all four headers. The others can stop as soon as memcmp is declared.
         def compile_test(log, where, tests, library, flags):
             (cmd, src), = tests
             header = next(Path(c[2:]) / "string.h" for c in cmd if c.startswith("-I") and
                           (Path(c[2:]) / "string.h").is_file())
             text = header.read_text()
-            tried.append(("memcmp" in text, "memset" in text))
+            header_trials.append(("memcmp" in text, "memset" in text))
             if src.stem == "bad_test" or "memcmp" not in text:
-                log.append("failure %d" % len(tried))
+                log.append("failure %d" % len(header_trials))
                 return []
             return [(src, src.stem)]
 
@@ -218,11 +231,12 @@ class BuildTools(unittest.TestCase):
         log = []
         gfx.translated(log)
         self.assertIn("#if 0", (self.out / "bias/platform/game_address.h").read_text())
-        self.assertEqual(tried, [(False, False), (True, False), (True, True), (False, True)] +
+        self.assertEqual(header_trials, [(False, False), (True, False), (True, True), (False, True)] +
                          [(False, False), (True, False)] * 2)
         self.assertEqual((self.out / "bias/aliases.txt").read_text(), "D3DTest _D3DTest\n")
         self.assertEqual(log, ["failure 4", "lp64+bias: 2 game-style test programs built",
                                "== vulkan-check again with MVK_CONFIG_FAST_MATH_ENABLED=0"])
+        # Of these programs only merge_test gets the two Vulkan comparisons.
         self.assertEqual([label for label, args, env in runs], [
             "levels_test (software)", "levels_test (vulkan)", "merge_test (software)", "merge_test (vulkan)",
             "merge_test (vulkan-check)", "merge_test (vulkan-check, no fast math)"])
@@ -231,6 +245,7 @@ class BuildTools(unittest.TestCase):
                                            HALO2_PORT_GRAPHICS="vulkan", HALO2_PORT_GRAPHICS_CHECK="1"))
         self.assertEqual(runs[-1][2], dict(runs[-2][2], MVK_CONFIG_FAST_MATH_ENABLED="0"))
 
+        # Without the pass there is no address translation, so no test should run.
         gfx.run = lambda cmd: subprocess.CompletedProcess(cmd, 1, "", "compiler error")
         log.clear()
         runs.clear()

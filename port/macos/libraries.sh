@@ -3,12 +3,13 @@
 #
 #   sh port/macos/libraries.sh SDL3-N.tar.gz sdl2-compat-N.tar.gz ffmpeg-N.tar.xz WORK OUT
 #
-# Homebrew's libraries run only on the macOS version they were made for or a later one, and its FFmpeg brings a dozen
-# more with it. These run from the macOS version below on, and FFmpeg has only the game's decoders in it (LGPL). Get the
-# archives from their projects' release pages and check them first: nothing is fetched here. WORK has to be new or
-# empty. OUT gets the libraries, their licences and notes; then: python3 port/macos/bundle.py --libraries OUT
+# Build SDL and FFmpeg for the minimum macOS in lowest_system.py. Homebrew's run only on the macOS version they were
+# made for or a later one, and its FFmpeg brings a dozen more libraries. This FFmpeg has only the game's decoders (LGPL).
+# Get the archives from their projects' release pages and check them first. Nothing is fetched here.
+# WORK has to be new or empty. OUT gets the libraries, their licenses and notes.
+# Then run python3 port/macos/bundle.py --libraries OUT.
 #
-# It needs cmake and ninja (brew install cmake ninja) and Homebrew's molten-vk, which is built for old systems already.
+# Install cmake, ninja and molten-vk with Homebrew. bundle.py checks the minimum system of the copied MoltenVK too.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 stop() { echo "libraries.sh: $*" >&2; exit 1; }
@@ -34,9 +35,12 @@ build() {
     cp "$work/$name/LICENSE.txt" "$out/$name-licence.txt"
 }
 build SDL3 "$1" -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
+# sdl2-compat needs the SDL3 we just installed under WORK.
 build sdl2-compat "$2" -DCMAKE_PREFIX_PATH="$work/installed" -DSDL2COMPAT_TESTS=OFF
+# sdl2-compat looks for SDL3 beside itself under the unversioned name.
 cp -L "$work/installed/lib/libSDL3.0.dylib" "$out/libSDL3.dylib"
 cp -L "$work/installed/lib/libSDL2-2.0.0.dylib" "$out/"
+# The decoder build reads the exported MACOS target and checks for unexpected dependencies.
 sh "$here/../library/film_decoder_build.sh" mac "$3" "$work/ffmpeg" "$out" --jobs 4
 moltenvk=${HOMEBREW_PREFIX:-/opt/homebrew}/opt/molten-vk
 cp -L "$moltenvk/lib/libMoltenVK.dylib" "$out/"

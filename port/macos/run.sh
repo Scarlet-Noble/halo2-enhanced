@@ -4,6 +4,7 @@
 set -e
 cd "$(dirname "$0")/../.."
 export PATH="$(brew --prefix llvm@22)/bin:$(brew --prefix lld@22)/bin:$PATH"
+# The last two lines summarize the image. The shell sees only tail's exit status here.
 python3 port/macos/link_game.py "$@" | tail -2
 python3 port/macos/build_host.py
 build/port/macos/loader build/port/macos/game.elf

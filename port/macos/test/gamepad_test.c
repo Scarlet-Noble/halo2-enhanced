@@ -1,9 +1,9 @@
 /* Test port/macos/host/gamepad_mac.c through the game's XInput calls in port/runtime/input.c.
    Start at main() for the checks in order. They use SDL's virtual joystick and need no window, sound or real pad.
-   The virtual test ignores a DualSense. real_pad() reads a connected pad and tries its motors.
+   The virtual test asks SDL to ignore DualSense model 054c:0ce6 and expects no other pad at startup.
 
        sh port/macos/test/gamepad.sh            the test
-       sh port/macos/test/gamepad.sh real       the real pad: its name and idle state, then one 0.3 s rumble */
+       sh port/macos/test/gamepad.sh real       real_pad() reads port one five times, then requests 0.3 s of rumble */
 #include <SDL.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,7 +46,7 @@ static int SDLCALL rumble(void *data, Uint16 low, Uint16 high)
 {
     (void)data;
     rumble_left = low, rumble_right = high;
-    return 1; /* sdl2-compat hands this to SDL 3 as its yes or no: 0 there is a failure, and SDL then forgets the speeds */
+    return 1; /* Use SDL 3's true for success with sdl2-compat. */
 }
 
 static DWORD inserted, removed;
@@ -78,6 +78,7 @@ static int real_pad(void)
     printf("insertions %x\n", (unsigned)inserted);
     if (!inserted)
         return 1;
+    /* XInput numbers the first port zero. Leave the controls alone to see the resting values. */
     HANDLE device = port_XInputOpen(&port_xdevice_gamepad, 0, 0, NULL);
     for (int i = 0; i < 5; ++i) {
         struct port_input_gamepad pad = read_pad(device);
@@ -87,6 +88,7 @@ static int real_pad(void)
         printf(" sticks %d %d / %d %d\n", pad.sThumbLX, pad.sThumbLY, pad.sThumbRX, pad.sThumbRY);
         usleep(200000);
     }
+    /* XInputSetState stores the speeds. XGetDeviceChanges polls the Mac backend to send them. */
     XINPUT_FEEDBACK feedback;
     DWORD in, out;
     memset(&feedback, 0, sizeof(feedback));
@@ -95,6 +97,7 @@ static int real_pad(void)
     port_XGetDeviceChanges(&port_xdevice_gamepad, &in, &out);
     printf("rumble on for 0.3 s: %s\n", SDL_GetError()[0] ? SDL_GetError() : "no SDL error");
     usleep(300000);
+    /* Send an explicit stop before SDL's one-second rumble request expires. */
     feedback.Rumble.wLeftMotorSpeed = feedback.Rumble.wRightMotorSpeed = 0;
     port_XInputSetState(device, &feedback);
     port_XGetDeviceChanges(&port_xdevice_gamepad, &in, &out);
@@ -156,7 +159,7 @@ static HANDLE check_port_one_opens(void)
     return device;
 }
 
-/* Check that XInput identifies the device as a gamepad. */
+/* Expect the default subtype. HALO2_PORT_GAMEPAD_KIND=slim selects the other one. */
 static void check_device_reports_gamepad_subtype(HANDLE device)
 {
     XINPUT_CAPABILITIES capabilities;
@@ -177,6 +180,7 @@ static void check_idle_pad_reads_zero(HANDLE device)
 /* Check the digital bits and analog values on both press and release of each button. */
 static void check_buttons_map_to_game_controls(SDL_Joystick *joystick, HANDLE device)
 {
+    /* Digital controls use a bit mask. The analog index is -1 when no analog button should change. */
     static const struct { int button, digital, analog; const char *name; } map[] = {
         {SDL_CONTROLLER_BUTTON_A, 0, 0, "a"},
         {SDL_CONTROLLER_BUTTON_B, 0, 1, "b"},
@@ -194,6 +198,7 @@ static void check_buttons_map_to_game_controls(SDL_Joystick *joystick, HANDLE de
         {SDL_CONTROLLER_BUTTON_RIGHTSTICK, 0x80, -1, "right stick"},
         {SDL_CONTROLLER_BUTTON_GUIDE, 0, -1, "guide: nothing"},
     };
+    /* Read every control on release too, so a stuck button fails its own test. */
     for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); ++i) {
         for (int down = 1; down >= 0; --down) {
             SDL_JoystickSetVirtualButton(joystick, map[i].button, (Uint8)down);
@@ -231,7 +236,7 @@ static void check_only_vertical_stick_axes_are_inverted(SDL_Joystick *joystick, 
             const short got[4] = {pad.sThumbLX, pad.sThumbLY, pad.sThumbRX, pad.sThumbRY};
             int want = !(axis & 1) ? raw[i] : raw[i] == -32768 ? 32767 : -raw[i];
             for (int j = 0; j < 4; ++j)
-                /* (port/runtime/stick_reach.h may round a full push one step further) */
+                /* stick_reach.h can extend an inverted -32767 to the limit of -32768. */
                 expect(j == axis && raw[i] ? abs(got[j] - want) <= 1 : got[j] == 0, "stick");
             printf("stick axis %d: %d reads %d\n", axis, raw[i], got[axis]);
         }
@@ -250,8 +255,8 @@ static void check_left_speed_drives_low_motor(HANDLE device)
     expect(rumble_left == 30000 && rumble_right == 10000, "rumble: left is the low motor");
 }
 
-/* Check the last speed reported after one SDL rumble interval. SDL may suppress repeats. */
-static void check_long_rumble_continues(void)
+/* After two more rounds of polling, check the low motor's last reported speed. SDL may suppress repeats. */
+static void check_last_low_motor_speed(void)
 {
     frames();
     frames();
@@ -265,7 +270,7 @@ static void check_going_away_stops_motors(void)
     expect(!rumble_left && !rumble_right, "away: the motors stop at once");
 }
 
-/* Check that the earlier rumble request takes effect again when the player returns. */
+/* Check that the low motor gets its earlier speed back when the player returns. */
 static void check_returning_resumes_rumble(void)
 {
     port_gamepad_away(0);
@@ -328,22 +333,26 @@ int main(int argc, char **argv)
         return real_pad();
     setenv("SDL_GAMECONTROLLER_IGNORE_DEVICES", "0x054c/0x0ce6", 1);
 
+    /* Start empty so the first insertion must come from the virtual pad. */
     check_startup_finds_no_pad();
     SDL_Joystick *joystick = check_new_pad_appears_on_port_one();
     HANDLE device = check_port_one_opens();
     check_device_reports_gamepad_subtype(device);
 
+    /* Each control starts at rest so a change on another axis or button is visible. */
     check_idle_pad_reads_zero(device);
     check_buttons_map_to_game_controls(joystick, device);
     check_triggers_scale_independently(joystick, device);
     check_only_vertical_stick_axes_are_inverted(joystick, device);
 
+    /* Keep the same request through loss and return of focus. */
     check_left_speed_drives_low_motor(device);
-    check_long_rumble_continues();
+    check_last_low_motor_speed();
     check_going_away_stops_motors();
     check_returning_resumes_rumble();
     check_exit_stops_motors();
 
+    /* A disconnect leaves SDL running. Quitting SDL also invalidates its controller handles. */
     check_unplugging_reports_removal(joystick);
     check_unplugged_pad_has_no_state(device);
     check_reconnected_pad_returns_to_port_one();

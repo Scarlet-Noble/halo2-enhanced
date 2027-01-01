@@ -41,6 +41,7 @@ class SoundBuild(unittest.TestCase):
                 self.assertEqual("-std=c99" in command, name != "coreaudio")
                 self.assertEqual(sound.HERE / "music_names.h" in command, name == "music_linux")
 
+            # The common flags must reach both Linux outputs. Only common.c should get -Dlocal.
             run.reset_mock()
             sound.compile_device(out, sound.HOSTWIDTH, {"common": ["-Dlocal"]}, linux_outputs=True)
             for call in run.call_args_list:
@@ -49,6 +50,7 @@ class SoundBuild(unittest.TestCase):
                 self.assertIn("-DPORT_GAME_ADDRESS_H", command)
                 self.assertEqual("-Dlocal" in command, command[-3].stem == "common")
 
+            # A failed second compile must prevent a third.
             run.reset_mock()
             run.side_effect = ["", RuntimeError("compile failed")]
             with self.assertRaisesRegex(RuntimeError, "compile failed"):
@@ -63,6 +65,7 @@ class SoundBuild(unittest.TestCase):
             record = program.parent / "record.pcm"
             record.write_bytes(struct.pack("<hhhh", -1, 0, 0, 1))
             self.assertEqual(sound.frame_numbers(sound.read_samples(record)), [32767, 32768])
+            # The mock simulates a missing device by writing nothing. Any samples would be stale.
             with patch("subprocess.run") as run:
                 result, samples = sound.run_recording(program, ["gap"], {}, "CA_STAND_IN_RECORD", 60)
                 run.assert_called_once_with([program, "gap"], env={"CA_STAND_IN_RECORD": str(record)},
@@ -72,6 +75,7 @@ class SoundBuild(unittest.TestCase):
 
     def test_recording_lengths(self):
         """The gap and burst tests must agree on the length, even with six channels."""
+        # Gap and burst share check_stereo, which expects 9,600 samples per channel.
         done = subprocess.CompletedProcess([], 0, "DONE", "using 6 channels")
         stereo = tuple(value for i in range(9600) for value in (i, 0))
         self.assertIsNone(sound.check_stereo(done, stereo))
