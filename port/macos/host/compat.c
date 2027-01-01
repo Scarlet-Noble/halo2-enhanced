@@ -1,5 +1,6 @@
 /* port/macos/host/compat.c: the calls that compat.h puts in the place of Linux's and of the heap's, for the port's C files
-   on the Mac. This file is built without that header: here the names are the system's own. */
+   on the Mac. This file is built without that header: here the names are the system's own. Begin with the list in
+   compat.h. */
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -41,19 +42,19 @@ static struct timespec left(clockid_t clock, const struct timespec *until)
     return rest;
 }
 
-int port_mac_cond_clockwait(pthread_cond_t *c, pthread_mutex_t *m, clockid_t clock, const struct timespec *until)
+int port_mac_cond_clockwait(pthread_cond_t *cond, pthread_mutex_t *mutex, clockid_t clock, const struct timespec *until)
 {
     struct timespec rest = left(clock, until);
-    return pthread_cond_timedwait_relative_np(c, m, &rest);
+    return pthread_cond_timedwait_relative_np(cond, mutex, &rest);
 }
 
 /* Try to acquire the mutex until the deadline on the given clock.
    Return 0 on success, ETIMEDOUT if the mutex is still busy at the deadline, or another lock error.
    The Mac has no timed mutex lock, so retry every half millisecond. */
-int port_mac_mutex_clocklock(pthread_mutex_t *m, clockid_t clock, const struct timespec *until)
+int port_mac_mutex_clocklock(pthread_mutex_t *mutex, clockid_t clock, const struct timespec *until)
 {
     for (;;) {
-        int status = pthread_mutex_trylock(m);
+        int status = pthread_mutex_trylock(mutex);
         if (status != EBUSY)
             return status;
         struct timespec rest = left(clock, until);
@@ -129,7 +130,7 @@ int port_mac_yield(void)
     if (now - last > 1000 * us)
         begun = now; /* a new wait */
     if (now - begun < 1000 * us)
-        __asm__ volatile("isb");
+        __asm__ volatile("isb"); /* a short rest for the processor, in which the thread keeps its turn */
     else
         mach_wait_until(now + 50 * us);
     last = mach_absolute_time();
@@ -231,6 +232,7 @@ ssize_t port_mac_recvmsg(int s, struct msghdr *message, int flags)
 static struct { pthread_t thread; void *stack; } joinable[JOINABLE_MOST]; /* stack NULL: a free place */
 static pthread_mutex_t joinable_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* keeps the stack for the thread's join. With all places taken it is not kept, and so never given back */
 static void stack_note(pthread_t thread, void *stack)
 {
     pthread_mutex_lock(&joinable_lock);
@@ -259,6 +261,8 @@ static void *stack_take(pthread_t thread)
 
 uint64_t window_round_up(uint64_t size); /* window.c, in whole Mac pages */
 
+/* Starts a thread on a stack in the window, as the game keeps 4 bytes of the address of a variable there too. Of what
+   is asked, only the stack's size (1 MB at least) and whether the thread is detached count. */
 int port_mac_thread_create(pthread_t *thread, const pthread_attr_t *asked, void *(*start)(void *), void *argument)
 {
     size_t size = 0;

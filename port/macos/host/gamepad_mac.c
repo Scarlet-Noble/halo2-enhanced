@@ -1,11 +1,12 @@
 /* port/macos/host/gamepad_mac.c: the host input backend for gamepads on macOS. It asks SDL's GameController calls
    (SDL 2's names; Homebrew's sdl2-compat) which gamepads are plugged in, puts each into a free port of the runtime's
-   four (port/runtime/input.c), gives the game their state and runs their motors. It takes gamepad_evdev.c's place:
-   port_evdev_start, which XInitDevices calls, starts it.
+   four (port/runtime/input.c), gives the game their state and runs their motors. It takes gamepad_evdev.c's place.
+   Begin with port_evdev_start, which XInitDevices calls unless a gamepad script plays (HALO2_PORT_GAMEPAD_SCRIPT).
 
    The library is loaded at run time (HALO2_PORT_WINDOW_LIBRARY, the window's, when set, so both use one copy), so a Mac
    without it still runs the game, with no gamepads. HALO2_PORT_GAMEPADS=0 turns the backend off,
-   HALO2_PORT_GAMEPAD_SWAP_XY=1 swaps X and Y, HALO2_PORT_GAMEPAD_LOG=1 prints each change of the buttons held.
+   HALO2_PORT_GAMEPAD_SWAP_XY=1 swaps X and Y, HALO2_PORT_GAMEPAD_LOG=1 prints each change of the buttons held and of
+   the sticks pushed more than halfway.
    SDL_GAMECONTROLLERCONFIG and SDL's other settings work as usual (the library reads them).
 
    The mapping is by place, as in the other backends: cross/A, circle/B, square/X, triangle/Y; the right bumper is the
@@ -16,8 +17,8 @@
    gamepads (port_mac_gamepads_poll), once a frame whether or not a gamepad is in, so one plugged in later is found.
    A press that begins and ends between two reads is lost. Only the motors' stop may come from another thread.
 
-   Shutdown starts at stop_on_signals, even when gamepads are off. For signals that would end the program,
-   a helper thread waits for pending saves and tries to stop the motors before it sends the signal again. */
+   Shutdown starts at stop_on_signals, even when gamepads are off (but not with a script). For signals that would end the
+   program, a helper thread waits for pending saves and tries to stop the motors before it sends the signal again. */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -79,8 +80,8 @@ static struct {
 #define RUMBLE_LASTS 1000
 #define RUMBLE_AGAIN 500
 #define SCAN_INTERVAL_MS 500
-#define RUMBLE_STOP_MS 50
-#define STOP_LOCK_ATTEMPTS 20
+#define RUMBLE_STOP_MS 50 /* for a stop to reach the pad before the program ends */
+#define STOP_LOCK_ATTEMPTS 20 /* a tenth of a second in all */
 #define STOP_LOCK_RETRY_US 5000
 
 #define PADS 4
@@ -93,7 +94,7 @@ static struct {
     uint32_t shown; /* what HALO2_PORT_GAMEPAD_LOG last printed */
 } pads[PADS];
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-static int running;
+static int running; /* the library has started, and the gamepads are read */
 
 static uint64_t milliseconds(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000; }
 
@@ -170,36 +171,39 @@ static void take_out(int port)
     fprintf(stderr, "port runtime: gamepads: gamepad %d is gone\n", port + 1);
 }
 
+/* Give the runtime the state of this port's gamepad, or take it out if it was unplugged. The caller holds the lock. */
 static void publish(int port)
 {
     static const int digital[8] = {BUTTON_DPAD_UP, BUTTON_DPAD_DOWN, BUTTON_DPAD_LEFT, BUTTON_DPAD_RIGHT,
                                    BUTTON_START, BUTTON_BACK, BUTTON_LEFTSTICK, BUTTON_RIGHTSTICK};
-    SDL_GameController *c = pads[port].controller;
+    SDL_GameController *controller = pads[port].controller;
     unsigned short buttons = 0;
     unsigned char analog[8];
     short stick[4];
-    if (!c)
+    if (!controller)
         return;
-    if (!sdl.GameControllerGetAttached(c)) {
+    if (!sdl.GameControllerGetAttached(controller)) {
         take_out(port);
         return;
     }
+    /* the digital buttons, a bit each */
     for (int i = 0; i < 8; ++i)
-        if (sdl.GameControllerGetButton(c, digital[i]))
+        if (sdl.GameControllerGetButton(controller, digital[i]))
             buttons |= (unsigned short)(1u << i);
-    analog[0] = sdl.GameControllerGetButton(c, BUTTON_A) ? 255 : 0;
-    analog[1] = sdl.GameControllerGetButton(c, BUTTON_B) ? 255 : 0;
-    analog[2] = sdl.GameControllerGetButton(c, pads[port].swap_xy ? BUTTON_Y : BUTTON_X) ? 255 : 0;
-    analog[3] = sdl.GameControllerGetButton(c, pads[port].swap_xy ? BUTTON_X : BUTTON_Y) ? 255 : 0;
-    analog[4] = sdl.GameControllerGetButton(c, BUTTON_RIGHTSHOULDER) ? 255 : 0; /* black */
-    analog[5] = sdl.GameControllerGetButton(c, BUTTON_LEFTSHOULDER) ? 255 : 0;  /* white */
+    /* the console's analog buttons: six that are on or off here, and the two triggers */
+    analog[0] = sdl.GameControllerGetButton(controller, BUTTON_A) ? 255 : 0;
+    analog[1] = sdl.GameControllerGetButton(controller, BUTTON_B) ? 255 : 0;
+    analog[2] = sdl.GameControllerGetButton(controller, pads[port].swap_xy ? BUTTON_Y : BUTTON_X) ? 255 : 0;
+    analog[3] = sdl.GameControllerGetButton(controller, pads[port].swap_xy ? BUTTON_X : BUTTON_Y) ? 255 : 0;
+    analog[4] = sdl.GameControllerGetButton(controller, BUTTON_RIGHTSHOULDER) ? 255 : 0; /* black */
+    analog[5] = sdl.GameControllerGetButton(controller, BUTTON_LEFTSHOULDER) ? 255 : 0;  /* white */
     for (int i = 0; i < 2; ++i) {
-        int value = sdl.GameControllerGetAxis(c, AXIS_TRIGGERLEFT + i);
+        int value = sdl.GameControllerGetAxis(controller, AXIS_TRIGGERLEFT + i);
         analog[6 + i] = (unsigned char)(value <= 0 ? 0 : value * 255 / 32767);
     }
     /* the library's y grows downwards, the game's upwards */
     for (int i = 0; i < 4; ++i) {
-        int value = sdl.GameControllerGetAxis(c, AXIS_LEFTX + i);
+        int value = sdl.GameControllerGetAxis(controller, AXIS_LEFTX + i);
         if (i & 1)
             value = value == -32768 ? 32767 : -value;
         stick[i] = (short)value;
@@ -222,24 +226,25 @@ static void publish(int port)
     }
 }
 
+/* Give a port to each gamepad that has none yet. The caller holds the lock. */
 static void scan(void)
 {
     static int has_last_model[PADS];
     static uint16_t last_model[PADS][2];
     int count = sdl.NumJoysticks();
     for (int index = 0; index < count; ++index) {
-        int port = -1, held = 0;
+        int port = -1, has_port = 0;
         if (!sdl.IsGameController(index))
             continue;
         int32_t instance = sdl.JoystickGetDeviceInstanceID(index);
         for (int i = 0; i < PADS; ++i)
-            held |= pads[i].controller && pads[i].instance == instance;
-        if (held)
+            has_port |= pads[i].controller && pads[i].instance == instance;
+        if (has_port)
             continue;
-        SDL_GameController *c = sdl.GameControllerOpen(index);
-        if (!c)
+        SDL_GameController *controller = sdl.GameControllerOpen(index);
+        if (!controller)
             continue;
-        uint16_t vendor = sdl.GameControllerGetVendor(c), product = sdl.GameControllerGetProduct(c);
+        uint16_t vendor = sdl.GameControllerGetVendor(controller), product = sdl.GameControllerGetProduct(controller);
         /* the port this make of pad had, when that is free */
         for (int i = 0; i < PADS && port < 0; ++i)
             if (has_last_model[i] && last_model[i][0] == vendor && last_model[i][1] == product)
@@ -247,18 +252,18 @@ static void scan(void)
         if (port < 0)
             port = port_gamepad_claim();
         if (port < 0 || port >= PADS) {
-            sdl.GameControllerClose(c); /* all four taken: asked again later */
+            sdl.GameControllerClose(controller); /* all four taken: asked again later */
             continue;
         }
         port_gamepad_device(port);
         memset(&pads[port], 0, sizeof(pads[port]));
-        pads[port].controller = c;
-        pads[port].instance = sdl.JoystickInstanceID(sdl.GameControllerGetJoystick(c));
+        pads[port].controller = controller;
+        pads[port].instance = sdl.JoystickInstanceID(sdl.GameControllerGetJoystick(controller));
         pads[port].swap_xy = setting_is("HALO2_PORT_GAMEPAD_SWAP_XY", '1');
         has_last_model[port] = 1;
         last_model[port][0] = vendor;
         last_model[port][1] = product;
-        const char *name = sdl.GameControllerName(c);
+        const char *name = sdl.GameControllerName(controller);
         fprintf(stderr, "port runtime: gamepads: gamepad %d: %s (%04x:%04x)\n", port + 1, name ? name : "?", vendor,
                 product);
         publish(port);

@@ -1,17 +1,18 @@
 /* port/macos/host/metal_source.c: the shaders' sums and products inlined, in the Metal source MoltenVK makes.
 
-   The backend marks every sum and product to be done as it is written (SPIR-V's NoContraction, which
-   port/graphics/docs/shaders.md explains). MoltenVK writes each of those as a call of a helper, spvFAdd, spvFSub or
-   spvFMul, that it keeps the compiler away from with [[clang::optnone]]. That word also forbids inlining, so a pixel
-   shader makes some hundreds of calls for a sum each. Here the three helpers keep their one fma, which is what
-   rounds, and lose the word: they are inlined, and the compiler is told in each to do the sum as written (strict
-   mode, nothing contracted).
+   Begin with port_mac_metal_inline. In exact shading the backend marks every sum and product to be done as it is
+   written (SPIR-V's NoContraction; port_uncontracted in port/graphics/graphics_shader_internal.h says why). The lighter
+   shading, which a larger picture gets unless told otherwise, leaves colors and textures unmarked. MoltenVK writes each
+   marked one as a call of a helper, spvFAdd, spvFSub or spvFMul, that it keeps the compiler away from with
+   [[clang::optnone]]. That word also forbids inlining, so an exact pixel shader makes some hundreds of calls for a sum
+   each. Here the three helpers keep their one fma, which is what rounds, and lose the word: they are inlined, and the
+   compiler is told in each to do the sum as written (math_mode(safe), nothing contracted).
 
    MoltenVK hands the text to the device's newLibraryWithSource:options:completionHandler:, which is replaced by one that
    changes the text and passes it on. A text without the helpers as they are known here goes through as it is.
    MoltenVK's own cache holds the text from before the change, so the file of the driver's code serves both ways.
 
-   spvMulExtended, the two halves of a product of whole numbers (six in a pixel shader, for the weighing of the
+   spvMulExtended, the two halves of a product of whole numbers (six in an exact pixel shader, for the weighing of the
    corners), loses the word too. It has no rounding to keep.
 
    HALO2_PORT_MACOS_INLINE_SUMS=0 turns it all off, HALO2_PORT_MACOS_INLINE_WIDE=0 the last one alone. */
@@ -21,6 +22,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Metal's calls are methods of Objective-C: C functions that get the object and the method's name before the arguments.
+   Each class has a table of them by name, and the Objective-C library can put another function into it. */
 typedef void (*metal_compile)(void *device, void *name, CFStringRef text, void *options, void *done);
 static metal_compile metal_compile_before;
 
@@ -75,6 +78,7 @@ void port_mac_metal_inline(void)
     const char *asked = getenv("HALO2_PORT_MACOS_INLINE_SUMS");
     if (metal_compile_before || (asked && !strcmp(asked, "0")))
         return;
+    /* the system's functions, by name */
     void *metal = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_NOW);
     void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_NOW);
     if (!metal || !objc)
@@ -89,6 +93,7 @@ void port_mac_metal_inline(void)
         (void *(*)(void *, void *, void *, const char *))dlsym(objc, "class_replaceMethod");
     if (!device_of || !name_of || !class_of || !method_of || !code_of || !types_of || !replace)
         return;
+    /* the method in the table of the device's class */
     void *device = device_of();   /* (kept: the system has one, and MoltenVK is given the same) */
     void *name = name_of("newLibraryWithSource:options:completionHandler:");
     void *class = device ? class_of(device) : NULL, *method = class ? method_of(class, name) : NULL;

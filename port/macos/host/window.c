@@ -20,10 +20,11 @@
 #include "../pass/shared.h"
 #include "window.h"
 
-#define PAGE 0x4000ULL
+#define PAGE 0x4000ULL /* 16 KB, the page of Apple Silicon. The console's has 4 KB */
 /* The program's second mapping (mirror) lies above the first megabyte, followed by the shared variables
    at SHARED_AT (pass/shared.h) and the image at 0x20000000 (link_game.py). Allocations run from FIRST up to END,
-   where the first thread's stack begins (loader/loader.c). The console's physical memory follows. */
+   where the first thread's stack has its place (loader/loader.c, which also keeps the arguments of the game's main in
+   the last page below END). The console's physical memory follows. */
 #define FIRST 0x30000000u
 #define END 0x70000000u
 /* the console's physical memory, all there from the start, and the second view the video code writes through */
@@ -53,17 +54,18 @@ static void map_second_view(uint64_t to, uint64_t from, uint64_t size)
 static void another_place(void)
 {
     const char *tries = getenv("HALO2_MAC_TRIES");
-    int n = tries ? atoi(tries) : 0;
+    int restarts = tries ? atoi(tries) : 0;
     char next[16], path[4096];
     uint32_t size = sizeof(path);
-    snprintf(next, sizeof(next), "%d", n + 1);
-    if (n < 16 && !_NSGetExecutablePath(path, &size) && !setenv("HALO2_MAC_TRIES", next, 1))
+    snprintf(next, sizeof(next), "%d", restarts + 1);
+    if (restarts < 16 && !_NSGetExecutablePath(path, &size) && !setenv("HALO2_MAC_TRIES", next, 1))
         execv(path, *_NSGetArgv());
     stop("the program's own addresses are not free in the window");
 }
 
 /* The game keeps 4 bytes of an address: of one of this program's own variables or functions too. So the program is also
-   mapped where those 4 bytes and the window's base lead. It is linked high (build_host.py) to leave them free. */
+   mapped where those 4 bytes and the window's base lead. The system chooses them anew at each start, so if that place
+   is not free the program starts again (another_place). */
 static void mirror(void)
 {
     /* The system lists the images it has loaded. The game's program is not always the first: a library that a tool
@@ -147,6 +149,8 @@ static int prepare_pages(uint64_t at, uint64_t length)
     return mmap(start, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != MAP_FAILED;
 }
 
+/* fixed may lie inside a page, as the game's physical memory from 0x80061000 on does: the whole page is taken, and the
+   caller gets the address it asked for. */
 void *window_pages(size_t size, uint32_t fixed)
 {
     uint64_t at = fixed & ~(PAGE - 1);
@@ -190,7 +194,7 @@ int window_release(void *address)
 
 /* ---- the heap ----
 
-   A block knows the size of the one before it, a freed block joins its free neighbours, and free blocks lie in lists by
+   A block knows the size of the one before it, a freed block joins its free neighbors, and free blocks lie in lists by
    size: 16 bytes apart up to 1 KB, then four lists to each power of two. An allocation may still search its whole list.
    What the caller gets begins behind the block's header of 16 bytes, whose first 8 are the block's size, header
    included (port_mac_realloc reads it). */
@@ -206,6 +210,8 @@ int window_release(void *address)
 #define HEAP_SUBDIVISION_BITS 2 /* bits below the leading one select a list within each power of two */
 #define HEAP_LISTS_PER_POWER (1u << HEAP_SUBDIVISION_BITS)
 #define HEAP_BINS (HEAP_EXACT + (32 - HEAP_FIRST_POWER) * HEAP_LISTS_PER_POWER)
+/* before: the size of the block before it, 0 for the first of its pages. A free block has the links of its list where
+   the caller's bytes were */
 struct head { uint64_t size; uint32_t before, state; };
 struct loose { struct head head; struct loose *next, *back; };
 static pthread_mutex_t heap = PTHREAD_MUTEX_INITIALIZER; /* for all of this, and for the older heap */
@@ -222,111 +228,111 @@ static unsigned bin_of(uint64_t size)
     return HEAP_EXACT + (power - HEAP_FIRST_POWER) * HEAP_LISTS_PER_POWER + subdivision;
 }
 
-static struct head *after(struct head *b) { return (struct head *)((char *)b + b->size); }
+static struct head *after(struct head *block) { return (struct head *)((char *)block + block->size); }
 
-static void bin_put(struct head *b)
+static void bin_put(struct head *block)
 {
-    unsigned i = bin_of(b->size);
-    struct loose *l = (struct loose *)b;
-    b->state = HEAP_FREE;
-    l->back = NULL;
-    l->next = bins[i];
-    if (l->next)
-        l->next->back = l;
-    bins[i] = l;
-    bin_bits[i / 64] |= 1ULL << (i % 64);
+    unsigned bin = bin_of(block->size);
+    struct loose *entry = (struct loose *)block;
+    block->state = HEAP_FREE;
+    entry->back = NULL;
+    entry->next = bins[bin];
+    if (entry->next)
+        entry->next->back = entry;
+    bins[bin] = entry;
+    bin_bits[bin / 64] |= 1ULL << (bin % 64);
 }
 
-static void bin_take(struct head *b)
+static void bin_take(struct head *block)
 {
-    unsigned i = bin_of(b->size);
-    struct loose *l = (struct loose *)b;
-    if (l->next)
-        l->next->back = l->back;
-    if (l->back)
-        l->back->next = l->next;
+    unsigned bin = bin_of(block->size);
+    struct loose *entry = (struct loose *)block;
+    if (entry->next)
+        entry->next->back = entry->back;
+    if (entry->back)
+        entry->back->next = entry->next;
     else {
-        bins[i] = l->next;
-        if (!bins[i])
-            bin_bits[i / 64] &= ~(1ULL << (i % 64));
+        bins[bin] = entry->next;
+        if (!bins[bin])
+            bin_bits[bin / 64] &= ~(1ULL << (bin % 64));
     }
 }
 
 /* a free block of at least NEED bytes, out of its list; NULL for none */
 static struct head *bin_find(uint64_t need)
 {
-    unsigned own = bin_of(need), i = own + 1;
-    struct loose *l = bins[own];
+    unsigned own = bin_of(need), bin = own + 1;
+    struct loose *entry = bins[own];
     /* a list of one size: its first fits. A list of several: a few are tried, and else a larger list's first */
-    for (int tried = 0; l && tried < 16; l = l->next, ++tried)
-        if (l->head.size >= need)
+    for (int tried = 0; entry && tried < 16; entry = entry->next, ++tried)
+        if (entry->head.size >= need)
             goto found;
-    for (; i < HEAP_BINS; i = (i / 64 + 1) * 64) {
-        uint64_t bits = bin_bits[i / 64] >> (i % 64);
+    for (; bin < HEAP_BINS; bin = (bin / 64 + 1) * 64) {
+        uint64_t bits = bin_bits[bin / 64] >> (bin % 64);
         if (bits) {
-            l = bins[i + __builtin_ctzll(bits)];
+            entry = bins[bin + __builtin_ctzll(bits)];
             goto found;
         }
     }
-    for (; l; l = l->next) /* before the heap grows: the rest of its own list */
-        if (l->head.size >= need)
+    for (; entry; entry = entry->next) /* before the heap grows: the rest of its own list */
+        if (entry->head.size >= need)
             goto found;
     return NULL;
 found:
-    bin_take(&l->head);
-    return &l->head;
+    bin_take(&entry->head);
+    return &entry->head;
 }
 
-/* Take a block from the size bins, splitting it if there is room for another block. */
+/* Take a block from the size bins, or from new pages when none fits. Split it if there is room for another block. */
 static void *heap_alloc(uint64_t need)
 {
     pthread_mutex_lock(&heap);
-    struct head *b = bin_find(need);
-    if (!b) {
+    struct head *block = bin_find(need);
+    if (!block) {
         /* a new run of pages, closed by a head no block joins past */
         uint64_t grow = need + HEADER_SIZE < HEAP_GROWS ? HEAP_GROWS : window_round_up(need + HEADER_SIZE);
-        b = window_pages(grow, 0);
-        if (b) {
-            b->size = grow - HEADER_SIZE;
-            b->before = 0;
-            *after(b) = (struct head){0, (uint32_t)b->size, HEAP_USED};
+        block = window_pages(grow, 0);
+        if (block) {
+            block->size = grow - HEADER_SIZE;
+            block->before = 0;
+            *after(block) = (struct head){0, (uint32_t)block->size, HEAP_USED};
         }
     }
-    if (b) {
-        if (b->size - need >= SMALLEST_REST) {
-            struct head *rest = (struct head *)((char *)b + need);
-            rest->size = b->size - need;
+    if (block) {
+        if (block->size - need >= SMALLEST_REST) {
+            struct head *rest = (struct head *)((char *)block + need);
+            rest->size = block->size - need;
             rest->before = (uint32_t)need;
-            b->size = need;
+            block->size = need;
             after(rest)->before = (uint32_t)rest->size;
             bin_put(rest);
         }
-        b->state = HEAP_USED;
+        block->state = HEAP_USED;
     }
     pthread_mutex_unlock(&heap);
-    return b;
+    return block;
 }
 
-static void heap_free(struct head *b)
+static void heap_free(struct head *block)
 {
     pthread_mutex_lock(&heap);
-    if (b->state == HEAP_USED && b->size) { /* a block freed twice stays as it is */
-        struct head *next = after(b);
-        b->state = HEAP_FREE;
+    if (block->state == HEAP_USED && block->size) { /* a block freed twice stays as it is */
+        struct head *next = after(block);
+        block->state = HEAP_FREE;
         if (next->state == HEAP_FREE) {
             bin_take(next);
-            b->size += next->size;
+            block->size += next->size;
         }
-        if (b->before) {
-            struct head *last = (struct head *)((char *)b - b->before);
-            if (last->state == HEAP_FREE) {
-                bin_take(last);
-                last->size += b->size;
-                b = last;
+        if (block->before) {
+            struct head *previous = (struct head *)((char *)block - block->before);
+            if (previous->state == HEAP_FREE) {
+                bin_take(previous);
+                previous->size += block->size;
+                block = previous;
             }
         }
-        after(b)->before = (uint32_t)b->size;
-        bin_put(b);
+        after(block)->before = (uint32_t)block->size;
+        bin_put(block);
     }
     pthread_mutex_unlock(&heap);
 }
@@ -423,7 +429,7 @@ static size_t window_block_capacity(const void *header)
 
 void *window_alloc(size_t size, int zero)
 {
-    if (size > END - FIRST) /* more than there is; the heaps' own sums and lists end not far above it */
+    if (size > END - FIRST) /* more than there is. From 4 GB on a size has no list, and the largest overflow */
         return NULL;
     uint64_t need = block_size(size);
     void *block = binned() ? heap_alloc(need) : older_alloc(need);
@@ -439,11 +445,11 @@ void window_free(void *address)
 {
     if (!address)
         return;
-    void *b = block_header(address);
+    void *header = block_header(address);
     if (binned())
-        heap_free(b);
+        heap_free(header);
     else
-        older_free(b);
+        older_free(header);
 }
 
 /* Resize a block from either heap, leaving the original block intact if allocation fails. */
