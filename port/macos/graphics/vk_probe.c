@@ -1,9 +1,8 @@
-/* port/macos/graphics/vk_probe.c: prints what a Vulkan library's first device
-   has of the things that graphics_vulkan.c needs (build.py asks MoltenVK). No
-   surface, no window.
+/* Print selected capabilities of the first Vulkan device. No surface, no window.
+   Start at main. build.py passes the path to MoltenVK.
      vk_probe LIBRARY [portability]
-   portability: a loader in the place of MoltenVK itself is asked for its
-   portability drivers too, which it otherwise keeps back. */
+   Any argument after LIBRARY asks for portability drivers too.
+   The probe needs the Vulkan 1.1 calls in PROBE_CALLS. */
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,8 +10,8 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
-/* VK_KHR_portability_subset's features, whose record and number the usual
-   headers leave out: its members in the specification's order */
+/* Vulkan headers can hide VK_KHR_portability_subset behind VK_ENABLE_BETA_EXTENSIONS.
+   The driver needs the full record even though the probe prints only some flags. */
 #define SUBSET_FEATURES 1000163000
 typedef struct
 {
@@ -24,6 +23,7 @@ typedef struct
 		triangleFans, vertexAttributeAccessBeyondStride;
 } PortSubset;
 
+/* Use one list for both the function pointers and the names passed to dlsym. */
 #define PROBE_CALLS(X) \
 	X(vkCreateInstance) \
 	X(vkEnumerateInstanceVersion) \
@@ -51,7 +51,8 @@ static void load_vulkan_calls(void *lib, Vulkan *vk)
 }
 #undef PROBE_CALLS
 
-/* Request a Vulkan 1.1 instance with properties2 and report the library's version and result. */
+/* Request a Vulkan 1.1 instance with properties2 and report the library's version and result.
+   The backend in vulkan/device.h can also request 1.0 when the loader lacks 1.1. */
 static VkResult create_instance(const Vulkan *vk, int portability, VkInstance *instance)
 {
 	uint32_t version = 0;
@@ -60,6 +61,7 @@ static VkResult create_instance(const Vulkan *vk, int portability, VkInstance *i
 	VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, 0, "probe", 0, 0, 0, VK_API_VERSION_1_1 };
 	VkInstanceCreateInfo info = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
 	info.pApplicationInfo = &app;
+	/* Portability enumeration needs both the extension name and the flag. */
 	info.enabledExtensionCount = portability ? 2 : 1;
 	info.ppEnabledExtensionNames = portability ? want : want + 1;
 	info.flags = portability ? VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR : 0;
@@ -69,7 +71,7 @@ static VkResult create_instance(const Vulkan *vk, int portability, VkInstance *i
 	return made;
 }
 
-/* Store the first physical device in *device and return 1. If there is none, print a message and return 0. */
+/* Take the first device even if the list exceeds eight. Only a zero count stops the probe here. */
 static int find_first_device(const Vulkan *vk, VkInstance instance, VkPhysicalDevice *device)
 {
 	VkPhysicalDevice devices[8];
@@ -102,55 +104,59 @@ static void print_portability_features(const PortSubset *subset)
 #undef PRINT
 }
 
-/* Query the device and its two feature extensions and print the features and limits. */
+/* Query rasterization order and portability features before checking the extension list. */
 static void print_features_and_limits(const Vulkan *vk, VkPhysicalDevice device)
 {
-	VkPhysicalDeviceSubgroupProperties sub = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
-	VkPhysicalDeviceProperties2 p = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sub };
-	vk->vkGetPhysicalDeviceProperties2(device, &p);
+	/* pNext lets the driver return subgroup properties along with the device limits. */
+	VkPhysicalDeviceSubgroupProperties subgroup = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
+	VkPhysicalDeviceProperties2 info = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &subgroup };
+	vk->vkGetPhysicalDeviceProperties2(device, &info);
+	/* One feature query follows the chain from the core features through order to subset. */
 	VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT order = {
 		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT };
-	VkPhysicalDeviceFeatures2 f = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &order };
+	VkPhysicalDeviceFeatures2 supported = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &order };
 	PortSubset subset = { SUBSET_FEATURES };
 	order.pNext = &subset;
-	vk->vkGetPhysicalDeviceFeatures2(device, &f);
+	vk->vkGetPhysicalDeviceFeatures2(device, &supported);
 
+	/* A zero flag alone cannot tell us whether the extension is present. */
 	print_portability_features(&subset);
-	printf("independentBlend %u depthClamp %u\n", f.features.independentBlend, f.features.depthClamp);
-	const VkPhysicalDeviceLimits *limits = &p.properties.limits;
-	printf("device %s, api %u.%u\n", p.properties.deviceName, VK_API_VERSION_MAJOR(p.properties.apiVersion),
-		VK_API_VERSION_MINOR(p.properties.apiVersion));
-	printf("occlusionQueryPrecise %u  shaderInt64 %u\n", f.features.occlusionQueryPrecise, f.features.shaderInt64);
+	printf("independentBlend %u depthClamp %u\n", supported.features.independentBlend, supported.features.depthClamp);
+	const VkPhysicalDeviceLimits *limits = &info.properties.limits;
+	printf("device %s, api %u.%u\n", info.properties.deviceName, VK_API_VERSION_MAJOR(info.properties.apiVersion),
+		VK_API_VERSION_MINOR(info.properties.apiVersion));
+	printf("occlusionQueryPrecise %u  shaderInt64 %u\n", supported.features.occlusionQueryPrecise, supported.features.shaderInt64);
 	printf("rasterizationOrder colour %u depth %u (features)\n", order.rasterizationOrderColorAttachmentAccess,
 		order.rasterizationOrderDepthAttachmentAccess);
+	/* Below 96 components the backend passes fewer values between shader stages. */
 	printf("maxVertexOutputComponents %u  maxFragmentInputComponents %u (backend wants 96)\n",
 		limits->maxVertexOutputComponents, limits->maxFragmentInputComponents);
 	printf("maxImageDimension2D %u  layers %u  subPixelPrecisionBits %u (wants 8)\n", limits->maxImageDimension2D,
 		limits->maxImageArrayLayers, limits->subPixelPrecisionBits);
 	printf("nonCoherentAtomSize %llu  storage buffer range %u\n", (unsigned long long)limits->nonCoherentAtomSize,
 		limits->maxStorageBufferRange);
-	printf("subgroup size %u stages 0x%x operations 0x%x\n", sub.subgroupSize, sub.supportedStages,
-		sub.supportedOperations);
+	printf("subgroup size %u stages 0x%x operations 0x%x\n", subgroup.subgroupSize, subgroup.supportedStages,
+		subgroup.supportedOperations);
 }
 
 /* Report whether the device lists the rasterization order and portability subset extensions. */
 static void print_extensions(const Vulkan *vk, VkPhysicalDevice device)
 {
-	uint32_t n = 0;
-	vk->vkEnumerateDeviceExtensionProperties(device, 0, &n, 0);
-	VkExtensionProperties *extensions = calloc(n, sizeof(*extensions));
-	vk->vkEnumerateDeviceExtensionProperties(device, 0, &n, extensions);
+	uint32_t count = 0;
+	vk->vkEnumerateDeviceExtensionProperties(device, 0, &count, 0);
+	VkExtensionProperties *extensions = calloc(count, sizeof(*extensions));
+	vk->vkEnumerateDeviceExtensionProperties(device, 0, &count, extensions);
 	int has_order = 0, has_subset = 0;
-	for (uint32_t i = 0; i < n; i++)
+	for (uint32_t i = 0; i < count; i++)
 	{
 		has_order |= !strcmp(extensions[i].extensionName, "VK_EXT_rasterization_order_attachment_access");
 		has_subset |= !strcmp(extensions[i].extensionName, "VK_KHR_portability_subset");
 	}
-	printf("%u device extensions; VK_EXT_rasterization_order_attachment_access %d; VK_KHR_portability_subset %d\n", n,
+	printf("%u device extensions; VK_EXT_rasterization_order_attachment_access %d; VK_KHR_portability_subset %d\n", count,
 		has_order, has_subset);
 }
 
-/* Print the operations supported with optimal tiling for each texture and frame buffer format. */
+/* Check six operations with optimal tiling for the seven formats below. */
 static void print_formats(const Vulkan *vk, VkPhysicalDevice device)
 {
 	const struct { const char *name; VkFormat format; } formats[] = {
@@ -160,9 +166,9 @@ static void print_formats(const Vulkan *vk, VkPhysicalDevice device)
 		{ "R32_SFLOAT", VK_FORMAT_R32_SFLOAT } };
 	for (uint32_t i = 0; i < sizeof(formats) / sizeof(formats[0]); i++)
 	{
-		VkFormatProperties fp;
-		vk->vkGetPhysicalDeviceFormatProperties(device, formats[i].format, &fp);
-		VkFormatFeatureFlags flags = fp.optimalTilingFeatures;
+		VkFormatProperties properties;
+		vk->vkGetPhysicalDeviceFormatProperties(device, formats[i].format, &properties);
+		VkFormatFeatureFlags flags = properties.optimalTilingFeatures;
 		printf("format %-22s sampled %d colour %d blend %d depth %d transfer src/dst %d/%d\n", formats[i].name,
 			!!(flags & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT), !!(flags & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT),
 			!!(flags & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT), !!(flags & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT),
@@ -170,14 +176,13 @@ static void print_formats(const Vulkan *vk, VkPhysicalDevice device)
 	}
 }
 
-/* Report up to 16 queue families and whether the first supports graphics and compute.
-   The count includes only the families that fit in the array. */
+/* Count up to 16 queue families. Print graphics and compute support for family 0 alone. */
 static void print_queue_families(const Vulkan *vk, VkPhysicalDevice device)
 {
 	VkQueueFamilyProperties families[16];
-	uint32_t n = sizeof(families) / sizeof(families[0]);
-	vk->vkGetPhysicalDeviceQueueFamilyProperties(device, &n, families);
-	printf("queue families %u; family 0 graphics %d compute %d\n", n, !!(families[0].queueFlags & VK_QUEUE_GRAPHICS_BIT),
+	uint32_t count = sizeof(families) / sizeof(families[0]);
+	vk->vkGetPhysicalDeviceQueueFamilyProperties(device, &count, families);
+	printf("queue families %u; family 0 graphics %d compute %d\n", count, !!(families[0].queueFlags & VK_QUEUE_GRAPHICS_BIT),
 		!!(families[0].queueFlags & VK_QUEUE_COMPUTE_BIT));
 }
 
@@ -202,6 +207,7 @@ int main(int argc, char **argv)
 	}
 
 	Vulkan vk;
+	/* Resolve the calls in the chosen library so the probe needs no Vulkan library at link time. */
 	load_vulkan_calls(lib, &vk);
 	VkInstance instance;
 	if (create_instance(&vk, portability, &instance) != VK_SUCCESS)
@@ -210,6 +216,7 @@ int main(int argc, char **argv)
 	if (!find_first_device(&vk, instance, &device))
 		return 0;
 
+	/* All reports describe the same physical device, without creating a logical device. */
 	print_features_and_limits(&vk, device);
 	print_extensions(&vk, device);
 	print_formats(&vk, device);
