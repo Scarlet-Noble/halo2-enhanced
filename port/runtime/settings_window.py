@@ -4,14 +4,15 @@ player's settings.txt on Windows.
 
     python3 port/runtime/settings_window.py FOLDER
 
-builds port/runtime/windows/settings_window.c with the pages (settings_pages.c),
-the list of graphics cards (settings_cards.c) and the changes to the file
-(settings_change.c), and puts the program into FOLDER. The keys that a player
-presses (settings_keys.c) and the pages of keys (settings_key_lists.c,
-settings_key_page.c) go by the game's window_map.c. The linker pulls in only
-the runtime files the program needs. The game's own code finds, reads and
-checks the file (paths.c and settings.c), with saves_folder.c for a "drives"
-folder beside the program. No game memory is reserved.
+builds port/runtime/windows/settings_window.c with the first screen
+(settings_launcher.c), the pages (settings_pages.c), the list of graphics cards
+(settings_cards.c) and the changes to the file (settings_change.c), and puts the
+program into FOLDER. The keys that a player presses (settings_keys.c) and the
+pages of keys (settings_key_lists.c, settings_key_page.c) go by the game's
+window_map.c. The linker pulls in only the runtime files the program needs. The
+game's own code finds, reads and checks the file (paths.c and settings.c), with
+saves_folder.c for a "drives" folder beside the program. No game memory is
+reserved.
 
 settings_window_test.py is its test. The build needs what pc_check.py needs.
 Output: build/port/settings-window/.
@@ -34,7 +35,7 @@ ROOT = pc_check.ROOT
 OUT = ROOT / "build" / "port" / "settings-window"
 PROGRAM = "halo2-settings.exe"
 PURPOSE = "The settings of the native port of Halo 2"
-PARTS = ("window", "pages", "cards", "keys", "key_lists", "key_page", "folder", "change")
+PARTS = ("window", "launcher", "pages", "cards", "keys", "key_lists", "key_page", "folder", "change")
 SOURCES = ["port/runtime/windows/settings_%s.c" % part for part in PARTS] + \
     ["port/runtime/windows/saves_folder.c", pc_check.REPORT_SOURCE, "port/window/window_map.c"]
 # The include path gives window_map.c the port's Windows versions of <stdio.h>, <stdlib.h> and <string.h>.

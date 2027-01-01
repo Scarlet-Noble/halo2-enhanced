@@ -156,6 +156,10 @@ checks Vulkan.
 | `held_frames.cpp` | the game's own turn of drawing and showing a picture. With `HALO2_PORT_QUICK_CUTS` the pictures it does not show after a cut are drawn one after the other |
 | `field_of_view.cpp`, `field_of_view_row.cpp`, `graphics_view.c` | `HALO2_PORT_FIELD_OF_VIEW`: a wider view for the drawing of a picture alone, its row in the campaign's pause menu, and its value from game to game |
 | `graphics_stencil_shadows.c`, `stencil_shadows.cpp`, `stencil_shadow_objects.cpp` | `HALO2_PORT_STENCIL_SHADOWS`: shadows as volumes counted in the stencil (the first explains how); where the game's own passes hand over to them; which objects cast one |
+| `lean.cpp` | `HALO2_PORT_LEAN`: leaning round a corner with the D-pad moves the eye and turns the view; its tilt for the drawing of a picture alone |
+| `tag_changes.cpp` | changes to the loaded tags, in memory alone: among them the battle rifle of `HALO2_PORT_RIFLE=single` |
+| `chief_models.cpp` | `HALO2_PORT_CHIEF`: an earlier Master Chief from a pack that `port/tools/chief_models.py` makes out of the player's own copies; with his armour's older reflection |
+| `wide_hud.cpp`, `wide_hud_*.cpp` | with `HALO2_PORT_WIDESCREEN`, the HUD, menus and letters in their own shapes: which of the game's draws are narrowed to three quarters, and about which point; `graphics_draw.c` narrows them |
 | `frame_rate.cpp` | `HALO2_PORT_FRAME_RATE`: how much time each picture gets, with 30, 60 or 120 a second |
 | `frame_rate_controls.cpp` | with 60 or 120, hands each press to the world's next step and keeps the controls' speeds |
 | `frame_rate_poses.cpp` | with 60 or 120, draws the places between two steps of the world |

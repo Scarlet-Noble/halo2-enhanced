@@ -19,8 +19,9 @@ put your value after the `=` and start the game again.
 
     HALO2_PORT_WINDOW_FULLSCREEN = 1
 
-- On Windows, `halo2-settings.exe` beside the game is a window for the settings that most players need. It writes into
-  this file, and only the lines whose value was changed there.
+- On Windows, `halo2-settings.exe` beside the game starts it and changes these settings. Its first screen has the
+  picture, the frame rate and the two effects, and saves each change at once; "Advanced settings" has all the others
+  that most players need. It writes into this file, and only the lines whose value was changed there.
 - The application for the Mac does not read this file. It has [`options.txt`](../macos/README.md) in its place.
 - Only the file with the saves counts. One that you put beside the program is not read, and the game
   and the PC check say so.
@@ -50,7 +51,8 @@ put your value after the `=` and start the game again.
 | `HALO2_PORT_DRIVE_U`, `HALO2_PORT_DRIVE_Z` | one of the console's drives in a folder of its own: `U` has the profiles and saved games, `Z` the copies of the maps; any other letter goes too |  |
 | **The window and the graphics card (`window/`, `graphics/`, `runtime/`)** | | |
 | `HALO2_PORT_WINDOW_FULLSCREEN` | `1`: full screen from the start; `0`: a window. In the game F11 or Alt+Enter switches | `0` |
-| `HALO2_PORT_WIDESCREEN` | `1`: the wide picture, 16:9, as on a console set to widescreen: a level shows more to the sides, its scenes have no black bars, and two players on one screen sit side by side. The menus, the letters and the films become a third wider. `0`: the normal picture, 4:3 | `0` |
+| `HALO2_PORT_WINDOW_SCALE` | the window's size, as a multiple of the picture: 1 to 16; `auto`: the largest that fits, which the start files take | `1` |
+| `HALO2_PORT_WIDESCREEN` | `1`: the wide picture, 16:9, as on a console set to widescreen: a level shows more to the sides, its scenes have no black bars, and two players on one screen sit side by side. The HUD, the menus and the letters keep their shapes; the films become a third wider. `0`: the normal picture, 4:3 | `0` |
 | `HALO2_PORT_WINDOW_FIT` | how the picture lies in the window or on the whole screen, `any`: in its own shape and as large as fits, with black bars where there is room left over; `whole`: the same, but only whole multiples of the frame, so that its dots stay even; `stretch`: over all of it, whatever its shape, so that no bars stay around the picture and things look wider or taller. The app for Android has `stretch` on its page Settings | `any` |
 | `HALO2_PORT_SPLIT_SCREEN_DETAIL` | `1`: in split screen walls and surfaces are drawn in full detail far away too, and vehicles and machines have their light in every window, as with one player; costs a little speed (with three players 2 in a hundred more work for the pictures of a canyon in the campaign, and 11 where a great machine stood in all three windows). `0`: as on the console, where walls get flat and paler from some way off, and a machine can be one flat shape in the second window | `0` |
 | `HALO2_PORT_MODEL_DETAIL` | `full` keeps the original detail for each player count. With one view, `three` uses the models for two or three players sharing a screen and `four` uses those for four. Both skip shadows and some small scenery. Your arms and weapons keep their detail. With `HALO2_PORT_SPLIT_SCREEN_DETAIL=1`, both choices keep the simpler models and draw materials in full detail even for one player. On Android, Simpler models selects `four` and may make play smoother on a slow phone. | `full` |
@@ -60,12 +62,18 @@ put your value after the `=` and start the game again.
 | **The picture: Halo 2 Enhanced's choices (`window/`, `graphics/`)** | | |
 | `HALO2_PORT_EVEN_PICTURES` | `0`: on a Mac with 60 or 120 pictures a second, each is shown when its drawing is done and not in step with the display | `1` |
 | `HALO2_PORT_FRAME_RATE` | so many pictures a second in place of the console's 30. The world keeps its 30 steps a second, and the pictures between two steps show everything on its way. With `120` the menus stay at 60, and on a Mac whose display shows fewer it is `60`. Games over a network stay at 30 | `30` |
-| `HALO2_PORT_FIELD_OF_VIEW` | the pause menu of the campaign has a row for the field of view, 70 to 110 degrees; the number here is the one before the player chose any (`70`: the console's). The choice is kept in `field_of_view.txt` with the saves. Unset: no row, and the console's view |  |
-| `HALO2_PORT_STENCIL_SHADOWS`, `HALO2_PORT_STENCIL_LEVEL` | `1`: shadows with sharp edges that fall on the level, on other objects and on the object itself, in cutscenes too, in place of the console's soft ones on the level alone. The walls and pillars of the level cast them too from gunfire, explosions and other lights that shine all round, but with `0` in the second. For Vulkan. On Windows and Linux it is on unless set to `0`; on a Mac, off until chosen in the window before the game | `1` |
-| `HALO2_PORT_STENCIL_SUN` | how dark the level's own shadows of the sun are with `HALO2_PORT_STENCIL_SHADOWS`: `0.0` none, `1.0` as dark as an object's, and more counts as that (unset: none, the level keeps its painted light) |  |
-| `HALO2_PORT_MUZZLE_LIGHT` | `1`: gunfire, plasma shots, grenades and explosions light further around them and shine on metal, and the red lamps that turn on Cairo Station's walls cast shadows. On Windows and Linux it is on unless set to `0`; on a Mac, off until chosen | `1` |
-| `HALO2_PORT_DRAW_DISTANCE` | how many times as far away as on the console objects fade out; they keep their finer models and their shadows half that many times as far | `1` |
-| `HALO2_PORT_SHADOW_THREADS` | how many threads make the shadows of `HALO2_PORT_STENCIL_SHADOWS`; `0`: the game's own thread does (unset: half the processors, 8 at most) |  |
+| `HALO2_PORT_FIELD_OF_VIEW` | how wide the view starts, 70 to 110 degrees (`70` is the Xbox's). Once you change it in the pause menu, that choice is used instead |  |
+| `HALO2_PORT_FOV_SLIDER` | a field of view row in the campaign's pause menu. `0`: no row, and the Xbox's view | `1` |
+| `HALO2_PORT_GUN_FIELD_OF_VIEW` | the width the gun and arms are drawn at, apart from the view's: 50 to 110, `70` is the Xbox's size. A higher number draws them smaller. `same`: as wide as the view | `70` |
+| `HALO2_PORT_STENCIL_SHADOWS` | sharp, dark shadows on characters, objects and the level, in play and in cutscenes. `0`: the Xbox's soft shadows. On Windows and Linux they are on unless set to `0`; on a Mac, off until chosen | `1` |
+| `HALO2_PORT_STENCIL_LEVEL` | with stencil shadows on: walls and pillars also cast shadows from gunfire, explosions and lamps. `0`: only characters and objects cast them | `1` |
+| `HALO2_PORT_STENCIL_SUN` | with stencil shadows on: how dark the level's own sun shadows are, from `0.0` (none) to `1.0`. Empty: none, and the level keeps its painted light |  |
+| `HALO2_PORT_MUZZLE_LIGHT` | gunfire, plasma, grenades and explosions light up more around them, and Cairo Station's red alarm lamps cast shadows. On Windows and Linux it is on unless set to `0`; on a Mac, off until chosen | `1` |
+| `HALO2_PORT_DRAW_DISTANCE` | how much further away objects stay visible: `1` is as on the Xbox, up to `8` | `1` |
+| `HALO2_PORT_SHADOW_THREADS` | processor threads used for stencil shadows. Leave empty to choose automatically |  |
+| `HALO2_PORT_LEAN` | lean round corners with D-pad left and right (the arrow keys) while standing. Campaign only | `0` |
+| `HALO2_PORT_RIFLE` | `single`: the battle rifle fires one shot for each pull, hits harder, holds 12 and has no counter on the gun. Campaign only. `burst`: the Xbox's rifle | `burst` |
+| `HALO2_PORT_CHIEF` | the Master Chief of an earlier copy of the game in place of the finished one, body and arms in first person: `markv` the Mark V of the 2003 build, `2003` the Mark VI of the E3 demo; multiplayer keeps the finished one, but for the body's shape with `2003`. The port has nothing of those copies: `chief_models.py`, which comes with the game, makes the packs on your computer, out of your own copies of the E3 demo, the 2003 build and the game. Without its pack, and with `retail`, the finished one | `retail` |
 | `HALO2_PORT_PICTURE`, `HALO2_PORT_PICTURE_SCALE` | the picture drawn larger: the lines the window gets, or how many times the console's lines are drawn, 2 to 6. Shaded in the lighter way (unset: the console's 480) |  |
 | **The sound device and the headset (`sound/`, `online/`)** | | |
 | `HALO2_PORT_SOUND_OUTPUT` | Use `off` for silence. The start files use `auto`. Choose `pulse` or `alsa` on Linux or `windows` on Windows to select a device interface. |  |
@@ -106,7 +114,6 @@ set.
 | Variable | Values, and what they do | By itself |
 | --- | --- | --- |
 | **The window and the picture in it (`window/`, `graphics/`)** | | |
-| `HALO2_PORT_WINDOW_SCALE` | the window's size in frames, 1 to 16; `auto`: the largest that fits, which the start files take | `1` |
 | `HALO2_PORT_WINDOW_FILTER` | the picture where it is no whole multiple: `nearest`, `linear` (soft) or `sharp` | `nearest` |
 | `HALO2_PORT_WINDOW_VSYNC` | `1`: each frame waits for the display's refresh, against tearing | `0` |
 | `HALO2_PORT_WINDOW_TITLE_RATE` | `1`: the frames a second in the window's title. The start files turn it on | `0` |

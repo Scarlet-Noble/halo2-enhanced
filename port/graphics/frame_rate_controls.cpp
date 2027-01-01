@@ -31,6 +31,7 @@
 #include "simulation_world_and_updates.h"
 #include "frame_rate.h"
 #include "frame_rate_poses.h"
+#include "lean.h"
 
 enum { k_local_users = 4 };
 static real const k_limit_step = 0.012271847f; /* a step of the world's: player_control_view.cpp's k_pitch_limit_step */
@@ -129,6 +130,7 @@ void __stdcall player_control_submit_local_actions(real frame_seconds, real elap
 		long const player_index = player_get_index(user_index);
 		if (player_index == NONE)
 			continue;
+		port_lean_turn_view(user_index, frame_seconds);
 		if (more)
 			build_action_of_part(user_index, player_index, frame_seconds, elapsed_seconds, between, &actions[user_index]);
 		else

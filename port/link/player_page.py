@@ -260,8 +260,10 @@ on the release page, or the page lists none, delete the ZIP file and this folder
 A match tells you that you have the published file. It cannot tell you whether
 the file is safe.""",
     "SETTINGS_WINDOW": """
-Double-click halo2-settings.exe to change them in a window: choose, save, and start
-the game again. It writes into the file below, and only the lines you changed.
+Double-click halo2-settings.exe to change them in a window. Its first screen has
+full screen, resolution, frame rate and the like, and the rest is behind "Advanced
+settings". "Start game" there starts the game, so you can begin from that window
+each time. It writes into the file below, and only the lines you changed.
 """,
     "MUSIC": """\
 The music needs a decoder that the editions of Windows with an N in their name do

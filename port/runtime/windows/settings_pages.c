@@ -2,7 +2,8 @@
 
    Begin at port_settings_pages, at the end. It goes through the table once, and setting_fill makes each setting. The
    tables before them are the window's own words. A setting gets its words by a line in known, and by one in choices for
-   each value that needs a name. settings_pages_test.c checks these lines against the table. */
+   each value that needs a name; the table's words are for readers of the file and never reach the window.
+   settings_pages_test.c checks these lines against the table. */
 
 #ifdef _WIN32
 #include "../host_windows.h" /* the same calls on Windows */
@@ -23,6 +24,7 @@ static const struct
 } titles[] = {
 	{"Your files", "Game files"},
 	{"The window and the graphics card", "Display"},
+	{"The picture: Halo 2 Enhanced's choices", "Extras"},
 	{"The sound device and the headset", "Sound"},
 	{"The network", "Network"},
 	{"The mouse, the keys and the gamepads", "Controls"},
@@ -35,54 +37,43 @@ static const struct
 	const char *name, *label, *help;
 	const char *start; /* what the start of the game chooses where the file has no line (launch_windows.c), or NULL */
 } known[] = {
-	{"HALO2_PORT_DRIVE_D", "Halo 2 game files",
-		"Your disc image, or the folder that has the maps folder in it. Leave empty to be asked when the game starts.", NULL},
-	{"HALO2_PORT_COPY_IMAGE", "If you use a disc image",
-		"Copying takes 4 to 5 GB. It is better if the image is on a slow drive, or one you unplug.", NULL},
-	{"HALO2_PORT_CONTENT", "Map packs folder", "Only needed if you play straight from a disc image.", NULL},
+	{"HALO2_PORT_DRIVE_D", "Halo 2 game files", "Your disc image, or the folder that has the maps folder.", NULL},
+	{"HALO2_PORT_COPY_IMAGE", "If you use a disc image", "Copying takes 4 to 5 GB.", NULL},
 	{"HALO2_PORT_ROOT", "Saves folder", "Leave empty for the usual place.", NULL},
-	{"HALO2_PORT_DRIVE_U", "Profiles folder",
-		"Keeps your profiles and saved games in a folder of their own. Most people leave this empty.", NULL},
-	{"HALO2_PORT_DRIVE_Z", "Map copies folder",
-		"Where the game puts its working copies of the maps, about 2 GB. Most people leave this empty.", NULL},
 	{"HALO2_PORT_WINDOW_FULLSCREEN", "Start in full screen", "Alt+Enter switches while you play.", NULL},
-	{"HALO2_PORT_WIDESCREEN", "Widescreen (16:9)", "Shows more at the sides. Menus and films look wider.", NULL},
+	{"HALO2_PORT_WINDOW_SCALE", "Window size", "", "auto"},
+	{"HALO2_PORT_WIDESCREEN", "Widescreen (16:9)", "", NULL},
 	{"HALO2_PORT_WINDOW_FIT", "Picture size", "", NULL},
-	{"HALO2_PORT_SPLIT_SCREEN_DETAIL", "Full detail in split screen",
-		"Distant walls and vehicles look better. Slightly slower.", NULL},
-	{"HALO2_PORT_MODEL_DETAIL", "Model detail",
-		"Simpler models are faster on a slow PC, but leave out shadows and some small scenery.", NULL},
-	{"HALO2_PORT_GRAPHICS", "Draw with", "", "vulkan"},
-	{"HALO2_PORT_VULKAN_DEVICE", "Which graphics card",
-		"Only matters if your PC has more than one.", NULL},
-	{"HALO2_PORT_VULKAN_LIGHT", "Simpler graphics", "Try turning this on if the game is jerky. It looks almost the same.", NULL},
+	{"HALO2_PORT_SPLIT_SCREEN_DETAIL", "Full detail in split screen", "Slightly slower.", NULL},
+	{"HALO2_PORT_VULKAN_DEVICE", "Graphics card", "Only matters if your PC has more than one.", NULL},
+	{"HALO2_PORT_FRAME_RATE", "Frame rate", "", NULL},
+	{"HALO2_PORT_FIELD_OF_VIEW", "Field of view", "From 70 to 110.", NULL},
+	{"HALO2_PORT_FOV_SLIDER", "FOV slider in the pause menu", "", NULL},
+	{"HALO2_PORT_GUN_FIELD_OF_VIEW", "Gun size", "", NULL},
+	{"HALO2_PORT_STENCIL_SHADOWS", "Stencil shadows", "", NULL},
+	{"HALO2_PORT_STENCIL_LEVEL", "Walls cast shadows too", "Needs stencil shadows.", NULL},
+	{"HALO2_PORT_MUZZLE_LIGHT", "Gunfire light", "", NULL},
+	{"HALO2_PORT_DRAW_DISTANCE", "Draw distance", "", NULL},
+	{"HALO2_PORT_LEAN", "Lean round corners", "Campaign only, with D-pad left and right.", NULL},
+	{"HALO2_PORT_RIFLE", "Battle rifle", "Campaign only.", NULL},
+	{"HALO2_PORT_CHIEF", "Master Chief", "Needs model packs made from your own copies.", NULL},
+	{"HALO2_PORT_PICTURE", "Picture", "", NULL},
 	{"HALO2_PORT_SOUND_OUTPUT", "Sound", "", "auto"},
-	{"PORT_ONLINE_HEADSET", "Player with the headset",
-		"For voice chat. Automatic is whoever presses a button first at the title screen.", NULL},
-	{"PORT_ONLINE_HEADSET_MICROPHONE", "Microphone",
-		"Uses the microphone chosen in Windows. To talk and to hear, turn on the headphones too.", NULL},
-	{"PORT_ONLINE_HEADSET_EARPIECE", "Headphones", "The other players' voices, where Windows plays its sound.", NULL},
-	{"PORT_ONLINE_ADDRESS", "This PC's address",
-		"Only needed if other PCs can't find you, for example over a VPN. Type off to turn network play off.", NULL},
-	{"PORT_ONLINE_BROADCAST", "Other PCs' addresses",
-		"Only needed if you can't find the other PCs. Put commas between addresses.", NULL},
-	{"HALO2_PORT_WINDOW_MOUSE", "Mouse speed", "From 0 to 100. Higher is faster.", NULL},
-	{"HALO2_PORT_WINDOW_MOUSE_ZOOM", "Mouse speed when zoomed in", "From 0.1 to 10. For example, 0.5 is half as fast.", NULL},
-	{"HALO2_PORT_WINDOW_MOUSE_AIM", "Direct mouse aiming",
-		"The mouse aims directly, not like a thumbstick. This turns off aim assist and the game's own look sensitivity.", NULL},
-	{"HALO2_PORT_WINDOW_FULLSCREEN_KEY", "Full screen key",
-		"Click, then press the key you want. Alt+Enter always works too.", NULL},
+	{"PORT_ONLINE_HEADSET", "Player with the headset", "For voice chat.", NULL},
+	{"PORT_ONLINE_HEADSET_MICROPHONE", "Microphone", "Turn on the headphones too.", NULL},
+	{"PORT_ONLINE_HEADSET_EARPIECE", "Headphones", "", NULL},
+	{"PORT_ONLINE_ADDRESS", "This PC's address", "Only if other PCs can't find you.", NULL},
+	{"PORT_ONLINE_BROADCAST", "Other PCs' addresses", "Only if you can't find them.", NULL},
+	{"HALO2_PORT_WINDOW_MOUSE", "Mouse speed", "From 0 to 100.", NULL},
+	{"HALO2_PORT_WINDOW_MOUSE_ZOOM", "Mouse speed when zoomed in", "From 0.1 to 10.", NULL},
+	{"HALO2_PORT_WINDOW_MOUSE_AIM", "Direct mouse aiming", "Turns off aim assist.", NULL},
+	{"HALO2_PORT_WINDOW_FULLSCREEN_KEY", "Full screen key", "Alt+Enter always works too.", NULL},
 	{"HALO2_PORT_WINDOW_PLAYER", "Keyboard and first gamepad", "", NULL},
 	{"HALO2_PORT_GAMEPADS", "Use gamepads", "", NULL},
-	{"HALO2_PORT_GAMEPAD_SWAP_XY", "Swap X and Y", "Change this if the X and Y buttons are the wrong way round.", NULL},
-	{"HALO2_PORT_GAMEPAD_KIND", "Controller shown in menus", "Only changes the picture.", NULL},
-	{"HALO2_PORT_GAMEPAD_MAP", "Custom gamepad layout",
-		"If your gamepad's buttons are mixed up, paste its line from SDL's game controller list.", NULL},
-	{"HALO2_PORT_GAMEPAD_MAP_FILE", "Gamepad layouts from a file", "", NULL},
-	{"HALO2_PORT_CAMPAIGN_PLAYERS", "Players on one screen",
-		"The levels are made for two. With three or four, someone may have to wait in places.", NULL},
-	{"HALO2_PORT_LOG", "Show error messages", "Tells you in a window when something goes wrong.", NULL},
-	{"HALO2_PORT_LOG_MB", "Largest log file, in MB", "Up to 2000, or 0 for no limit.", NULL},
+	{"HALO2_PORT_GAMEPAD_SWAP_XY", "Swap X and Y", "", NULL},
+	{"HALO2_PORT_GAMEPAD_KIND", "Controller shown in menus", "", NULL},
+	{"HALO2_PORT_CAMPAIGN_PLAYERS", "Players on one screen", "", NULL},
+	{"HALO2_PORT_LOG", "Show error messages", "", NULL},
 };
 
 /* The values that a window offers of a setting that takes more. It leaves out a file of sound in the place of the headset,
@@ -92,6 +83,9 @@ static const struct
 {
 	const char *name, *takes;
 } offered[] = {
+	{"HALO2_PORT_WINDOW_SCALE", "auto|1|2|3|4"},
+	{"HALO2_PORT_GUN_FIELD_OF_VIEW", "70|60|80|90|same"},
+	{"HALO2_PORT_DRAW_DISTANCE", "1|4"},
 	{"PORT_ONLINE_HEADSET", "0|1|2|3"},
 	{"PORT_ONLINE_HEADSET_MICROPHONE", "host"},
 	{"PORT_ONLINE_HEADSET_EARPIECE", "host"},
@@ -107,14 +101,14 @@ static const struct
 	{"HALO2_PORT_COPY_IMAGE", "", "Ask me"},
 	{"HALO2_PORT_COPY_IMAGE", "0", "Play from the image"},
 	{"HALO2_PORT_COPY_IMAGE", "1", "Copy the files to this PC"},
+	{"HALO2_PORT_WINDOW_SCALE", "auto", "Largest that fits"},
+	{"HALO2_PORT_WINDOW_SCALE", "1", "The picture's own size"},
+	{"HALO2_PORT_WINDOW_SCALE", "2", "Twice the picture"},
+	{"HALO2_PORT_WINDOW_SCALE", "3", "3 times the picture"},
+	{"HALO2_PORT_WINDOW_SCALE", "4", "4 times the picture"},
 	{"HALO2_PORT_WINDOW_FIT", "any", "Fit the window"},
 	{"HALO2_PORT_WINDOW_FIT", "whole", "Whole steps only, for even pixels"},
 	{"HALO2_PORT_WINDOW_FIT", "stretch", "Stretch to fill the window"},
-	{"HALO2_PORT_MODEL_DETAIL", "full", "Full"},
-	{"HALO2_PORT_MODEL_DETAIL", "three", "Simpler"},
-	{"HALO2_PORT_MODEL_DETAIL", "four", "Simplest"},
-	{"HALO2_PORT_GRAPHICS", "vulkan", "Graphics card (Vulkan)"},
-	{"HALO2_PORT_GRAPHICS", "software", "Processor (very slow)"},
 	{"HALO2_PORT_SOUND_OUTPUT", "windows", "Windows sound"},
 	{"HALO2_PORT_SOUND_OUTPUT", "off", "No sound"},
 	{"PORT_ONLINE_HEADSET", "0", "Player 1"},
@@ -131,16 +125,35 @@ static const struct
 	{"HALO2_PORT_GAMEPAD_KIND", "slim", "Smaller Controller S"},
 	{"HALO2_PORT_CAMPAIGN_PLAYERS", "3", "3 (experimental)"},
 	{"HALO2_PORT_CAMPAIGN_PLAYERS", "4", "4 (experimental)"},
+	{"HALO2_PORT_PICTURE", "", "Xbox (480p)"},
+	{"HALO2_PORT_PICTURE", "1080", "1080p"},
+	{"HALO2_PORT_PICTURE", "1440", "1440p"},
+	{"HALO2_PORT_PICTURE", "2160", "4K (2160p)"},
+	{"HALO2_PORT_GUN_FIELD_OF_VIEW", "70", "As on the Xbox"},
+	{"HALO2_PORT_GUN_FIELD_OF_VIEW", "60", "Larger"},
+	{"HALO2_PORT_GUN_FIELD_OF_VIEW", "80", "Smaller"},
+	{"HALO2_PORT_GUN_FIELD_OF_VIEW", "90", "Smallest"},
+	{"HALO2_PORT_GUN_FIELD_OF_VIEW", "same", "Same as the view"},
+	{"HALO2_PORT_DRAW_DISTANCE", "1", "As on the Xbox"},
+	{"HALO2_PORT_DRAW_DISTANCE", "4", "Further"},
+	{"HALO2_PORT_RIFLE", "burst", "Bursts of three"},
+	{"HALO2_PORT_RIFLE", "single", "Single shots"},
+	{"HALO2_PORT_CHIEF", "retail", "The finished game's"},
+	{"HALO2_PORT_CHIEF", "markv", "Mark V (2003 build)"},
+	{"HALO2_PORT_CHIEF", "2003", "Mark VI (E3 demo)"},
 	{NULL, "", "Automatic"},
 	{NULL, "auto", "Automatic"},
 	{NULL, "0", "Off"},
 	{NULL, "1", "On"},
 };
 
-/* settings that stay in the file alone: a phone's, Linux's, one that nearly nobody needs, and a file of
-   keys, whose lines count beside the lists that the window has. A * at the end stands for any more letters */
+/* settings that stay in the file alone: a phone's, Linux's, and those for a developer or for trying out a fault. A * at
+   the end stands for any more letters */
 static const char *const left_out[] = {"HALO2_PORT_TILT_AIM*", "HALO2_PORT_SOUND_ALSA_DEVICE", "HALO2_PORT_XBE",
-	"HALO2_PORT_WINDOW_MAP_FILE"};
+	"HALO2_PORT_WINDOW_MAP_FILE", "HALO2_PORT_CONTENT", "HALO2_PORT_DRIVE_U", "HALO2_PORT_DRIVE_Z",
+	"HALO2_PORT_MODEL_DETAIL", "HALO2_PORT_GRAPHICS", "HALO2_PORT_VULKAN_LIGHT", "HALO2_PORT_EVEN_PICTURES",
+	"HALO2_PORT_STENCIL_SUN", "HALO2_PORT_SHADOW_THREADS", "HALO2_PORT_PICTURE_SCALE", "HALO2_PORT_LOOK_KEY",
+	"HALO2_PORT_GAMEPAD_MAP*", "HALO2_PORT_LOG_MB"};
 /* The settings that have a page of their own in the window, with its title. */
 static const struct
 {
@@ -260,23 +273,7 @@ const char *port_page_choice(const struct port_page_setting *setting, size_t ind
 
 /* ---- the pages ---- */
 
-/* the table's words without its backquotes, for a setting that has none of the window's */
-static const char *help_of(const char *words)
-{
-	char *help = strdup(words ? words : ""), *to = help;
-	const char *at;
-	if (!help)
-		return "";
-	for (at = help; *at; at++)
-		if (*at != '`')
-			*to++ = *at;
-	*to = 0;
-	if (*help >= 'a' && *help <= 'z')
-		*help -= 'a' - 'A';
-	return help;
-}
-
-static void setting_fill(struct port_page_setting *setting, const struct port_setting_row *row, const char *words)
+static void setting_fill(struct port_page_setting *setting, const struct port_setting_row *row)
 {
 	struct port_setting_row shown = *row;
 	size_t i;
@@ -297,7 +294,7 @@ static void setting_fill(struct port_page_setting *setting, const struct port_se
 			return;
 		}
 	setting->label = label_of(row->text);
-	setting->help = help_of(words);
+	setting->help = "";
 }
 
 static struct port_page *pages;
@@ -317,14 +314,14 @@ static struct port_page_setting *own_pages_make(size_t from, size_t to, struct p
 		if (port_setting_rows[from].kind == PORT_ROW_SETTING && own_page(port_setting_rows[from].text))
 		{
 			page_add(own_page(port_setting_rows[from].text), setting)->count = 1;
-			setting_fill(setting++, &port_setting_rows[from], "");
+			setting_fill(setting++, &port_setting_rows[from]);
 		}
 	return setting;
 }
 
 const struct port_page *port_settings_pages(size_t *count)
 {
-	const char *group = NULL, *words = NULL;
+	const char *group = NULL;
 	struct port_page_setting *settings, *setting;
 	size_t i, k, from = 0;
 	*count = made;
@@ -350,9 +347,7 @@ const struct port_page *port_settings_pages(size_t *count)
 			group = row->text;
 			from = i;
 		}
-		else if (row->kind == PORT_ROW_WORDS)
-			words = row->text;
-		else if (!is_left_out(row->text) && !own_page(row->text))
+		else if (row->kind == PORT_ROW_SETTING && !is_left_out(row->text) && !own_page(row->text))
 		{
 			if (group)
 			{
@@ -362,7 +357,7 @@ const struct port_page *port_settings_pages(size_t *count)
 						page->title = titles[k].title;
 				group = NULL;
 			}
-			setting_fill(setting++, row, words);
+			setting_fill(setting++, row);
 			pages[made - 1].count++;
 		}
 	}

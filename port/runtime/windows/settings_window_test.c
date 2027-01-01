@@ -41,6 +41,7 @@ static wide program_path[1024];
 static struct port_process program;
 static void *window;
 static const wide *start_folder; /* where the program starts, or NULL for this test's own folder */
+static int first_screen; /* whether it starts as a player starts it, on its first screen, and not with --all */
 
 static void check(const char *what, int good)
 {
@@ -136,9 +137,10 @@ static void *child(void *parent, int id)
 static void program_launch(void)
 {
 	struct port_start_up start;
+	static wide all[] = L"halo2-settings.exe --all"; /* the window with every page, without the first screen */
 	memset(&start, 0, sizeof(start));
 	start.size = sizeof(start);
-	if (!CreateProcessW(program_path, NULL, NULL, NULL, 0, 0, NULL, start_folder, &start, &program))
+	if (!CreateProcessW(program_path, first_screen ? NULL : all, NULL, NULL, 0, 0, NULL, start_folder, &start, &program))
 	{
 		printf("FAIL the program does not start\n");
 		exit(2);
@@ -495,7 +497,7 @@ static void test_key(void)
    The page order comes from settings_pages.c and the three controls above the rows from settings_window.c. */
 enum { PILL = PORT_KEY_ID, MENU_PILL = PORT_KEY_ID + PORT_KEY_ID_LIST, ROW = PORT_KEY_ID_ROW,
 	ADD = PORT_KEY_ADD, RESET = PORT_KEY_RESET, JUMP = 5 * ROW, RELOAD = 9 * ROW,
-	KEYS_PAGE = 5, MENU_KEYS_PAGE = 6, UNDO = 102, RESET_ALL = 103, KEYS_LINE = 104 };
+	KEYS_PAGE = 6, MENU_KEYS_PAGE = 7, UNDO = 102, RESET_ALL = 103, KEYS_LINE = 104 };
 
 static void page_choose(int index)
 {
@@ -542,7 +544,7 @@ static void pill_click(int id, int cross)
 	PostMessageW(pill, WM_LBUTTONUP, 0, place);
 }
 
-static const wide play_hint[] = L"Click a key to change it. The names are for the game's usual button layout.";
+static const wide play_hint[] = L"Click a key to change it.";
 
 static void test_keys(void)
 {
@@ -570,7 +572,7 @@ static void test_keys(void)
 		shows(KEYS_LINE, L"F11 is the full screen key. Press another one, or change that on the Controls page.") &&
 		shows(PILL + JUMP + 1, L"Press a key..."));
 	key(child(window, PILL + JUMP + 1), r_key, 0);
-	check("a key comes from the row that had it", shows(PILL + JUMP + 1, L"R") && shows(PILL + RELOAD + 1, NULL));
+	check("a key given to a second row stays on the first", shows(PILL + JUMP + 1, L"R") && shows(PILL + RELOAD + 1, L"R"));
 	pill_click(PILL + JUMP, 0);
 	check("a click on a key waits for another", shows(PILL + JUMP, L"Press a key..."));
 	pill_click(PILL + JUMP, 1);
@@ -586,9 +588,9 @@ static void test_keys(void)
 	PostMessageW(child(window, PILL + JUMP + 1), WM_MOUSEWHEEL, (uintptr_t)120 << 16, 0);
 	check("turning the wheel up assigns it to Jump", shows(PILL + JUMP + 1, L"Wheel up"));
 	save();
-	/* Moving R to Jump and then replacing it leaves Reload with only E. */
+	/* Rows may share a key, so Reload and the others are as usual and have no entry. */
 	check("the mouse and wheel are saved with the game's names",
-		file_is(KEYS " = x:e, a:mouseleft, a:wheelup\r\n#" MENU_KEYS " =\r\n"));
+		file_is(KEYS " = y:1, y:wheelup, y:wheeldown, righttrigger:mouseleft, a:mouseleft, a:wheelup\r\n#" MENU_KEYS " =\r\n"));
 	press(window, UNDO);
 	check("Undo takes back the last change", shows(PILL + JUMP + 1, L"R"));
 	key(child(window, PILL + JUMP + 1), delete_key, 0);
@@ -671,7 +673,7 @@ static void test_key_focus(void)
 static void test_key_reload(void)
 {
 	static const wide warning[] =
-		L"The game cannot use a part of this list in settings.txt. A change here takes that part out.";
+		L"Part of this list in settings.txt is not usable, and a change here removes it.";
 	const int second = PILL + JUMP + 1, third = PILL + JUMP + 2;
 	void *page;
 	file_put(KEYS " = a:space,a:enter,a:r\r\n");
@@ -702,11 +704,11 @@ static void test_key_reload(void)
 	file_put(KEYS " = a:space\r\n" KEY " = space\r\n" MENU_KEYS " = b:r\r\n");
 	window_comes_back();
 	check("adding a menu list explains that its keys are independent",
-		shows(KEYS_LINE, L"Click a key to change it. These keys are for menus alone."));
+		shows(KEYS_LINE, L"Click a key to change it for the menus."));
 	file_put(KEYS " = a:space\r\n" KEY " = space\r\n");
 	window_comes_back();
 	check("removing the menu list explains that play keys count again",
-		shows(KEYS_LINE, L"Click a key to change it. Until you do, what you change on the Keys page counts here too."));
+		shows(KEYS_LINE, L"Click a key to change it; until then the Keys page counts here too."));
 	press(window, ID_CLOSE);
 	check("reloading the lists makes no unsaved change", program_ended());
 }
@@ -1036,6 +1038,179 @@ static void test_beside(const char *program_name)
 	setenv("HALO2_PORT_SETTINGS_FILE", file_path, 1);
 }
 
+/* ---- the first screen (settings_launcher.c, which numbers its controls from 5000 in the order of Tab) ---- */
+
+enum { ITEM = 5000, ITEM_PICTURE = ITEM, ITEM_RATE, ITEM_VIEW, ITEM_SIZE, ITEM_WIDE, ITEM_FULL, ITEM_SHADOWS, ITEM_LIGHT,
+	ITEM_LEAN, ITEM_RIFLE, ITEM_KEYS, ITEM_ADVANCED, ITEM_RESET, ITEM_EXIT, ITEM_START };
+enum { VK_END = 0x23, VK_HOME = 0x24, VK_UP = 0x26, VK_DOWN = 0x28 };
+
+#define WIDESCREEN "HALO2_PORT_WIDESCREEN"
+#define SIZE "HALO2_PORT_WINDOW_SCALE"
+#define PICTURE "HALO2_PORT_PICTURE"
+#define VIEW "HALO2_PORT_FIELD_OF_VIEW"
+#define RATE "HALO2_PORT_FRAME_RATE"
+#define SHADOWS "HALO2_PORT_STENCIL_SHADOWS"
+#define LEAN "HALO2_PORT_LEAN"
+#define RIFLE "HALO2_PORT_RIFLE"
+
+/* A key pressed on a control of the first screen, and a click on one. A click is posted, as it may bring a question. */
+static void item_key(int id, int virtual_key)
+{
+	SendMessageW(child(window, id), KEY_DOWN, (uintptr_t)virtual_key, 0);
+}
+
+static void item_click(int id)
+{
+	PostMessageW(child(window, id), CLICK, 0, 0);
+}
+
+static void first_screen_start(void)
+{
+	first_screen = 1;
+	program_launch();
+	window = top_window(L"Halo2PortStart");
+	if (!window)
+	{
+		printf("FAIL the first screen does not open\n");
+		TerminateProcess(program.process, 1);
+		exit(2);
+	}
+	SendMessageW(window, WM_USER, 0, 0);
+}
+
+/* whether the check box ID has its tick, or comes to have it */
+static int ticked(int id, int wanted)
+{
+	int waited;
+	for (waited = 0; waited < KEY_WAIT_MS; waited += LOOK_EVERY_MS)
+	{
+		if ((SendMessageW(child(window, id), BM_GETCHECK, 0, 0) == BST_CHECKED) == wanted)
+			return 1;
+		port_writing_pause(LOOK_EVERY_MS);
+	}
+	return 0;
+}
+
+/* whether the file has VALUE for NAME, or no line for it where VALUE is NULL */
+static int file_says(const char *name, const char *wanted)
+{
+	const char *value;
+	int e, answer;
+	struct port_settings_file *file = port_settings_open(file_path, &e);
+	const int found = file ? port_settings_find(file, name, &value) : -1;
+	answer = file && (wanted ? found == PORT_FOUND_VALUE && strcmp(value, wanted) == 0 : found == PORT_FOUND_NONE);
+	port_settings_close(file);
+	return answer;
+}
+
+/* whether a window is hidden, or comes to be: the program shows the next one first */
+static int hidden(void *a_window)
+{
+	int waited;
+	for (waited = 0; waited < KEY_WAIT_MS; waited += LOOK_EVERY_MS)
+	{
+		if (!IsWindowVisible(a_window))
+			return 1;
+		port_writing_pause(LOOK_EVERY_MS);
+	}
+	return 0;
+}
+
+static void test_first_screen(void)
+{
+	static const char before[] = "# mine\r\n" MOUSE " = 2\r\n";
+	void *front, *all;
+	file_put(before);
+	first_screen_start();
+	front = window;
+	check("the program opens on the first screen", IsWindowVisible(front));
+	check("its controls show what counts without a line", shows(ITEM_PICTURE, L"Xbox (480p)") &&
+		shows(ITEM_RATE, L"30 (Xbox)") && shows(ITEM_VIEW, L"70 (Xbox)") &&
+		shows(ITEM_SIZE, L"Largest that fits") && ticked(ITEM_WIDE, 0) && ticked(ITEM_FULL, 0) && ticked(ITEM_SHADOWS, 1) &&
+		ticked(ITEM_LIGHT, 1) && ticked(ITEM_LEAN, 0) && ticked(ITEM_RIFLE, 0));
+	check("opening it writes nothing", file_is(before));
+	/* before the resolution goes up: a window of the picture's own size has to fit the screen to be offered */
+	item_key(ITEM_SIZE, VK_DOWN);
+	shows(ITEM_SIZE, L"640 \x00d7 480");
+	item_key(ITEM_SIZE, VK_UP);
+	item_key(ITEM_PICTURE, VK_DOWN);
+	check("a change is saved at once, the player's other lines kept", shows(ITEM_PICTURE, L"1080p") &&
+		file_is("# mine\r\n" MOUSE " = 2\r\n#" SIZE " = 1\r\n" PICTURE " = 1080\r\n"));
+	item_key(ITEM_PICTURE, VK_UP);
+	item_key(ITEM_SIZE, VK_DOWN);
+	item_key(ITEM_RATE, VK_DOWN);
+	item_key(ITEM_VIEW, VK_DOWN);
+	item_click(ITEM_WIDE);
+	item_click(ITEM_SHADOWS);
+	item_click(ITEM_LEAN);
+	item_click(ITEM_RIFLE);
+	check("window size, frame rate, view and the check boxes are saved", ticked(ITEM_RIFLE, 1) && file_says(RATE, "60") &&
+		file_says(VIEW, "75") && file_says(WIDESCREEN, "1") && file_says(SHADOWS, "0") && file_says(LEAN, "1") &&
+		file_says(RIFLE, "single") && file_says(SIZE, "1"));
+	item_key(ITEM_VIEW, VK_HOME);
+	check("the Xbox's view takes the line out", shows(ITEM_VIEW, L"70 (Xbox)") && file_says(VIEW, NULL));
+	item_click(ITEM_WIDE);
+	ticked(ITEM_WIDE, 0);
+	shows(ITEM_SIZE, L"640 \x00d7 480");
+	item_key(ITEM_PICTURE, VK_DOWN);
+	check("a resolution too large for the window's size takes the largest that fits", shows(ITEM_SIZE, L"Largest that fits") &&
+		file_says(SIZE, NULL));
+	item_click(ITEM_FULL);
+	check("full screen greys the window size out", ticked(ITEM_FULL, 1) && file_says(FULL, "1") &&
+		!IsWindowEnabled(child(window, ITEM_SIZE)));
+	file_put(RATE " = 90\r\n" VIEW " = 82\r\n" SIZE " = 9\r\n");
+	window_comes_back();
+	check("values that the screen does not offer show as written", shows(ITEM_RATE, L"90 (from settings.txt)") &&
+		shows(ITEM_VIEW, L"82 (from settings.txt)") && shows(ITEM_SIZE, L"9 (from settings.txt)") &&
+		file_is(RATE " = 90\r\n" VIEW " = 82\r\n" SIZE " = 9\r\n"));
+	file_put(MOUSE " = 2\r\n" RATE " = 120\r\n" VIEW " = 90\r\n" SHADOWS " = 0\r\n");
+	window_comes_back();
+	check("what was set in an editor shows", shows(ITEM_VIEW, L"90") && shows(ITEM_RATE, L"120") &&
+		ticked(ITEM_SHADOWS, 0));
+	file_put("HALO2_PORT_PICTURE = 1440\r\n" WIDESCREEN " = 1\r\n" FULL " = 1\r\n" SHADOWS " = 0\r\n"
+		"HALO2_PORT_MUZZLE_LIGHT = 0\r\n" LEAN " = 1\r\n" RIFLE " = single\r\n");
+	window_comes_back();
+	check("every other control loads what the file says", shows(ITEM_PICTURE, L"1440p") && ticked(ITEM_WIDE, 1) &&
+		ticked(ITEM_FULL, 1) && ticked(ITEM_SHADOWS, 0) && ticked(ITEM_LIGHT, 0) && ticked(ITEM_LEAN, 1) &&
+		ticked(ITEM_RIFLE, 1));
+	item_click(ITEM_LIGHT);
+	item_click(ITEM_FULL);
+	item_click(ITEM_RIFLE);
+	check("and a click takes it back", ticked(ITEM_LIGHT, 1) && ticked(ITEM_FULL, 0) && ticked(ITEM_RIFLE, 0) &&
+		file_says("HALO2_PORT_MUZZLE_LIGHT", NULL) && file_says(FULL, NULL));
+	file_put(MOUSE " = 2\r\n" RATE " = 120\r\n" VIEW " = 90\r\n" SHADOWS " = 0\r\n");
+	window_comes_back();
+	item_click(ITEM_RESET);
+	check("Reset to defaults takes back what is on the screen and leaves the rest", ticked(ITEM_SHADOWS, 1) &&
+		file_is(MOUSE " = 2\r\n#" RATE " = 30\r\n#" VIEW " =\r\n#" SHADOWS " = 1\r\n"));
+
+	file_put(before);
+	window_comes_back();
+	item_click(ITEM_ADVANCED);
+	all = top_window(L"Halo2PortSettings");
+	check("Advanced settings puts the window with every page in its place", all && hidden(front));
+	window = all;
+	type(MOUSE, L"5");
+	press(window, ID_CLOSE);
+	check("leaving it with a change asks, and No goes back without writing it", answer(IDNO) && file_is(before));
+	window = top_window(L"Halo2PortStart");
+	check("the first screen is back", window == front && hidden(all));
+	item_click(ITEM_KEYS);
+	window = top_window(L"Halo2PortSettings");
+	check("Keyboard + mouse opens the page of keys", window &&
+		SendMessageW(child(window, ID_PAGES), LB_GETCURSEL, 0, 0) == KEYS_PAGE && says(MOUSE, L"2"));
+	press(window, ID_CLOSE);
+	window = top_window(L"Halo2PortStart");
+	check("closing it goes back, with no question", window == front);
+	press(window, IDCANCEL);
+	check("Exit ends the program and writes nothing", program_ended() && file_is(before));
+	first_screen_start();
+	item_click(ITEM_START);
+	check("Start game starts the game and ends the program", program_ended() &&
+		has_started("played, mouse unset, in its folder\r\n") && file_is(before));
+	first_screen = 0;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc == 1)
@@ -1067,6 +1242,7 @@ int main(int argc, char **argv)
 	test_long();
 	test_unreadable();
 	test_beside(argv[1]);
+	test_first_screen();
 	unlink(file_path);
 	printf("the settings window: %d checks, %d failed\n", checks, failed);
 	return failed != 0;

@@ -17,16 +17,25 @@
 #define DISTANCE @"HALO2_PORT_DRAW_DISTANCE"
 /* what the box for a longer draw distance stands for */
 #define FAR_DISTANCE @"4"
+#define LEAN @"HALO2_PORT_LEAN"
+#define RIFLE @"HALO2_PORT_RIFLE"
+/* the earlier Master Chiefs, whose packs port/tools/chief_models.py makes into the folder "models" of the saves */
+#define CHIEF @"HALO2_PORT_CHIEF"
+#define CHIEF_FOLDER @"HALO2_PORT_DRIVE_M"
 /* a setting of the console's own, so every preset leaves it to the player */
 #define WIDESCREEN @"HALO2_PORT_WIDESCREEN"
 #define FULL_SCREEN @"HALO2_PORT_WINDOW_FULLSCREEN"
 #define ASK @"HALO2_PORT_ASK_OPTIONS"
+#define FOV_SLIDER @"HALO2_PORT_FOV_SLIDER"
+#define GUN @"HALO2_PORT_GUN_FIELD_OF_VIEW"
 
 enum preset { XBOX, SHARPER, CUSTOM };
 static NSString *const preset_names[] = {@"xbox", @"sharper", @"custom"};
 /* the values of the two lists, in their order. The first is the console's, for which the file has no line */
 static NSString *const pictures[] = {nil, @"1080", @"1440", @"2160"};
 static NSString *const rates[] = {nil, @"60", @"120"};
+static NSString *const chiefs[] = {nil, @"markv", @"2003"};
+static NSString *const guns[] = {nil, @"60", @"80", @"90", @"same"};
 #define COUNT(list) ((NSInteger)(sizeof(list) / sizeof(*(list))))
 /* what "Sharper" chooses */
 #define SHARPER_PICTURE 2
@@ -81,6 +90,8 @@ static NSInteger place_of(NSString *value, NSString *const *list, NSInteger coun
 @property NSPopUpButton *picture, *rate;
 @property NSButton *detail, *shadows, *lights, *distance, *widescreen, *fullScreen, *ask;
 @property NSTextField *note;
+@property NSButton *fov, *lean, *rifle;
+@property NSPopUpButton *chief, *gun;
 @end
 
 @implementation Options
@@ -99,9 +110,17 @@ static NSInteger place_of(NSString *value, NSString *const *list, NSInteger coun
     self.shadows.state = [value_of(self.lines, SHADOWS) isEqual:@"1"];
     self.lights.state = [value_of(self.lines, LIGHTS) isEqual:@"1"];
     self.distance.state = value_of(self.lines, DISTANCE).intValue > 1;
+    self.lean.state = [value_of(self.lines, LEAN) isEqual:@"1"];
+    self.rifle.state = [value_of(self.lines, RIFLE) isEqual:@"single"];
+    NSInteger chief = place_of(value_of(self.lines, CHIEF), chiefs, COUNT(chiefs));
+    for (NSInteger i = 1; i < COUNT(chiefs); ++i)
+        [self.chief itemAtIndex:i].enabled = [self hasPack:i];
+    [self.chief selectItemAtIndex:chief && [self hasPack:chief] ? chief : 0];
     self.widescreen.state = [value_of(self.lines, WIDESCREEN) isEqual:@"1"];
     self.fullScreen.state = [value_of(self.lines, FULL_SCREEN) isEqual:@"1"];
     self.ask.state = ![value_of(self.lines, ASK) isEqual:@"0"];
+    self.fov.state = ![value_of(self.lines, FOV_SLIDER) isEqual:@"0"];
+    [self.gun selectItemAtIndex:place_of(value_of(self.lines, GUN), guns, COUNT(guns))];
     if ([value_of(self.lines, PRESET) isEqual:preset_names[XBOX]])
         [self choose:XBOX];
     else
@@ -117,12 +136,23 @@ static NSInteger place_of(NSString *value, NSString *const *list, NSInteger coun
     set_value(self.lines, DETAIL, self.detail.state ? @"1" : nil);
     set_value(self.lines, SHADOWS, self.shadows.state ? @"1" : nil);
     set_value(self.lines, LIGHTS, self.lights.state ? @"1" : nil);
+    set_value(self.lines, LEAN, self.lean.state ? @"1" : nil);
+    set_value(self.lines, RIFLE, self.rifle.state ? @"single" : nil);
+    /* (without any pack there is nothing to choose, and a line written by hand stays) */
+    if ([self hasPack:1] || [self hasPack:2])
+        set_value(self.lines, CHIEF, chiefs[self.chief.indexOfSelectedItem]);
     /* (a number the player wrote in the file by hand stays) */
     if (self.distance.state != (value_of(self.lines, DISTANCE).intValue > 1))
         set_value(self.lines, DISTANCE, self.distance.state ? FAR_DISTANCE : nil);
+    /* (a number written in the file by hand stays) */
+    if (self.gun.indexOfSelectedItem != place_of(value_of(self.lines, GUN), guns, COUNT(guns)))
+        set_value(self.lines, GUN, guns[self.gun.indexOfSelectedItem]);
     set_value(self.lines, WIDESCREEN, self.widescreen.state ? @"1" : nil);
     set_value(self.lines, FULL_SCREEN, self.fullScreen.state ? @"1" : nil);
     set_value(self.lines, ASK, self.ask.state ? nil : @"0");
+    /* (with "OG Xbox" there is no row whatever the file says, so the player's choice is kept for later) */
+    if (chosen != XBOX)
+        set_value(self.lines, FOV_SLIDER, self.fov.state ? nil : @"0");
     NSString *text = [[self.lines componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"];
     NSError *error = nil;
     if ([text writeToFile:self.file atomically:YES encoding:NSUTF8StringEncoding error:&error])
@@ -141,6 +171,11 @@ static NSInteger place_of(NSString *value, NSString *const *list, NSInteger coun
         self.shadows.state = NSControlStateValueOff;
         self.lights.state = NSControlStateValueOff;
         self.distance.state = NSControlStateValueOff;
+        self.lean.state = NSControlStateValueOff;
+        self.rifle.state = NSControlStateValueOff;
+        [self.chief selectItemAtIndex:0];
+        self.fov.state = NSControlStateValueOff;
+        [self.gun selectItemAtIndex:0];
     }
     self.preset.selectedSegment = preset;
     self.note.stringValue = preset == XBOX
@@ -165,13 +200,21 @@ static NSInteger place_of(NSString *value, NSString *const *list, NSInteger coun
 - (void)choiceChanged:(id)sender
 {
     NSInteger picture = self.picture.indexOfSelectedItem, rate = self.rate.indexOfSelectedItem;
-    BOOL plain = !self.detail.state && !self.shadows.state && !self.lights.state && !self.distance.state;
+    BOOL plain = !self.detail.state && !self.shadows.state && !self.lights.state && !self.distance.state  && !self.fov.state && !self.lean.state && !self.rifle.state && !self.chief.indexOfSelectedItem && !self.gun.indexOfSelectedItem;
     if (plain && !picture && !rate)
         [self choose:XBOX];
     else if (plain && picture == SHARPER_PICTURE && rate == SHARPER_RATE)
         [self choose:SHARPER];
     else
         [self choose:CUSTOM];
+}
+
+- (BOOL)hasPack:(NSInteger)chief
+{
+    NSString *folder = value_of(self.lines, CHIEF_FOLDER)
+        ?: [self.file.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"saves/models"];
+    NSString *pack = [NSString stringWithFormat:@"chief%@.h2lm", chiefs[chief]];
+    return [NSFileManager.defaultManager fileExistsAtPath:[folder stringByAppendingPathComponent:pack]];
 }
 
 - (void)play:(id)sender
@@ -220,6 +263,20 @@ static NSInteger place_of(NSString *value, NSString *const *list, NSInteger coun
     self.widescreen = [NSButton checkboxWithTitle:@"Widescreen, 16:9 (the Xbox had this setting too)" target:nil action:nil];
     self.fullScreen = [NSButton checkboxWithTitle:@"Start in full screen" target:nil action:nil];
     self.ask = [NSButton checkboxWithTitle:@"Show this window before the game" target:nil action:nil];
+    self.fov = [NSButton checkboxWithTitle:@"FOV slider, in the campaign's pause menu" target:self
+                                    action:@selector(choiceChanged:)];
+    self.gun = [self list:@[ @"70, as on the Xbox", @"60 (larger)", @"80 (smaller)", @"90 (smallest)", @"The same as the view" ]];
+    self.gun.toolTip = @"How the gun and arms are drawn, whatever the field of view of the world.";
+    self.lean = [NSButton checkboxWithTitle:@"Lean round corners with D-pad left and right"
+                                     target:self
+                                     action:@selector(choiceChanged:)];
+    self.rifle = [NSButton checkboxWithTitle:@"Single-shot battle rifle, in the campaign"
+                                      target:self
+                                      action:@selector(choiceChanged:)];
+    self.chief = [self list:@[ @"The finished game's", @"Mark V (2003 build)", @"Mark VI (E3 demo)" ]];
+    self.chief.autoenablesItems = NO;
+    self.chief.toolTip = @"The earlier ones are made from your own E3 demo and 2003 build: see chief_models.py, "
+                         @"in the app's Resources.";
     self.note = [NSTextField wrappingLabelWithString:@""];
     self.note.textColor = NSColor.secondaryLabelColor;
     self.note.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
@@ -235,10 +292,15 @@ static NSInteger place_of(NSString *value, NSString *const *list, NSInteger coun
         @[ [NSTextField labelWithString:@"Preset:"], self.preset ],
         @[ [NSTextField labelWithString:@"Picture:"], self.picture ],
         @[ [NSTextField labelWithString:@"Frames:"], self.rate ],
+        @[ [NSTextField labelWithString:@"Master Chief:"], self.chief ],
         @[ none, self.detail ],
         @[ none, self.shadows ],
         @[ none, self.lights ],
         @[ none, self.distance ],
+        @[ none, self.fov ],
+        @[ [NSTextField labelWithString:@"Gun FOV:"], self.gun ],
+        @[ none, self.lean ],
+        @[ none, self.rifle ],
         @[ none, self.note ],
         @[ none, self.widescreen ],
         @[ none, self.fullScreen ],

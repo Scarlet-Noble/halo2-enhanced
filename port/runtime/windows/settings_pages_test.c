@@ -41,6 +41,7 @@ static void test_table(void)
 	int in_file, times;
 	size_t i, count, k;
 	char value[32];
+	const struct port_page_setting *setting;
 	const struct port_page *pages = port_settings_pages(&count);
 	check("there are pages", "all", pages && count > 1);
 	for (i = 0; i < PORT_SETTING_ROWS; i++)
@@ -49,8 +50,14 @@ static void test_table(void)
 		if (row->kind != PORT_ROW_SETTING)
 			continue;
 		port_setting_row(row->text, &in_file);
-		find(row->text, &times);
+		setting = find(row->text, &times);
 		check("it is on one page, or left out", row->text, times == (in_file && !is_left_out(row->text)));
+		if (setting && setting->control != PORT_CONTROL_KEYS)
+		{
+			for (k = 0; k < sizeof(known) / sizeof(known[0]) && strcmp(known[k].name, row->text) != 0; k++)
+				;
+			check("a setting on a page has the window's words", row->text, k < sizeof(known) / sizeof(known[0]));
+		}
 	}
 	for (i = 0; i < count; i++)
 	{
@@ -60,8 +67,10 @@ static void test_table(void)
 	{
 		find(known[i].name, &times);
 		check("the words are for a setting on a page", known[i].name, times == 1);
-		check("the label has at most 30 letters and the help at most 120", known[i].name,
-			strlen(known[i].help) <= 120 && strlen(known[i].label) <= 30);
+		check("the label has at most 30 letters and the help at most 60", known[i].name,
+			strlen(known[i].help) <= 60 && strlen(known[i].label) <= 30);
+		check("the help is one sentence at most, without a setting's name", known[i].name,
+			!strstr(known[i].help, ". ") && !strstr(known[i].help, "PORT_") && !strstr(known[i].label, "PORT_"));
 	}
 	for (i = 0; i < sizeof(titles) / sizeof(titles[0]); i++)
 	{
@@ -71,7 +80,6 @@ static void test_table(void)
 	}
 	for (i = 0; i < sizeof(choices) / sizeof(choices[0]); i++)
 	{
-		const struct port_page_setting *setting;
 		const char *words;
 		if (!choices[i].name)
 			continue; /* Shared wording for all settings with this choice. */
@@ -105,10 +113,10 @@ static void test_controls(void)
 	{
 		struct port_setting_row row = {PORT_ROW_SETTING, "HALO2_PORT_NEW_ONE", cases[i].takes, cases[i].usual};
 		struct port_page_setting setting = {0};
-		setting_fill(&setting, &row, "some `words`");
+		setting_fill(&setting, &row);
 		check("the control fits", cases[i].takes, setting.control == cases[i].control);
 		check("a new setting has a name", cases[i].takes, strcmp(setting.label, "New one") == 0);
-		check("a new setting has the table's words as its help", cases[i].takes, strcmp(setting.help, "Some words") == 0);
+		check("a new setting has no help until it gets words", cases[i].takes, !*setting.help);
 	}
 }
 
@@ -124,7 +132,7 @@ static void test_choices(void)
 	}
 	check("the choices of the sound are Windows's", all, strcmp(all, "auto windows off ") == 0);
 	check("where the game works out the usual value, that is the first choice", "",
-		strcmp(port_page_choice(find("HALO2_PORT_VULKAN_LIGHT", NULL), 0, word, sizeof(word)), "Automatic") == 0 && !*word);
+		strcmp(port_page_choice(find("HALO2_PORT_GAMEPAD_SWAP_XY", NULL), 0, word, sizeof(word)), "Automatic") == 0 && !*word);
 	check("the graphics card is chosen from the PC's", "", find("HALO2_PORT_VULKAN_DEVICE", NULL)->control == PORT_CONTROL_CARD);
 	check("a list of keys has a page", "", find("HALO2_PORT_WINDOW_MAP", NULL)->control == PORT_CONTROL_KEYS);
 	check("the key for full screen is pressed", "", find("HALO2_PORT_WINDOW_FULLSCREEN_KEY", NULL)->control == PORT_CONTROL_KEY);

@@ -39,6 +39,7 @@
 #include "graphics_thread_id.h"
 #include "graphics_visibility.h"
 #include "graphics_vulkan.h"
+#include "wide_hud.h"
 
 /* the calls below that are written out, by the names the game has for them */
 PORT_CALL_NAMED(D3DDevice_SetRenderState, "_D3DDevice_SetRenderState@8");
@@ -834,6 +835,27 @@ void WINAPI port_game_D3DDevice_End(void)
 	}
 	port_calls_check_draw(0, 0, NULL);
 	port_second_go();
+}
+
+struct port_call_wide
+{
+	int mode;
+	float pivot, left, right;
+};
+
+static void port_run_wide(void const *at)
+{
+	struct port_call_wide const *call = at;
+	port_wide_shape_set(call->mode, call->pivot, call->left, call->right);
+}
+
+void port_game_wide_shape(int mode, float pivot, float left, float right)
+{
+	struct port_call_wide *room = port_call_room(port_run_wide, sizeof(*room));
+	if (room)
+		*room = (struct port_call_wide){mode, pivot, left, right};
+	else
+		port_wide_shape_set(mode, pivot, left, right);
 }
 
 struct port_call_draw

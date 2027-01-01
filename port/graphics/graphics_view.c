@@ -29,7 +29,8 @@ int port_view_degrees(void)
 		char path[1024];
 		char line[32], *end;
 		FILE *file;
-		port_view_now = v && atoi(v) > 0 ? port_view_within(atoi(v)) : 0;
+		char const *offered = getenv("HALO2_PORT_FOV_SLIDER");
+		port_view_now = v && atoi(v) > 0 && !(offered && !strcmp(offered, "0")) ? port_view_within(atoi(v)) : 0;
 		if (port_view_now && port_own_file(path, sizeof(path), "field_of_view.txt") && (file = fopen(path, "r")) != NULL)
 		{
 			/* (no fscanf: the host layer for Windows has none) */
@@ -46,6 +47,20 @@ int port_view_degrees(void)
 }
 
 /* a step wider (1) or narrower (-1); around: from the widest on to the first. Kept at once */
+/* HALO2_PORT_GUN_FIELD_OF_VIEW=50 to 110, the width the gun and arms are drawn at, the console's 70 without it; "same":
+   as wide as the view */
+int port_gun_view_degrees(void)
+{
+	static int now = -1;
+	if (now < 0)
+	{
+		char const *v = getenv("HALO2_PORT_GUN_FIELD_OF_VIEW");
+		int const degrees = v ? atoi(v) : 0;
+		now = v && !strcmp(v, "same") ? 0 : degrees <= 0 ? 70 : degrees < 50 ? 50 : degrees > 110 ? 110 : degrees;
+	}
+	return now;
+}
+
 void port_view_step(int way, int around)
 {
 	int const before = port_view_degrees();
@@ -79,6 +94,31 @@ int __cdecl port_draw_distance_wanted(void)
 	char const *value = getenv("HALO2_PORT_DRAW_DISTANCE");
 	int const times = value ? atoi(value) : 1;
 	return times < 1 ? 1 : times > 8 ? 8 : times;
+}
+
+/* Leaning with the D-pad (lean.cpp) */
+int __cdecl port_lean_wanted(void)
+{
+	char const *value = getenv("HALO2_PORT_LEAN");
+	return value && !strcmp(value, "1");
+}
+
+/* The battle rifle of single shots */
+int __cdecl port_rifle_wanted(void)
+{
+	char const *value = getenv("HALO2_PORT_RIFLE");
+	return value && !strcmp(value, "single");
+}
+
+/* The earlier Master Chiefs (chief_models.cpp): HALO2_PORT_CHIEF names one, whose pack, made by
+   port/tools/chief_models.py, is on the drive m:. Writes the pack's path and tells whether one is wanted. */
+int __cdecl port_chief_pack_path(char *to, int size)
+{
+	char const *chief = getenv("HALO2_PORT_CHIEF");
+	if (!chief || (strcmp(chief, "2003") && strcmp(chief, "markv")))
+		return 0;
+	snprintf(to, (size_t)size, "m:\\chief%s.h2lm", chief);
+	return 1;
 }
 
 void __cdecl port_tag_note(char const *what, char const *name)

@@ -1,9 +1,9 @@
 /* port/runtime/windows/settings_pages.h: the pages of a settings window, made from settings_table.h.
 
    Each GROUP of the table is a page, except one whose settings are all left out. The table's words are for a reader of
-   settings.txt, who wants all of it. A window needs few and plain ones: settings_pages.c has those for the known settings,
-   and the names of their choices. A setting that is new in the table is on its page by itself, with a name made from its
-   own and the table's words. The few that are left out stay in the file alone.
+   settings.txt, who wants all of it. A window needs few and plain ones: settings_pages.c has those, at most one short
+   sentence for a setting, and the names of the choices. A setting that is new in the table is on its page by itself,
+   with a name made from its own and no sentence, until it gets its words. Those that are left out stay in the file alone.
 
    As with settings_change.h beside it, nothing here opens a window, and the test runs on Linux. The words and the choices
    are for a player on Windows. */
