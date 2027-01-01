@@ -224,6 +224,8 @@ def main():
         (macos / "loader").chmod(0o755)
         shutil.copyfile(image, resources / "game.elf")
         shutil.copyfile(APP / "launch.sh", resources / "launch.sh")
+        # (the player runs it on their own copies, for HALO2_PORT_CHIEF's packs)
+        shutil.copyfile(ROOT / "port/tools/chief_models.py", resources / "chief_models.py")
         for text in sorted(args.libraries.glob("*.txt")) if args.libraries else []:
             shutil.copyfile(text, resources / text.name)
         minimum = lowest_system(libraries + [loader])

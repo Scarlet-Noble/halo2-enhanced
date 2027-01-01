@@ -67,12 +67,15 @@ With the usual fit, full screen on a 16:9 display has no bars.
 | two players on one screen | one above the other | side by side |
 | three | the first has the upper half | the first has the left half |
 | four | a quarter each | the same |
-| the menus, the letters, the display over a level, the films | as they were drawn | the same dots, a third wider |
+| the menus, the letters, the display over a level | as they were drawn | the same shapes and size, as the port draws them three quarters as many dots wide: the display over a level stays in the corners, the menus in the middle |
+| shades and fades over the whole view, the films | as they were drawn | the same dots, a third wider |
 
 On Android the app's page Settings has [a box for it](../../android/docs/playing.md#the-wide-picture), and one that
 [stretches either picture over the whole screen](../../android/docs/playing.md#stretch-over-the-whole-screen).
 
-In a half-screen view the game makes one exception to the last row. With the wide setting
+The console showed all of the last two rows a third wider; [`wide_hud.cpp`](../../graphics/wide_hud.cpp) is the port's change.
+
+In a half-screen view the game has a change of its own. With the wide setting
 it uses a smaller layout for the bottom right of the player's display. With either setting
 the port extends the water to the edges of the view where the console's calculation fell short
 ([why](../../compat/docs/picture_size.md#the-games-own-wide-setting)).

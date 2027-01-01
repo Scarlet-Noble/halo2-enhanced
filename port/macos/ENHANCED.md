@@ -24,6 +24,8 @@ A window comes before the game. `open -a "Halo 2 Enhanced" --args --options` sho
   drawing knows of it: aiming, saves and network games stay as they are. Cutscenes keep their own view and scopes their
   magnification. "OG Xbox" has no such row.
 
+- **The gun and arms** keep the Xbox's size however wide the view is. "Gun FOV" in the options window draws them larger
+  or smaller (`HALO2_PORT_GUN_FIELD_OF_VIEW`, 50 to 110, or `same` as the view).
 - **Stencil shadows**, off until chosen, are shadows with sharp edges that fall on the level, on other characters and on
   the character itself, in cutscenes too. Scenery and objects cast them, and gunfire and explosions throw them from the
   level's walls. The Xbox's are soft and fall on the level alone. "OG Xbox" and "Sharper" keep the Xbox's. The method is
@@ -31,6 +33,12 @@ A window comes before the game. `open -a "Halo 2 Enhanced" --args --options` sho
 - **Brighter gunfire**, off until chosen: gunfire, grenades and explosions light further around them and shine on metal,
   plasma shots light what they pass, and the red lamps that turn on Cairo Station's walls cast shadows.
 - **Draw distance**, off until chosen: objects are seen from further away, with their shadows.
+- **Earlier Master Chiefs**, the finished one until chosen: the Mark V of the 2003 build or the Mark VI of the E3 demo,
+  body and arms. The app has nothing of either, so their entries in the window can be chosen only once you have made the
+  packs from your own copies of both and of the game (unpacked: after a disc image, it is the folder `game` beside
+  `options.txt`):
+
+      python3 -I "/Applications/Halo 2 Enhanced.app/Contents/Resources/chief_models.py" --game GAME --beta BUILD2003 --e3 DEMO
 
 | Setting in `options.txt` | Values | Without it |
 | --- | --- | --- |
@@ -41,4 +49,7 @@ A window comes before the game. `open -a "Halo 2 Enhanced" --args --options` sho
 | `HALO2_PORT_STENCIL_SHADOWS` | `1`: stencil shadows | the Xbox's shadows |
 | `HALO2_PORT_MUZZLE_LIGHT` | `1`: brighter gunfire, plasma shots, Cairo's lamps | the Xbox's lights |
 | `HALO2_PORT_DRAW_DISTANCE` | `1` to `8` times as far (the window's box: `4`) | the Xbox's distances |
+| `HALO2_PORT_LEAN` | `1`: lean round a corner with D-pad left and right (the arrow keys) | no leaning |
+| `HALO2_PORT_RIFLE` | `single`: in the campaign the battle rifle fires one shot for each pull | bursts of three |
+| `HALO2_PORT_CHIEF` | `markv` or `2003`: an earlier Master Chief, from a pack of your own copies (below) | the finished game's |
 | `HALO2_PORT_ASK_OPTIONS` | `0`: the game starts without the window | the window comes first |

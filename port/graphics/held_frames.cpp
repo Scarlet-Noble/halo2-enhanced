@@ -28,6 +28,7 @@
 #include "frame_rate.h"
 #include "frame_rate_poses.h"
 #include "field_of_view.h"
+#include "lean.h"
 
 extern long g_geometry_cache_wait_frame_count;
 
@@ -84,6 +85,7 @@ void render_draw_and_present_frame(void)
 	{
 		port_poses_begin();
 		port_field_of_view_begin();
+		port_lean_tilt_begin();
 		if (picture_is_held() && port_quick_cuts())
 		{
 			cut_begin();
@@ -108,6 +110,7 @@ void render_draw_and_present_frame(void)
 			render_draw_game_views();
 			port_cut_picture(1);
 		}
+		port_lean_tilt_end();
 		port_field_of_view_end();
 		port_poses_end();
 	}

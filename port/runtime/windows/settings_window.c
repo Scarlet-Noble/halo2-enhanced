@@ -1,5 +1,9 @@
 /* port/runtime/windows/settings_window.c: halo2-settings.exe, a window for the player's settings.txt, beside the game.
 
+   The program opens with a first screen of the few settings that most players change (settings_launcher.c). The window
+   made here, with every setting, is behind its buttons and holds the values that the first screen shows. --all opens this
+   window alone, without the first screen.
+
    The file stays what counts. settings_pages.c makes the pages from the game's own table, settings_change.c reads the
    file, checks values as the game does and changes single lines. What is here is the window alone.
 
@@ -29,6 +33,7 @@
 #include "settings_folder.h"
 #include "settings_key_page.h"
 #include "settings_keys.h"
+#include "settings_launcher.h"
 #include "settings_pages.h"
 #include "settings_window_calls.h"
 
@@ -47,6 +52,7 @@ struct field
 	void *label, *control, *browse, *image, *help; /* browse is "Browse...", "Folder..." or "No key". */
 	size_t page;
 	int list; /* This control is a drop-down list. */
+	int elsewhere; /* The first screen has this setting, so the pages do not show it. */
 	char *file_value;
 	char *last; /* An unlisted value from the file goes last in the list. */
 	char *key; /* The button shows the Windows label for this key name. */
@@ -66,6 +72,7 @@ static size_t page_count, field_count, shown_page;
 static void *main_window, *page_list, *file_line, *play_button, *save_button, *close_button;
 static void *version_line, *update_button; /* These stand below the list of pages. Each is NULL if there is none. */
 static void *keys_line, *keys_undo, *keys_reset; /* Only key pages show these controls. */
+static void *launcher; /* the first screen, or NULL where this window stands alone */
 static void *focus; /* This control gets keyboard focus again when the window returns. */
 static struct field *waiting; /* This field is waiting for a key, or NULL if none is. */
 static void *instance, *plain_font, *bold_font;
@@ -122,7 +129,7 @@ void show_text(void *window, const char *text)
 static int say(const char *text, unsigned kind)
 {
 	wide *words = widened(text);
-	const int answer = MessageBoxW(main_window, words, TITLE, kind);
+	const int answer = MessageBoxW(launcher && IsWindowVisible(launcher) ? launcher : main_window, words, TITLE, kind);
 	free(words);
 	return answer;
 }
@@ -159,13 +166,13 @@ void port_key_page_said(const char *words)
 	if (*words)
 		line = words;
 	else if (port_key_list_has_unusable((enum port_key_list)list))
-		line = "The game cannot use a part of this list in settings.txt. A change here takes that part out.";
+		line = "Part of this list in settings.txt is not usable, and a change here removes it.";
 	else if (list == PORT_KEYS_PLAY)
-		line = "Click a key to change it. The names are for the game's usual button layout.";
+		line = "Click a key to change it.";
 	else if (*port_key_list(PORT_KEYS_MENU))
-		line = "Click a key to change it. These keys are for menus alone.";
+		line = "Click a key to change it for the menus.";
 	else
-		line = "Click a key to change it. Until you do, what you change on the Keys page counts here too.";
+		line = "Click a key to change it; until then the Keys page counts here too.";
 	show_text(keys_line, line);
 }
 
@@ -590,6 +597,8 @@ static void page_scroll(struct page *page, int to)
 	to = to < 0 ? 0 : to;
 	if (to != page->at)
 		ScrollWindowEx(page->window, 0, page->at - to, NULL, NULL, NULL, NULL, SW_SCROLLCHILDREN | SW_INVALIDATE | SW_ERASE);
+	if (to != page->at)
+		RedrawWindow(page->window, NULL, NULL, REDRAW_ALL);
 	page->at = to;
 	scroll.most = page->height - 1;
 	scroll.page = (unsigned)box.bottom;
@@ -611,6 +620,8 @@ static void page_arrange(struct page *page)
 	for (i = page->first; i < page->first + page->count; i++)
 	{
 		const struct field *field = &fields[i];
+		if (field->elsewhere)
+			continue;
 		if (field->setting->control == PORT_CONTROL_KEYS)
 		{
 			y = port_key_page_arrange(list_of_keys(field), y, edge, width) + scaled(12);
@@ -651,7 +662,9 @@ static void page_arrange(struct page *page)
 	}
 	page->height = y + page->at;
 	page_scroll(page, page->at);
-	InvalidateRect(page->window, NULL, ERASE_BACKGROUND);
+	/* The controls too: one that moved or changed its width keeps its old pixels, and draws its text over them. With
+	   WS_CLIPCHILDREN, InvalidateRect leaves them out. */
+	RedrawWindow(page->window, NULL, NULL, REDRAW_ALL);
 }
 
 static void page_choose(size_t chosen)
@@ -876,7 +889,7 @@ static void pages_make(void)
 static void card_typed(struct field *field)
 {
 	struct page *page = &pages[field->page];
-	char *value = field_value(field), help[256];
+	char *value = field_value(field);
 	void *list = field->control;
 	const int had_focus = GetFocus() == list;
 	field->list = 0;
@@ -889,8 +902,7 @@ static void card_typed(struct field *field)
 	if (had_focus)
 		SetFocus(field->control);
 	DestroyWindow(list);
-	snprintf(help, sizeof(help), "%s Type part of its name, such as Radeon.", field->setting->help);
-	show_text(field->help, help);
+	show_text(field->help, "Type part of its name, such as Radeon.");
 	page_arrange(page);
 }
 
@@ -956,7 +968,7 @@ static void window_arrange(void)
 	put(play_button, right - 2 * button - 2 * edge - play_width, bottom, play_width, row);
 	put(save_button, right - 2 * button - edge, bottom, button, row);
 	put(close_button, right - button, bottom, button, row);
-	InvalidateRect(file_line, NULL, ERASE_BACKGROUND);
+	RedrawWindow(main_window, NULL, NULL, REDRAW_ALL);
 }
 
 /* Ask about unsaved changes and save on Yes. Return 1 to close, or 0 to stay on Cancel or a failed save. */
@@ -978,6 +990,91 @@ static void leave_for(int (*start)(void), const char *else_words)
 		DestroyWindow(main_window);
 	else
 		say(else_words, MB_ICONERROR);
+}
+
+/* ---- the first screen's way to the values (settings_launcher.h) ---- */
+
+static struct field *field_named(const char *name)
+{
+	size_t i;
+	for (i = 0; i < field_count; i++)
+		if (strcmp(fields[i].setting->name, name) == 0)
+			return &fields[i];
+	return NULL;
+}
+
+int port_launcher_has(const char *name)
+{
+	return field_named(name) != NULL;
+}
+
+char *port_launcher_value(const char *name)
+{
+	const struct field *field = field_named(name);
+	char *value;
+	if (!field)
+		return copied("");
+	value = field_value(field);
+	if (*value)
+		return value;
+	free(value);
+	return copied(field->setting->usual);
+}
+
+void port_launcher_put(const char *name, const char *value)
+{
+	struct field *field = field_named(name);
+	if (field)
+		field_show(field, value);
+}
+
+int port_launcher_save(void)
+{
+	return save();
+}
+
+void port_launcher_reread(void)
+{
+	file_show("");
+	port_launcher_refresh();
+}
+
+void port_launcher_advanced(int keys)
+{
+	const struct field *field = field_named("HALO2_PORT_WINDOW_MAP");
+	if (keys && field)
+		page_choose(field->page);
+	ShowWindow(main_window, SW_SHOWNORMAL);
+	ShowWindow(launcher, SW_HIDE);
+	file_show("");
+	SetFocus(page_list);
+}
+
+void port_launcher_play(void)
+{
+	if (!save())
+		return;
+	if (port_play_start())
+		DestroyWindow(main_window);
+	else
+		say("The game could not be started. Double-click halo2-port.exe in the game's folder.", MB_ICONERROR);
+}
+
+void port_launcher_quit(void)
+{
+	DestroyWindow(main_window);
+}
+
+/* Back from this window to the first screen. What the player would not save goes, so that no later save writes it. */
+static void launcher_return(void)
+{
+	size_t i;
+	key_wait_end();
+	for (i = 0; i < field_count; i++)
+		if (field_changed(&fields[i]))
+			field_show(&fields[i], fields[i].file_value);
+	port_launcher_show();
+	ShowWindow(main_window, SW_HIDE);
 }
 
 static intptr_t __stdcall main_procedure(void *window, unsigned message, uintptr_t wparam, intptr_t lparam)
@@ -1031,7 +1128,12 @@ static intptr_t __stdcall main_procedure(void *window, unsigned message, uintptr
 		return DefWindowProcW(window, message, wparam, lparam);
 	case WM_CLOSE:
 		if (may_close())
-			DestroyWindow(window);
+		{
+			if (launcher)
+				launcher_return();
+			else
+				DestroyWindow(window);
+		}
 		return 0;
 	case WM_DESTROY:
 		port_cards_stop();
@@ -1093,9 +1195,10 @@ int main(int argc, char **argv)
 	static const struct control_classes standard = {sizeof(standard), ICC_STANDARD_CLASSES};
 	struct window_message message;
 	char version[PORT_BUILD_NAME_SIZE + sizeof("Version: ")];
-	int e;
+	int e, alone;
 	if (argc == 2 && strcmp(argv[1], PORT_CARDS_OPTION) == 0)
 		port_cards_write(); /* The copy exits here without opening a window. */
+	alone = argc == 2 && strcmp(argv[1], "--all") == 0;
 	instance = GetModuleHandleW(NULL);
 	table = port_settings_pages(&page_count);
 	if (!table || !class_make(L"Halo2PortSettings", main_procedure, COLOR_BTNFACE) ||
@@ -1130,7 +1233,7 @@ int main(int argc, char **argv)
 	if (port_play_there())
 		play_button = make(L"BUTTON", "Start the game", WS_TABSTOP, 0, main_window, ID_PLAY);
 	save_button = make(L"BUTTON", "&Save", WS_TABSTOP | BS_DEFPUSHBUTTON, 0, main_window, ID_SAVE);
-	close_button = make(L"BUTTON", "Close", WS_TABSTOP, 0, main_window, ID_CLOSE);
+	close_button = make(L"BUTTON", alone ? "Close" : "Back", WS_TABSTOP, 0, main_window, ID_CLOSE);
 	e = file_show("");
 	if (e)
 	{
@@ -1143,17 +1246,38 @@ int main(int argc, char **argv)
 	}
 	window_arrange();
 	ShowWindow(pages[0].window, SW_SHOW);
-	ShowWindow(main_window, SW_SHOWNORMAL);
-	SetFocus(page_list);
+	if (!alone)
+		launcher = port_launcher_make(instance);
+	/* What the first screen has, the pages leave out. */
+	for (e = 0; launcher && e < (int)field_count; e++)
+		if (port_launcher_shows(fields[e].setting->name))
+		{
+			fields[e].elsewhere = 1;
+			ShowWindow(fields[e].control, SW_HIDE);
+			if (fields[e].label)
+				ShowWindow(fields[e].label, SW_HIDE);
+			if (fields[e].help)
+				ShowWindow(fields[e].help, SW_HIDE);
+		}
+	if (launcher)
+		port_launcher_show();
+	else
+	{
+		ShowWindow(main_window, SW_SHOWNORMAL);
+		SetFocus(page_list);
+	}
 	port_cards_ask();
 	SetTimer(main_window, CARDS_TIMER, CARDS_TIMER_MS, NULL);
 	while (GetMessageW(&message, NULL, 0, 0) > 0)
-		if (!key_taken(&message) && !port_key_page_message(&message) && !wheel_taken(&message) &&
-			!IsDialogMessageW(main_window, &message))
-		{
-			TranslateMessage(&message);
-			DispatchMessageW(&message);
-		}
+	{
+		/* Keys and the wheel go to the window that shows. */
+		if (launcher && IsWindowVisible(launcher) ? IsDialogMessageW(launcher, &message) :
+			key_taken(&message) || port_key_page_message(&message) || wheel_taken(&message) ||
+			IsDialogMessageW(main_window, &message))
+			continue;
+		TranslateMessage(&message);
+		DispatchMessageW(&message);
+	}
 	return 0;
 }
 

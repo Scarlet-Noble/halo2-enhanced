@@ -851,6 +851,8 @@ Want to be on this list? See [How to help](#how-to-help).
   which come from the publicly released Halo 2 Vista Editing Kit. We verify
   each layout against the retail Xbox code and write our own declarations;
   none of their code or text is copied.
+- [Fortune090/Halo-2-Classic](https://github.com/Fortune090/Halo-2-Classic) (GPL-3.0): the idea of a small first screen
+  for the Windows settings program came from its launcher.
 
 This project is not affiliated with, endorsed by or sponsored by Microsoft,
 Bungie, 343 Industries or Activision. Halo, Halo 2 and Xbox are trademarks of

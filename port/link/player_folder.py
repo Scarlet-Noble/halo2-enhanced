@@ -102,6 +102,7 @@ WINDOWS_START, WINDOWS_REPORT, WINDOWS_UPDATE = "play.cmd", "make-report.cmd", "
 WINDOWS_SETTINGS_CAPACITY = 1024
 LAUNCHER = ROOT / "recomplauncher.json"    # the folder as RecompLauncher installs it (port/window/docs/demo.md)
 WINDOWS_CHECK, BY_HAND = "check-pc.exe", "by-hand.txt"
+CHIEF_TOOL = ROOT / "port" / "tools" / "chief_models.py"    # the player makes HALO2_PORT_CHIEF's packs with it
 WINDOWS_SETTINGS_WINDOW = "halo2-settings.exe"
 # Allow only libraries that come with the system's C library package.
 LINUX_LIBRARIES = {"libc.so.6", "libm.so.6"}
@@ -481,6 +482,7 @@ def windows_files(programs, listed, commit, command, films=None, build=None, scr
     files = {WINDOWS_START: (play, False), WINDOWS_UPDATE: (windows_update(), False)}
     files.update(encode_player_texts(dict(words, MUSIC=music), programs, commit, command, build, "\r\n"))
     files[BY_HAND] = (listed, False)
+    files[CHIEF_TOOL.name] = (CHIEF_TOOL.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"), False)
     if report is not None:
         files[WINDOWS_REPORT] = (report, False)
     files[LAUNCHER.name] = (LAUNCHER.read_bytes(), False)
@@ -509,6 +511,7 @@ def linux_files(program, settings, commit, command, build=None, start=None):
     files["play.sh"] = (start.encode("utf-8"), True)
     for name, runs in (("check-pc.sh", True), ("make-report.sh", True), (BY_HAND, False)):
         files[name] = ((ROOT / "port" / "runtime" / "linux" / name).read_bytes(), runs)
+    files[CHIEF_TOOL.name] = (CHIEF_TOOL.read_bytes(), False)
     files[LINUX_PROGRAM] = (program, True)
     return files
 

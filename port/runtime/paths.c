@@ -15,7 +15,8 @@
      Windows itself names where the variable is missing, and the one the
      program is in where Windows names none. On either system, if the
      program's folder cannot be found, the current folder takes its place;
-   - drive X: is <root>/x (the letter in lower case), or the folder
+   - drive X: is <root>/x (the letter in lower case; m:, the port's own,
+     is <root>/models), or the folder
      $HALO2_PORT_DRIVE_X names (upper-case letter), so the game's disc
      (d:) can stay where it is. If d: is a disc image, the path within it
      follows the image name, as in "/games/disc.iso/maps/x.map".
@@ -207,7 +208,11 @@ int port_drive_folder(char letter, char *folder, size_t size)
 	else
 	{
 		length = (int)strlen(folder);
-		length += snprintf(folder + length, size - (size_t)length, "/%c", letter);
+		/* (m: is the port's own, for the packs of port/tools/chief_models.py) */
+		if (letter == 'm')
+			length += snprintf(folder + length, size - (size_t)length, "/models");
+		else
+			length += snprintf(folder + length, size - (size_t)length, "/%c", letter);
 	}
 	if (length < 0 || (size_t)length >= size)
 		return -1;

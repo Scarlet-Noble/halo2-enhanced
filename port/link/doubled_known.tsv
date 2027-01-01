@@ -26,3 +26,9 @@
 ?game_loop_frame_update@@YIXM@Z	port	moves effects, sounds, cloth and wind on by a picture's time: the port's (port/graphics/frame_rate_effects.cpp) does the same, and with HALO2_PORT_FRAME_RATE=60 moves cloth, chains and wind with the world's steps alone
 ?render_draw_and_present_frame@@YIXXZ	port	draws a picture of the game and shows it: the port's (port/graphics/held_frames.cpp) does the same, and with HALO2_PORT_QUICK_CUTS draws the pictures the game does not show after a cut without a wait between them
 ?campaign_pause_screen_create@@YGPAVc_ui_screen@@PAUs_screen_parameters@@@Z	port	the campaign's pause menu: the port's (port/graphics/field_of_view_row.cpp) does the same, and with HALO2_PORT_FIELD_OF_VIEW it has one more row
+?cutscene_draw_overlay@@YIXXZ	port	draws a cutscene's letterbox bars, titles and subtitle: the port's (port/graphics/wide_hud_titles.cpp) does the same, and on the wide picture keeps the letters' proportions
+?hud_draw_for_current_player@@YIXXZ	port	draws the player's HUD: the port's (port/graphics/wide_hud.cpp) does the same, and on the wide picture keeps its proportions
+?hud_marker_draw@@YGXPAUs_hud_marker@@@Z	port	draws a marker over something in the world: the port's (port/graphics/wide_hud_markers.cpp) does the same, and on the wide picture keeps its proportions
+?new_hud_get_anchor_position@@YIXJPAUpoint2f@@@Z	port	the point a HUD widget is placed from: the port's (port/graphics/wide_hud_anchors.cpp) gives the game's, and on the wide picture notes it
+?new_hud_render_current_view@@YIXXZ	port	draws the view's HUD widgets: the port's (port/graphics/wide_hud_frame.cpp) does the same, and on the wide picture keeps their proportions
+?window_manager_render@@YIXJJPAVc_render_window@@@Z	port	draws the menus: the port's (port/graphics/wide_hud.cpp) does the same, and on the wide picture keeps their proportions

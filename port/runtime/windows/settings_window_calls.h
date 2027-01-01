@@ -177,6 +177,10 @@ CALL(int) DrawTextW(void *context, const wide *text, int length, struct box *box
 CALL(int) FillRect(void *context, const struct box *box, void *brush);
 CALL(short) GetKeyState(int key);
 CALL(int) TrackMouseEvent(struct mouse_leaves *leaves);
+CALL(int) EnableWindow(void *window, int enable);
+CALL(int) IsWindowEnabled(void *window);
+CALL(int) GetSystemMetrics(int what);
+CALL(int) AdjustWindowRectEx(struct box *box, unsigned long style, int menu, unsigned long more_style);
 /* gdi32.dll */
 CALL(void *) CreateCompatibleDC(void *context);
 CALL(void *) CreateCompatibleBitmap(void *context, int width, int height);

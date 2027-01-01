@@ -1,6 +1,7 @@
 /* Changes to the loaded map's tags, made in memory once a map's tags have arrived: longer draw distances
-   (HALO2_PORT_DRAW_DISTANCE), and lights for gunfire, plasma in flight and Cairo's turning lamps (HALO2_PORT_MUZZLE_LIGHT).
-   The map files are not changed, and without the two settings nothing is, but for the bolts' lights' tags.
+   (HALO2_PORT_DRAW_DISTANCE), lights for gunfire, plasma in flight and Cairo's turning lamps (HALO2_PORT_MUZZLE_LIGHT),
+   and a battle rifle of single shots (HALO2_PORT_RIFLE). The map files are not changed, and without the three settings
+   nothing is, but for the bolts' lights' tags.
 
    This file uses the game's build flags. */
 
@@ -17,11 +18,18 @@
 #include "files.h"
 #include "async.h"
 #include "async_file_tasks.h"
+#include "game_loop.h"
+#include "map_types.h"
+#include "chief_models.h"
+#include "bitmap_sequences.h"
 
 /* The host's text does not reach the game, so it has numbers only */
 extern "C" int __cdecl port_muzzle_light_wanted(void);
 extern "C" int __cdecl port_draw_distance_wanted(void);
+extern "C" int __cdecl port_rifle_wanted(void);
 extern "C" void __cdecl port_tag_note(char const *what, char const *name);
+/* (src/base/async_file_tasks.cpp) */
+long __stdcall async_read_task_step(s_async_task *task);
 
 namespace
 {
@@ -100,15 +108,15 @@ enum
 #define k_level_lamp_name "\\the level's own lamp"
 s_bolt_light const g_bolt_lights[] =
 {
-	{ "\\plasma_rifle_bolt", 0.54f, { 0.25f, 0.62f, 1.0f } },
-	{ "\\plasma_pistol_bolt", 0.48f, { 0.25f, 1.0f, 0.35f } },
-	{ "\\brute_plasma_rifle_bolt", 0.54f, { 1.0f, 0.32f, 0.26f } },
-	{ "\\plasma_cannon_bolt", 0.78f, { 0.25f, 0.85f, 1.0f } },
-	{ "\\ghost_bolt", 0.60f, { 0.42f, 0.62f, 1.0f } },
-	{ "\\banshee_bolt", 0.60f, { 0.42f, 0.62f, 1.0f } },
-	{ "\\wraith_minigun_bolt", 0.60f, { 0.42f, 0.62f, 1.0f } },
-	{ "\\plasma_turret_bolt", 0.72f, { 1.0f, 0.4f, 0.88f } },
-	{ "\\phantom_turret", 0.72f, { 1.0f, 0.4f, 0.88f } },
+	{ "\\plasma_rifle_bolt", 0.9f, { 0.25f, 0.62f, 1.0f } },
+	{ "\\plasma_pistol_bolt", 0.8f, { 0.25f, 1.0f, 0.35f } },
+	{ "\\brute_plasma_rifle_bolt", 0.9f, { 1.0f, 0.32f, 0.26f } },
+	{ "\\plasma_cannon_bolt", 1.3f, { 0.25f, 0.85f, 1.0f } },
+	{ "\\ghost_bolt", 1.0f, { 0.42f, 0.62f, 1.0f } },
+	{ "\\banshee_bolt", 1.0f, { 0.42f, 0.62f, 1.0f } },
+	{ "\\wraith_minigun_bolt", 1.0f, { 0.42f, 0.62f, 1.0f } },
+	{ "\\plasma_turret_bolt", 1.2f, { 1.0f, 0.4f, 0.88f } },
+	{ "\\phantom_turret", 1.2f, { 1.0f, 0.4f, 0.88f } },
 	{ "\\flak_bolt", 1.3f, { 0.4f, 0.98f, 0.5f } },
 	{ "\\flak_projectile", 1.5f, { 0.4f, 0.98f, 0.5f } },           /* the fuel rod */
 	{ "\\scarab_main_gun_beam", 4.0f, { 0.45f, 1.0f, 0.6f } },     /* (no further: all the level near it casts) */
@@ -567,6 +575,195 @@ void draw_distance_apply()
 	}
 	port_tag_note("objects are seen from further away in", g_far_map);
 }
+
+/* HALO2_PORT_RIFLE=single: the battle rifle of a campaign fires one shot for each pull, as the one shown in 2003 did: 4.5
+   a second at most, 12 to a magazine, 144 in all of which a new rifle has 72, and each bullet does 15. Its trigger takes
+   one shot a pull as it is, so the player and the marines work it as before. The counter on the gun, made for 36, is not
+   drawn: its two materials lose their shader, and the game draws no part without one. Each of these is a word of a tag,
+   put in place or back as the game in play asks. A saved game holds none of them. All or none: a map whose rifle is not
+   the retail one is left alone. The HUD's meter is an image of 36 pips; the rifle of single shots gets 12 in its place
+   as the image is read from the map (rifle_meter_redraw). */
+struct s_rifle_word
+{
+	dword *place;
+	dword retail, single;
+};
+enum { k_rifle_most_words = 20 };
+s_rifle_word g_rifle_words[k_rifle_most_words];
+long g_rifle_word_count;          /* 0: this map has none to change */
+char g_rifle_map[32];
+
+/* the meter: 98 by 16 pixels of 4 bytes, rows of 448 */
+enum { k_meter_width = 98, k_meter_height = 16, k_meter_pitch = 448, k_meter_size = k_meter_pitch * k_meter_height };
+dword g_rifle_meter;              /* where the map keeps its pixels; 0: not found */
+
+/* One row of 12 over the two rows of 18: the first pip's shape, spread over the whole width as the game spreads the
+   pistol's 12. A pixel is blue, green, red, alpha: green is the pip's shape, alpha its empty body, and blue the share of
+   the magazine above which it is lit, half a round under, as in the game's. The pips on the left empty first. */
+void rifle_meter_redraw(byte *pixels)
+{
+	enum { k_pips = 12, k_pip_width = 3, k_pip_height = 7 };
+	byte pip[k_pip_height][k_pip_width * 4];
+	for (long y = 0; y < k_pip_height; y++)
+		memcpy(pip[y], pixels + y * k_meter_pitch, sizeof(pip[y]));
+	memset(pixels, 0, k_meter_size);
+	for (long i = 0; i < k_pips; i++)
+	{
+		long const left = (i * (k_meter_width - k_pip_width) + (k_pips - 1) / 2) / (k_pips - 1);
+		for (long y = 0; y < k_pip_height; y++)
+		{
+			byte *row = pixels + y * k_meter_pitch + 4 * left;
+			memcpy(row, pip[y], sizeof(pip[y]));
+			for (long x = 0; x < k_pip_width; x++)
+				row[4 * x] = row[4 * x + 3] ? (byte)(255 * (2 * (k_pips - i) - 1) / (2 * k_pips)) : 0;
+		}
+	}
+}
+
+/* the game's read, and the meter redrawn before anything learns that it has ended */
+long __stdcall rifle_meter_read_step(s_async_task *task)
+{
+	long const finished = async_read_task_step(task);
+	if (finished == _async_callback_complete && task->read_position.bytes_read == k_meter_size)
+		rifle_meter_redraw((byte *)task->read_position.buffer);
+	return finished;
+}
+
+dword real_word(real value)
+{
+	dword word;
+	memcpy(&word, &value, sizeof(word));
+	return word;
+}
+
+bool rifle_word_add(void *place, dword retail, dword single)
+{
+	if (g_rifle_word_count >= k_rifle_most_words || *(dword *)place != retail)
+		return false;
+	s_rifle_word *word = &g_rifle_words[g_rifle_word_count++];
+	word->place = (dword *)place;
+	word->retail = retail;
+	word->single = single;
+	return true;
+}
+
+/* finds the words in the loaded map, by the names of its tags */
+void rifle_words_find(long count)
+{
+#define k_rifle_folder "objects\\weapons\\rifle\\battle_rifle\\"
+	g_rifle_word_count = 0;
+	g_rifle_meter = 0;
+	dword size = 0;
+	char *names = tag_names_read(&size);
+	if (!names)
+		return;
+	byte *weapon = NULL, *damage = NULL, *models[2] = { NULL, NULL }, *meter = NULL;
+	long shaders[2] = { NONE, NONE };
+	char const *name = names;
+	for (long i = 0; i < count && name < names + size; i++, name += strlen(name) + 1)
+	{
+		if (!strcmp(name, k_rifle_folder "battle_rifle"))
+		{
+			if (tag_bytes(i, 'weap'))
+				weapon = tag_bytes(i, 'weap');
+			if (tag_bytes(i, 'mode'))
+				models[0] = tag_bytes(i, 'mode');
+		}
+		else if (!strcmp(name, k_rifle_folder "fp_battle_rifle\\fp_battle_rifle") && tag_bytes(i, 'mode'))
+			models[1] = tag_bytes(i, 'mode');
+		else if (!strcmp(name, k_rifle_folder "damage_effects\\battle_rifle_bullet") && tag_bytes(i, 'jpt!'))
+			damage = tag_bytes(i, 'jpt!');
+		else if (!strcmp(name, k_rifle_folder "shaders\\tens") && tag_bytes(i, 'shad'))
+			shaders[0] = g_tag_instances[i].datum_index;
+		else if (!strcmp(name, k_rifle_folder "shaders\\ones") && tag_bytes(i, 'shad'))
+			shaders[1] = g_tag_instances[i].datum_index;
+		else if (!strcmp(name, "ui\\hud\\bitmaps\\new_hud\\meters\\battle_rifle_meter") && tag_bytes(i, 'bitm'))
+			meter = tag_bytes(i, 'bitm');
+	}
+#undef k_rifle_folder
+	if (!weapon)
+		return;
+
+	/* (the weapon's arrays of magazines and barrels, include/weapons/weapon_definition.h) */
+	bool good = damage && at<long>(weapon, 0x2c0) == 1 && at<long>(weapon, 0x2d0) == 1;
+	if (good)
+	{
+		byte *magazine = at<byte *>(weapon, 0x2c4), *barrel = at<byte *>(weapon, 0x2d4);
+		/* shots between two recoveries, 3 and 3 to 1 and 1 */
+		good = rifle_word_add(barrel + 0x1c, 0x00030003, 0x00010001) && good;
+		/* the recovery: the game spends two of its steps of 1/30 s around every one */
+		good = rifle_word_add(barrel + 0x20, real_word(0.26f), real_word(1.0f / 4.5f - 2.0f / 30.0f)) && good;
+		/* the least angle of spread: a quarter of a degree */
+		good = rifle_word_add(barrel + 0x70, real_word(0.0f), real_word(0.25f * 3.14159265f / 180.0f)) && good;
+		/* rounds of a new rifle; then loaded at most (beside pickup_check, which stays), in reserve, and by a reload */
+		good = rifle_word_add(magazine + 0x4, 108u << 16, 72u << 16) && good;
+		good = rifle_word_add(magazine + 0x8, 144u | 36u << 16, 144u | 12u << 16) && good;
+		good = rifle_word_add(magazine + 0xc, 108, 132) && good;
+		good = rifle_word_add(magazine + 0x14, 36, 12) && good;
+		/* what a bullet does: at least, and from and to */
+		for (long k = 0; k < 3; k++)
+			good = rifle_word_add(damage + 0x1c + 4 * k, real_word(6.0f), real_word(15.0f)) && good;
+		/* the counter's materials, of both models (32 bytes each, the shader's tag at +0xc) */
+		for (long m = 0; m < 2; m++)
+		{
+			if (!models[m])
+				continue;
+			long const materials = at<long>(models[m], 0x60);
+			byte *material = at<byte *>(models[m], 0x64);
+			for (long i = 0; i < materials; i++, material += 0x20)
+				for (long k = 0; k < 2; k++)
+					if (shaders[k] != NONE && at<long>(material, 0xc) == shaders[k])
+						good = rifle_word_add(material + 0xc, (dword)shaders[k], (dword)NONE) && good;
+		}
+	}
+	if (!good)
+	{
+		g_rifle_word_count = 0;
+		port_tag_note("the battle rifle is not the one of the game, so it stays as it is, in", g_rifle_map);
+	}
+	else if (meter && ((s_bitmap_tag *)meter)->bitmap_count == 1)
+	{
+		s_bitmap_element const *image = ((s_bitmap_tag *)meter)->bitmaps;
+		if (image->width == k_meter_width && image->height == k_meter_height &&
+			image->format == _bitmap_format_alpha_8_color_8 && (image->flags & k_bitmap_linear_flag) &&
+			image->level_sizes[0] == k_meter_size)
+			g_rifle_meter = (dword)image->data_locations[0];
+	}
+}
+
+/* Each time, for a game over a network may follow one on this machine alone with the same tags. True: the rifle is the
+   one of single shots now. */
+bool rifle_apply()
+{
+	static long wanted = NONE;
+	if (wanted == NONE)
+		wanted = port_rifle_wanted();
+	if (!wanted || !cache_file_globals.loaded || !g_tag_instances || !cache_file_globals.tags ||
+		cache_file_globals.header.type != _map_type_campaign || !g_current_game)
+		return false;
+	static dword done_tags;
+	static long done_count;
+	if (done_tags != (dword)(long)g_tag_instances[0].bytes || done_count != cache_file_globals.tags->instance_count ||
+		strncmp(g_rifle_map, cache_file_globals.header.name, sizeof(g_rifle_map)))
+	{
+		done_tags = (dword)(long)g_tag_instances[0].bytes;
+		done_count = cache_file_globals.tags->instance_count;
+		strncpy(g_rifle_map, cache_file_globals.header.name, sizeof(g_rifle_map));
+		rifle_words_find(done_count);
+	}
+	if (!g_rifle_word_count)
+		return false;
+	bool const single = g_current_game->game_mode != _game_mode_multiplayer && !game_simulation_uses_network();
+	/* (the first word tells what the tags hold: a map loaded again has the retail ones) */
+	s_rifle_word const &first = g_rifle_words[0];
+	if (*first.place != (single ? first.retail : first.single))
+		return single;
+	for (long i = 0; i < g_rifle_word_count; i++)
+		*g_rifle_words[i].place = single ? g_rifle_words[i].single : g_rifle_words[i].retail;
+	port_tag_note(single ? "the battle rifle fires single shots in" : "the battle rifle is the game's own again in",
+		g_rifle_map);
+	return single;
+}
 }
 
 extern "C" char const port_link_replaces_cache_file_queue_location_read = 1;
@@ -575,14 +772,20 @@ extern "C" char const port_link_replaces_cache_file_queue_location_read = 1;
 long cache_file_queue_location_read(dword location, long size, void *buffer, dword *bytes_read, bool *done,
 	long category, long priority)
 {
+	chief_models_apply();
 	bolt_lights_apply();
 	map_lights_apply();
 	draw_distance_apply();
+	bool const single_rifle = rifle_apply();
 
 	HANDLE file = g_cache_file_table.files[g_cache_file_table.current].handle;
+	dword offset = location & 0x3fffffff;
 	/* the top two bits name the file: none, or a map that this one draws on */
 	switch (location >> 30)
 	{
+	case 0:
+		chief_models_read(&file, &offset); /* (the pack's locations are beside the map's own) */
+		break;
 	case 1 + _map_dependency_main_menu:
 		file = g_cache_file_table.files[_cache_file_slot_main_menu].handle;
 		break;
@@ -597,5 +800,16 @@ long cache_file_queue_location_read(dword location, long size, void *buffer, dwo
 	s_file_handle handle;
 
 	handle.handle = file;
-	return async_read_queue_task(handle, buffer, size, location & 0x3fffffff, category, priority, bytes_read, done);
+	if (single_rifle && location == g_rifle_meter && size == k_meter_size)
+	{
+		s_async_task task;
+		memset(&task, 0, sizeof(task));
+		task.read_position.file = handle;
+		task.read_position.buffer = buffer;
+		task.read_position.size = size;
+		task.read_position.offset = offset;
+		task.read_position.bytes_read_out = bytes_read;
+		return async_task_submit(priority, &task, category, rifle_meter_read_step, done);
+	}
+	return async_read_queue_task(handle, buffer, size, offset, category, priority, bytes_read, done);
 }

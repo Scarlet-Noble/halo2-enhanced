@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "wide_hud.h"
 #include "graphics_draw_internal.h"
 #include "graphics_target.h"
 #include "graphics_frames.h"
@@ -117,9 +118,59 @@ void port_draw_begin(D3DPRIMITIVETYPE primitive)
 		port_draw_mode = PORT_DRAW_NORMAL;
 }
 
+/* HUD and menus on the wide picture (wide_hud.cpp): the game draws them for a 4:3 frame, which is shown a third
+   wider. A draw's corners, after the vertex program, move towards the pivot by a quarter. A draw over the whole
+   width of its view (a shade, a fade, a film, a letterbox bar) stays as it is, and so does a draw into a target
+   narrower than the view (the motion sensor's own picture). */
+static struct
+{
+	int mode;
+	float pivot, left, right;
+} port_wide;
+
+void port_wide_shape_set(int mode, float pivot, float left, float right)
+{
+	port_wide.mode = mode;
+	port_wide.pivot = pivot;
+	port_wide.left = left;
+	port_wide.right = right;
+}
+
+static void port_wide_narrow(void)
+{
+	struct port_level level;
+	float least = 0.0f, most = 0.0f, pivot = port_wide.pivot;
+	unsigned i;
+	if (!port_draw_count || !port_graphics.render_target ||
+		!port_container_level((struct D3DPixelContainer const *)port_graphics.render_target, 0, 0, &level) ||
+		(float)level.width < port_wide.right)
+		return;
+	for (i = 0; i < port_draw_count; i++)
+	{
+		float const x = port_draw_vertices[i].x;
+		if (!i || x < least)
+			least = x;
+		if (!i || x > most)
+			most = x;
+	}
+	if (least <= port_wide.left + 1.5f && most >= port_wide.right - 1.5f)
+		return;
+	if (port_wide.mode == PORT_WIDE_OWN)
+		pivot = 0.5f * (least + most);
+	for (i = 0; i < port_draw_count; i++)
+	{
+		float *x = &port_draw_vertices[i].x;
+		if (port_wide.mode == PORT_WIDE_MENU && (*x <= port_wide.left + 1.0f || *x >= port_wide.right - 1.0f))
+			continue;
+		*x = pivot + (*x - pivot) * 0.75f;
+	}
+}
+
 void port_draw_end(void)
 {
 	port_draw_held_run();
+	if (port_wide.mode != PORT_WIDE_OFF && port_graphics.in_begin && port_draw_mode == PORT_DRAW_NORMAL)
+		port_wide_narrow();
 	if (port_graphics.in_begin && port_draw_mode == PORT_DRAW_NORMAL)
 		port_target_draw(port_graphics.primitive, port_draw_vertices, port_draw_count, port_draw_room, NULL,
 			port_draw_count);
