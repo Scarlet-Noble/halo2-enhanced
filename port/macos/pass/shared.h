@@ -1,6 +1,6 @@
-/* port/macos/pass/shared.h: the variables the game and the port's C both reach by name. Both are pointed at one fixed
-   place in the window: link_game.py gives the image's name that address, host_bias.cpp puts it in the place of the
-   host's variable. One name a line, 4 KB each, from SHARED_AT on; there is room for 16. */
+/* port/macos/pass/shared.h: the variables the game and the port's C both reach by name.
+   link_game.py reads the SHARED lines as text. host_bias.cpp includes them in the same order, even for names
+   absent from a file, so both use the same slot for each variable. host/window.c reserves room for 16 slots of 4 KB. */
 #define SHARED_AT 0x1f000000u
 #define SHARED_ROOM 0x10000u
 SHARED("D3D__pDevice")

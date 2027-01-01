@@ -1,3 +1,3 @@
-/* port/macos/pass/guest_bias.h: where the window of the game's 4-byte addresses lies in a Mac process: at a multiple of
-   4 GB. port/macos/memory.s has the same number. */
+/* port/macos/pass/guest_bias.h gives the base of the game's 4 GB window. See reserve in host/window.c.
+   The low 32 bits are clear so OR leaves the game's address intact. port/macos/memory.s has the same number. */
 #define GUEST_BIAS 0x10000000000ULL

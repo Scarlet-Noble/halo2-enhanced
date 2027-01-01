@@ -1,8 +1,9 @@
 /* port/macos/guest/strings.c supplies the game's C string functions inside the game image.
    As for the game itself, the compiler pass in pass/guest_bias.cpp adds the base of the Mac's memory window
-   when these functions read or write memory. The rules come from port/compat/runtime/text.h.
-   Only ASCII letters have two cases. The first pair of different characters determines the order of two strings. */
+   when these functions read or write memory. Start at fold for the comparisons that ignore case.
+   Only ASCII letters have two cases. As in port/compat/runtime/text.h, counted comparisons stop at the limit. */
 typedef unsigned int size_t;
+/* Use two bytes for the game's wide characters because the Mac's wchar_t takes four. */
 typedef unsigned short wide;
 
 static int fold(int c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c; }
@@ -21,6 +22,7 @@ char *strcpy(char *to, const char *from)
         ;
     return to;
 }
+/* Both strncpy and port_wcsncpy pad short copies with zeros. A full copy has no room for one. */
 char *strncpy(char *to, const char *from, size_t n)
 {
     size_t i = 0;
@@ -46,9 +48,9 @@ int strncmp(const char *a, const char *b, size_t n)
 int _strnicmp(const char *a, const char *b, size_t n)
 {
     for (; n; ++a, ++b, --n) {
-        int x = fold((unsigned char)*a), y = fold((unsigned char)*b);
-        if (!x || x != y)
-            return x - y;
+        int left = fold((unsigned char)*a), right = fold((unsigned char)*b);
+        if (!left || left != right)
+            return left - right;
     }
     return 0;
 }
@@ -106,6 +108,7 @@ size_t wcslen(const wide *s)
         ++p;
     return p - s;
 }
+/* PORT_WIDE in port/compat/port_crt.h gives wcslen and the next two comparisons a port_ prefix on ELF. */
 size_t port_wcslen(const wide *s) { return wcslen(s); }
 int port_wcscmp(const wide *a, const wide *b)
 {
@@ -144,6 +147,7 @@ wide *port_wcsncpy(wide *to, const wide *from, size_t n)
         to[i] = 0;
     return to;
 }
+/* Here n limits the appended text. The final zero needs one more place. */
 wide *port_wcsncat(wide *to, const wide *from, size_t n)
 {
     wide *p = to + wcslen(to);

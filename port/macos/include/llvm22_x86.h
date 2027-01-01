@@ -1,5 +1,5 @@
-/* port/macos/include/llvm22_x86.h: a vector built-in that clang 22 no longer has and the port's clang 18 does. link_pc.sh
-   puts it in front of each file of port/link.py's x86 build on a Mac, which is only read for its lists. */
+/* port/macos/include/llvm22_x86.h supplies sqrtss when clang lacks it. Only the first float changes.
+   link_pc.sh includes this header in the x86 game compile command for the lists that link_game.py reads. */
 #ifndef PORT_MACOS_LLVM22_X86_H
 #define PORT_MACOS_LLVM22_X86_H
 #if !__has_builtin(__builtin_ia32_sqrtss)
