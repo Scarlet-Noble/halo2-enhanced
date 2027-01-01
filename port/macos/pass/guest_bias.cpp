@@ -1,12 +1,13 @@
 /* port/macos/pass/guest_bias.cpp: an LLVM pass that redirects the game's memory accesses and indirect calls into
  * the Mac's address window because the system keeps the low 4 GB closed.
- * The arm64-32 build (port/compat/not_x86/arm64.py) runs the pass after the optimizer. The game keeps
- * computing and storing addresses in 4 bytes. Only where memory is reached, a load, a store, an atomic or a call
- * through a pointer, is the window's base added: a 64-bit pointer of address space 272 with GUEST_BIAS set. The base is
- * a multiple of 4 GB, so an address of the window cut to 4 bytes is the game's address again, and code that finds its
- * data from its own place (adrp) needs no change.
+ * Start at run. When HALO2_PORT_ARM64_BIAS names the plugin, port/compat/not_x86/arm64.py runs it after optimization.
+ * The game keeps computing and storing addresses in 4 bytes. For loads, stores, atomic operations and calls through
+ * pointers the pass sets GUEST_BIAS in a 64-bit pointer (LLVM address space 272). The base is a multiple of 4 GB,
+ * so an address of the window cut to 4 bytes is the game's address again, and code that finds its data from its
+ * own place (adrp) needs no change.
  *
- * An access the pass does not know stops the build: left alone it would reach the closed low addresses. */
+ * The checks below stop the build at several ways to reach memory without an explicit load or store:
+ * left alone, such an access would reach the closed low addresses. */
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/IntrinsicInst.h"
@@ -25,10 +26,9 @@ struct GuestBiasPass : PassInfoMixin<GuestBiasPass> {
     }
 
     /* the address in the window that a pointer of the game's stands for */
-    static Value *move(IRBuilder<NoFolder> &b, Value *pointer) {
-        /* Use assembly to hide the result from LLVM's code generator. It assumes the upper half of a game
-           address is zero. An address from adrp or the stack can already contain the window's base.
-           If LLVM changes the OR to an addition on that assumption, it adds the base twice. */
+    static Value *window_pointer(IRBuilder<NoFolder> &b, Value *pointer) {
+        /* An address from adrp or the stack can already contain the window's base.
+           The 32-bit move clears the high half. Inline assembly keeps LLVM from replacing the OR with addition. */
         FunctionType *type = FunctionType::get(b.getInt64Ty(), {b.getInt32Ty()}, false);
         std::string text = "mov ${0:w}, ${1:w}\n\torr ${0:x}, ${0:x}, #" + std::to_string(GUEST_BIAS);
         Value *moved = b.CreateCall(type, InlineAsm::get(type, text, "=r,r", false),
@@ -36,33 +36,33 @@ struct GuestBiasPass : PassInfoMixin<GuestBiasPass> {
         return b.CreateIntToPtr(moved, b.getPtrTy(272));
     }
 
-    /* moves the address that an access reaches memory by */
-    static void operand(Instruction &at, unsigned index) {
+    /* Skip pointers outside the default address space so an address already translated stays intact. */
+    static void redirect_access(Instruction &at, unsigned index) {
         Value *pointer = at.getOperand(index);
         if (pointer->getType()->getPointerAddressSpace() != 0)
             return;
         IRBuilder<NoFolder> b(&at);
-        at.setOperand(index, move(b, pointer));
+        at.setOperand(index, window_pointer(b, pointer));
     }
 
     /* memcpy and its kin become calls of the image's own, which take the game's addresses (memory.s).
        The original instruction is erased. */
-    static void library(MemIntrinsic &at) {
+    static void call_memory_function(MemIntrinsic &at) {
         Module &m = *at.getModule();
         IRBuilder<NoFolder> b(&at);
         Type *pointer = b.getPtrTy(), *word = b.getInt32Ty();
         Value *size = b.CreateZExtOrTrunc(at.getLength(), word);
         const char *name = isa<MemSetInst>(at) ? "memset" : isa<MemMoveInst>(at) ? "memmove" : "memcpy";
-        Value *second = isa<MemSetInst>(at) ? b.CreateZExt(cast<MemSetInst>(at).getValue(), word)
-                                            : cast<MemTransferInst>(at).getRawSource();
-        FunctionCallee f = m.getOrInsertFunction(name, pointer, pointer, second->getType(), word);
-        b.CreateCall(f, {at.getRawDest(), second, size})->addFnAttr(Attribute::NoBuiltin);
+        /* memset takes a byte promoted to int where the copies take a source pointer. */
+        Value *source_or_byte = isa<MemSetInst>(at) ? b.CreateZExt(cast<MemSetInst>(at).getValue(), word)
+                                                    : cast<MemTransferInst>(at).getRawSource();
+        FunctionCallee f = m.getOrInsertFunction(name, pointer, pointer, source_or_byte->getType(), word);
+        b.CreateCall(f, {at.getRawDest(), source_or_byte, size})->addFnAttr(Attribute::NoBuiltin);
         at.eraseFromParent();
     }
 
-    /* an assembly statement with no instructions that names one place: it only stops the optimizer, which has
-       run by now */
-    static bool barrier(const CallBase &call) {
+    /* After optimization we can drop an empty assembly barrier whose arguments all name the same pointer. */
+    static bool is_barrier(const CallBase &call) {
         if (!cast<InlineAsm>(call.getCalledOperand())->getAsmString().empty() || !call.getType()->isVoidTy() ||
             call.arg_size() == 0)
             return false;
@@ -74,24 +74,28 @@ struct GuestBiasPass : PassInfoMixin<GuestBiasPass> {
 
     PreservedAnalyses run(Module &m, ModuleAnalysisManager &) {
         for (Function &f : m) {
+            /* The compiler can copy these arguments without an instruction the pass can redirect. */
             for (const Argument &a : f.args())
                 if (a.hasByValAttr() || a.hasInAllocaAttr())
                     report_fatal_error("guest-bias: a byval parameter is read behind the pass's back");
+            /* Advance before visiting an instruction because the pass can erase it. */
             for (BasicBlock &block : f)
                 for (Instruction &at : make_early_inc_range(block)) {
+                    /* Only the address used for access changes. A pointer stored as data must still fit in four bytes. */
                     if (isa<LoadInst>(at))
-                        operand(at, LoadInst::getPointerOperandIndex());
+                        redirect_access(at, LoadInst::getPointerOperandIndex());
                     else if (isa<StoreInst>(at))
-                        operand(at, StoreInst::getPointerOperandIndex());
+                        redirect_access(at, StoreInst::getPointerOperandIndex());
                     else if (isa<AtomicRMWInst>(at))
-                        operand(at, AtomicRMWInst::getPointerOperandIndex());
+                        redirect_access(at, AtomicRMWInst::getPointerOperandIndex());
                     else if (isa<AtomicCmpXchgInst>(at))
-                        operand(at, AtomicCmpXchgInst::getPointerOperandIndex());
+                        redirect_access(at, AtomicCmpXchgInst::getPointerOperandIndex());
                     else if (auto *mem = dyn_cast<MemIntrinsic>(&at))
-                        library(*mem);
+                        call_memory_function(*mem);
                     else if (auto *call = dyn_cast<CallBase>(&at)) {
+                        /* Assembly can use a pointer without telling LLVM how it reaches memory. */
                         if (call->isInlineAsm()) {
-                            if (barrier(*call)) {
+                            if (is_barrier(*call)) {
                                 at.eraseFromParent();
                                 continue;
                             }
@@ -103,6 +107,7 @@ struct GuestBiasPass : PassInfoMixin<GuestBiasPass> {
                         for (unsigned i = 0; i < call->arg_size(); ++i)
                             if (call->isByValArgument(i) || call->isInAllocaArgument(i))
                                 refuse(at, "a byval argument");
+                        /* An intrinsic can turn into a memory access after this pass has finished. */
                         if (auto *intrinsic = dyn_cast<IntrinsicInst>(call)) {
                             if (intrinsic->isAssumeLikeIntrinsic())
                                 continue;
@@ -118,10 +123,11 @@ struct GuestBiasPass : PassInfoMixin<GuestBiasPass> {
                         }
                         /* Keep LLVM's code generator from expanding memcmp into loads after this pass runs. */
                         call->addFnAttr(Attribute::NoBuiltin);
+                        /* The linker can resolve a direct call to a function or alias. */
                         Value *callee = call->getCalledOperand()->stripPointerCasts();
                         if (!isa<Function>(callee) && !isa<GlobalAlias>(callee)) {
                             IRBuilder<NoFolder> b(&at);
-                            call->setCalledOperand(move(b, call->getCalledOperand()));
+                            call->setCalledOperand(window_pointer(b, call->getCalledOperand()));
                         }
                     } else if (isa<VAArgInst>(at))
                         refuse(at, "va_arg");

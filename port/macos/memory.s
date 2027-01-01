@@ -1,7 +1,8 @@
-// port/macos/memory.s: the image's memcpy, memmove, memset and memcmp, and at the end its atexit and sqrtf.
-// For the first four, both addresses and the size are the game's, of 4 bytes;
-// each result is the first address as it came. 32 bytes at a time (each block is read whole before it is written, so
-// overlaps come out right: forwards when the destination is not inside the source, backwards when it is), then 8 and 1.
+// port/macos/memory.s: the image's memory functions, exit hooks and sqrtf. Start at memcpy, which shares memmove's code.
+// The game passes 4-byte addresses and sizes. Writing w2 clears the high half of x2.
+// The copies and memset return the original destination in x0, so only the working pointers get GUEST_BIAS.
+// They take 32 bytes at a time, then 8 and 1. Each copy reads a whole block before writing it, and runs backward when the
+// destination lies inside the source, so overlaps come out right.
 // Only registers a call may change are used.
     .text
     .p2align 2
@@ -24,6 +25,7 @@ memmove:
     stp     q0, q1, [x3], #32
     subs    x2, x2, #32
     b.hs    1b
+// Undo 32 and subtract 8 in one step to test for another whole block.
 2:  adds    x2, x2, #24                 // bytes left, less 8
     b.lo    4f
 3:  ldr     x5, [x4], #8
@@ -37,6 +39,7 @@ memmove:
     subs    x2, x2, #1
     b.ne    12b
     ret
+// The backward loads and stores subtract their size before using the address.
 5:  add     x3, x3, x2
     add     x4, x4, x2
     subs    x2, x2, #32
@@ -61,6 +64,7 @@ memmove:
 
     .globl memset
     .type memset, %function
+// Repeating the low byte fills both the 32-byte and 8-byte blocks with the same value.
 memset:
     mov     w2, w2
     orr     x3, x0, #0x10000000000
@@ -84,6 +88,7 @@ memset:
 
     .globl memcmp
     .type memcmp, %function
+// Compare eight bytes at a time, then single bytes. Return the first unequal byte pair's difference or zero.
 memcmp:
     mov     w2, w2
     orr     x3, x0, #0x10000000000
@@ -106,6 +111,7 @@ memcmp:
     subs    x2, x2, #1
     b.ne    3b
 4:  ret
+// Reverse the words so counting leading zeros in their XOR starts at the lowest address.
 5:  rev     x5, x5                      // the first differing byte of the eight
     rev     x6, x6
     eor     x7, x5, x6
@@ -118,7 +124,7 @@ memcmp:
     sub     w0, w5, w6
     ret
 
-// The game never runs exit-time functions (it ends by rebooting), so registering one only has to succeed.
+// The image's on_exit and atexit report success without saving a callback.
     .globl on_exit
     .globl atexit
     .type on_exit, %function
@@ -128,8 +134,7 @@ atexit:
     mov     w0, #0
     ret
 
-// float sqrtf(float): gives the square root of s0 in s0. clang calls it for (float)sqrt(x) of a float, and the image
-// has no math library.
+// float sqrtf(float) gives the square root of s0 in s0. The math list in build_host.py includes sqrt but omits sqrtf.
     .globl sqrtf
     .type sqrtf, %function
 sqrtf:
