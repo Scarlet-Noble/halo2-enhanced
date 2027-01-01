@@ -9,12 +9,16 @@ export PATH="$LLVM:$(brew --prefix lld@22)/bin:$PATH"
 out="$PWD/build/port/macos"
 mkdir -p "$out"
 
+# Clang loads the pass as a library and supplies its LLVM functions.
 clang++ $(llvm-config --cxxflags) -shared -fPIC -undefined dynamic_lookup port/macos/pass/guest_bias.cpp \
     -o "$out/guest_bias.dylib"
+# arm64-32 keeps the game's four-byte pointers on a 64-bit processor.
 HALO2_PORT_ARM64_BIAS="$out/guest_bias.dylib" python3 port/probe.py --compiler clang --target arm64-32 --objects \
     --tag macos-test --files port/macos/test/guest_test.cpp > "$out/probe.log"
+# The test loader reads ELF, so the assembly must use the same file format as the game objects.
 clang --target=aarch64-linux-gnu -c port/macos/memory.s -o "$out/memory.o"
 ld.lld -static -e guest_main --image-base=0x400000 -z max-page-size=0x4000 -z separate-loadable-segments \
     "$out/memory.o" build/port/macos-test/obj/*.o -o "$out/guest_test.elf"
+# Only the loader runs as a native Mac program. Its success mask is 0x3ff for all ten checks.
 /usr/bin/clang -O2 -Wall port/macos/test/loader.c -o "$out/guest_loader"
 "$out/guest_loader" "$out/guest_test.elf"
