@@ -1,5 +1,6 @@
 /* port/macos/sound/music_names.h: translates Linux's libavcodec names to
    Homebrew's for music_linux.c. build.py includes it with -include.
+   port_music_dlopen tries Homebrew first, then the bare library name. The loader uses host/compat.c.
    Names that do not start with libavcodec.so. pass through unchanged, including custom paths with other prefixes. */
 #include <dlfcn.h>
 #include <stdio.h>

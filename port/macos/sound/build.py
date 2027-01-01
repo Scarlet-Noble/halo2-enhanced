@@ -27,7 +27,7 @@ OUT = ROOT / "build" / "port" / "macos-sound"
 LLVM = Path("/opt/homebrew/opt/llvm@22/bin")
 FFMPEG = Path("/opt/homebrew/opt/ffmpeg")
 OUTPUT_RATE = 48000             # frames per second in outputs_test.c
-# Match the gap test's two 100 ms writes in the burst and six-channel tests.
+# Match the gap test's two 100 ms bursts, each split into smaller writes.
 BURST_FRAMES = 2 * 4800
 RESUME_WRITE_MS = 6000
 # Allow the optional callback from waits_game.cpp to remain undefined in builds without the game.
@@ -52,7 +52,7 @@ from test_queue import FOLLOW_CASES, follow_check  # noqa: E402
 from test_speakers import speaker_files_part, speakers_part  # noqa: E402
 from test_threads import voices_part  # noqa: E402
 
-# test.py's parts that run here. Clock edges, thread priorities and the rest ask for Linux or Windows.
+# The parts of test.py selected for the Mac device test.
 DEVICE_PARTS = (("device clock", clock_part), ("device order", order_part), ("order in a wave file", order_wave_part),
                 ("six speakers", speakers_part), ("speakers in wave files", speaker_files_part),
                 ("positions", positions_part), ("room sends", room_sends_part), ("gliding gains", moving_part),
@@ -72,6 +72,7 @@ def run(command, **kwargs):
 def silent_program(path, stand_in=None):
     """PATH, but only if it names neither audio framework and links no audio library.
     A program with the CoreAudio output in it must name the stand-in."""
+    # Check linked names for "Audio" and the file for framework paths. dlopen can bypass the link list.
     data = Path(path).read_bytes()
     linked = run(["otool", "-L", path])
     if b"AudioToolbox.framework" in data or b"CoreAudio.framework" in data or "Audio" in linked.split(":", 1)[1]:
@@ -198,11 +199,13 @@ def outputs():
                                         "outputs_test.c", "follow_test.c")] + [HERE / "host_faults_darwin.c"]):
         objects[source.stem] = out / (source.stem + ".o")
         compile_source(source, objects[source.stem], ["-DPORT_SOUND_LINUX_OUTPUTS"])
+    # follow_test.c includes host_output.c to substitute its own clock.
     driver, follow = out / "outputs_test", out / "follow_test"
-    run(BASE + ["-o", driver] + [o for n, o in objects.items() if n != "follow_test"])
+    run(BASE + ["-o", driver] + [obj for n, obj in objects.items() if n != "follow_test"])
     run(BASE + ["-o", follow, objects["follow_test"], objects["clock_follow"], objects["host_faults_darwin"]])
     silent_program(driver)
     silent_program(follow)
+    # A player's output settings could send the test to a wave file instead of the stand-in.
     clean = {k: v for k, v in os.environ.items() if not k.startswith(("HALO2_PORT_SOUND", "SOUND_STAND"))}
     failed = 0
     for kind in ("alsa", "pulse"):
@@ -322,8 +325,10 @@ def coreaudio():
             HALO2_PORT_SOUND_CHANNELS="6", CA_STAND_IN_NEED_LAYOUT="1")
     attempt("a 5.1 default device is asked and gets six", ["six", str(BURST_FRAMES)], check_auto_channels,
             CA_STAND_IN_SPEAKERS="6", HALO2_PORT_SOUND_CHANNELS="auto")
+    # Only the first queue stalls, so a successful reopen lets the recording continue.
     attempt("the device stops answering after 0.5 s: reopened, plays on",
             ["steps", "open", f"write:{RESUME_WRITE_MS}", "close"], check_resumed, CA_STAND_IN_DIE_AFTER="50")
+    # The speaker query and the first open each ask for the default device.
     attempt("no device at the start, one a second later", ["steps", "open", "write:3000", "close"],
             check_late_device, CA_STAND_IN_ABSENT="2")
     attempt("no library: said once, silence", ["burst", "480"], check_silence,
@@ -360,7 +365,7 @@ def device():
                 print("    ", line[:700])
 
 
-# Compare individual samples across both channels of the two-second tone.
+# Compare both channels up to the shorter length. The sample count and positive peak must exceed their limits.
 MIN_SAMPLES = 160_000
 MAX_SAMPLE_ERROR = 1
 MIN_PEAK = 1000
@@ -370,6 +375,7 @@ def music():
     """Homebrew FFmpeg through music_linux.c: the record layouts, then a WMAv2 tone made here and decoded."""
     out = OUT / "music"
     out.mkdir(parents=True, exist_ok=True)
+    # music_linux.c declares the fields it reads without including FFmpeg's headers.
     layout = out / "layout.c"
     layout.write_text(r'''#include <stddef.h>
 #include <libavcodec/avcodec.h>
@@ -391,17 +397,18 @@ _Static_assert(format_s16 == AV_SAMPLE_FMT_S16 && format_float == AV_SAMPLE_FMT_
 ''')
     run(HOST + ["-Wno-unused-function", "-Wno-pedantic", "-I" + str(FFMPEG / "include"), "-fsyntax-only", layout])
     print("music: music_linux.c's records match the installed FFmpeg headers (offsetof)")
+    # Use one encoded tone for the reference and both paths through the port.
     wma = out / "tone.wma"
     ffmpeg = [FFMPEG / "bin" / "ffmpeg", "-v", "error", "-y"]
     run(ffmpeg + ["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=2", "-ac", "2",
                   "-c:a", "wmav2", "-b:a", "128k", wma])
-    # As music_linux.c: ask the decoder for every frame, and leave the first one out below.
+    # Request every frame. Trim one from the reference. music_linux.c skips two if the first is silent.
     run(ffmpeg + ["-flags2", "+skip_manual", "-i", wma, "-f", "s16le", "-c:a", "pcm_s16le", out / "reference.pcm"])
     run(ffmpeg + ["-i", wma, "-map", "0", "-c", "copy", "-f", "data", out / "blocks.bin"])
 
     # Compare both paths with FFmpeg's PCM. Decoding extracted blocks needs no stored game pointer.
     # Reading the whole WMA file exercises the container reader with host-width pointers.
-    lead_in_bytes = 2048 * 2 * 2        # one frame of stereo pairs with 16 bits each
+    lead_in_bytes = 2048 * 2 * 2        # one WMA frame of 2,048 pairs of 16-bit samples
     reference = (out / "reference.pcm").read_bytes()[lead_in_bytes:]
     for title, extra, mode in (("shipping build, decoder only", [], "blocks"),
                                ("TEST-ONLY host-width build, container and decoder", HOSTWIDTH, "file")):
@@ -421,11 +428,11 @@ _Static_assert(format_s16 == AV_SAMPLE_FMT_S16 && format_float == AV_SAMPLE_FMT_
             continue
         got = pcm.read_bytes()
         count = min(len(got), len(reference)) // 2
-        a, b = struct.unpack(f"<{count}h", got[:2 * count]), struct.unpack(f"<{count}h", reference[:2 * count])
-        worst = max(abs(x - y) for x, y in zip(a, b))
-        good = count > MIN_SAMPLES and worst <= MAX_SAMPLE_ERROR and max(a) > MIN_PEAK
+        decoded, expected = struct.unpack(f"<{count}h", got[:2 * count]), struct.unpack(f"<{count}h", reference[:2 * count])
+        worst = max(abs(x - y) for x, y in zip(decoded, expected))
+        good = count > MIN_SAMPLES and worst <= MAX_SAMPLE_ERROR and max(decoded) > MIN_PEAK
         print(f"  {'PASS' if good else 'FAIL'} {title}: {len(got)} bytes (ffmpeg's: {len(reference)}), "
-              f"largest difference {worst}, peak {max(a)}; {p.stdout.strip()} {p.stderr.strip()}")
+              f"largest difference {worst}, peak {max(decoded)}; {p.stdout.strip()} {p.stderr.strip()}")
 
 
 def main():

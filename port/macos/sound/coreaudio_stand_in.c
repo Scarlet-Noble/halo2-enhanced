@@ -1,12 +1,12 @@
 /* port/macos/sound/coreaudio_stand_in.c: a stand-in for the AudioToolbox and
-   CoreAudio calls that coreaudio.c makes, for build.py. A thread plays the
-   queued buffers at the pace of a device, by the clock; nothing is heard. It
-   says when it is paused, which coreaudio.c does when the device ran dry.
+   CoreAudio calls that coreaudio.c makes, for build.py and the silent loader.
+   Start at player. It times each buffer as if it played, then calls done.
+   AudioQueuePause reports how many buffers have played.
      CA_STAND_IN_RECORD=FILE  what was played is added to that file
-     CA_STAND_IN_DIE_AFTER=N  the first queue returns no buffer after N
+     CA_STAND_IN_DIE_AFTER=N  the first queue stalls after N buffers (0 disables the stall)
      CA_STAND_IN_ABSENT=N     no default device for the first N questions
      CA_STAND_IN_SPEAKERS=6   the default device is a 5.1 one
-     CA_STAND_IN_NEED_LAYOUT  a six-channel queue must have its layout set */
+     CA_STAND_IN_NEED_LAYOUT  reject six-channel writes without the MPEG 5.1 A layout */
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudio.h>
 #include <pthread.h>
@@ -46,26 +46,29 @@ static void *player(void *argument)
             pthread_mutex_lock(&q->lock);
             continue;
         }
-        AudioQueueBufferRef b = q->queued[q->first];
+        /* The writer can add buffers while this one waits for its deadline. */
+        AudioQueueBufferRef buffer = q->queued[q->first];
         pthread_mutex_unlock(&q->lock);
         uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        if (due + reset_after_ns < now) /* Start from now for the first buffer or when the deadline is over 20 ms late. */
+        if (due + reset_after_ns < now) /* Avoid catching up in a burst after a delay of more than 20 ms. */
             due = now;
-        due += 1000000000ull * (b->mAudioDataByteSize / q->form.mBytesPerFrame) / (unsigned)q->form.mSampleRate;
+        due += 1000000000ull * (buffer->mAudioDataByteSize / q->form.mBytesPerFrame) / (unsigned)q->form.mSampleRate;
         if (due > now)
             usleep((due - now) / 1000);
+        /* Record before returning the buffer because the writer can reuse it at once. */
         const char *path = getenv("CA_STAND_IN_RECORD");
         FILE *record = path ? fopen(path, "ab") : NULL;
         if (record) {
-            fwrite(b->mAudioData, 1, b->mAudioDataByteSize, record);
+            fwrite(buffer->mAudioData, 1, buffer->mAudioDataByteSize, record);
             fclose(record);
         }
+        /* Remove the buffer from the queue before the callback wakes the writer. */
         pthread_mutex_lock(&q->lock);
         q->first = (q->first + 1) % most;
         --q->count;
         ++q->played;
         pthread_mutex_unlock(&q->lock);
-        q->done(q->context, q, b);
+        q->done(q->context, q, buffer);
         pthread_mutex_lock(&q->lock);
     }
     pthread_mutex_unlock(&q->lock);
@@ -96,13 +99,13 @@ OSStatus AudioQueueAllocateBuffer(AudioQueueRef q, UInt32 bytes, AudioQueueBuffe
     return 0;
 }
 
-OSStatus AudioQueueEnqueueBuffer(AudioQueueRef q, AudioQueueBufferRef b, UInt32 n,
-                                 const AudioStreamPacketDescription *d)
+OSStatus AudioQueueEnqueueBuffer(AudioQueueRef q, AudioQueueBufferRef buffer, UInt32 packet_count,
+                                 const AudioStreamPacketDescription *packets)
 {
     if (getenv("CA_STAND_IN_NEED_LAYOUT") && q->form.mChannelsPerFrame == 6 && !q->layout)
         return -1;
     pthread_mutex_lock(&q->lock);
-    q->queued[(q->first + q->count++) % most] = b;
+    q->queued[(q->first + q->count++) % most] = buffer;
     pthread_mutex_unlock(&q->lock);
     return 0;
 }
@@ -136,6 +139,7 @@ OSStatus AudioQueueDispose(AudioQueueRef q, Boolean now)
     pthread_mutex_lock(&q->lock);
     q->closing = 1;
     pthread_mutex_unlock(&q->lock);
+    /* The player may still be using a buffer outside the lock. */
     pthread_join(q->thread, NULL);
     for (unsigned i = 0; i < q->buffers; ++i) {
         free(q->made[i]->mAudioData);
@@ -153,6 +157,7 @@ OSStatus AudioObjectGetPropertyDataSize(AudioObjectID object, const AudioObjectP
     return 0;
 }
 
+/* Leave the latency queries unanswered so only queued buffers count toward the delay. */
 OSStatus AudioObjectGetPropertyData(AudioObjectID object, const AudioObjectPropertyAddress *address,
                                     UInt32 qualifier_size, const void *qualifier, UInt32 *size, void *out)
 {

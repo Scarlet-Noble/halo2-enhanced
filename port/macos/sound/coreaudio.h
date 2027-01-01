@@ -1,4 +1,5 @@
-/* port/macos/sound/coreaudio.h: the macOS output's calls, as host_output.h has the other outputs'. */
+/* port/macos/sound/coreaudio.h declares the Mac entry in output.c's table.
+   Start at open_wanted there for speaker selection and host_output.h for the writer's calls. */
 #ifndef PORT_MACOS_SOUND_COREAUDIO_H
 #define PORT_MACOS_SOUND_COREAUDIO_H
 #include "../../sound/host_output.h"
