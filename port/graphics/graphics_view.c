@@ -110,17 +110,6 @@ int __cdecl port_rifle_wanted(void)
 	return value && !strcmp(value, "single");
 }
 
-/* The earlier Master Chiefs (chief_models.cpp): HALO2_PORT_CHIEF names one, whose pack, made by
-   port/tools/chief_models.py, is on the drive m:. Writes the pack's path and tells whether one is wanted. */
-int __cdecl port_chief_pack_path(char *to, int size)
-{
-	char const *chief = getenv("HALO2_PORT_CHIEF");
-	if (!chief || (strcmp(chief, "2003") && strcmp(chief, "markv")))
-		return 0;
-	snprintf(to, (size_t)size, "m:\\chief%s.h2lm", chief);
-	return 1;
-}
-
 void __cdecl port_tag_note(char const *what, char const *name)
 {
 	fprintf(stderr, "tags: %s %s\n", what, name);

@@ -20,7 +20,6 @@
 #include "async_file_tasks.h"
 #include "game_loop.h"
 #include "map_types.h"
-#include "chief_models.h"
 #include "bitmap_sequences.h"
 
 /* The host's text does not reach the game, so it has numbers only */
@@ -772,7 +771,6 @@ extern "C" char const port_link_replaces_cache_file_queue_location_read = 1;
 long cache_file_queue_location_read(dword location, long size, void *buffer, dword *bytes_read, bool *done,
 	long category, long priority)
 {
-	chief_models_apply();
 	bolt_lights_apply();
 	map_lights_apply();
 	draw_distance_apply();
@@ -784,7 +782,6 @@ long cache_file_queue_location_read(dword location, long size, void *buffer, dwo
 	switch (location >> 30)
 	{
 	case 0:
-		chief_models_read(&file, &offset); /* (the pack's locations are beside the map's own) */
 		break;
 	case 1 + _map_dependency_main_menu:
 		file = g_cache_file_table.files[_cache_file_slot_main_menu].handle;

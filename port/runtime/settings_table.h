@@ -154,8 +154,6 @@ ROW("lean round corners with D-pad left and right (the arrow keys) while standin
 SETTING("HALO2_PORT_LEAN", "0|1", "0")
 ROW("`single`: the battle rifle fires one shot for each pull, hits harder, holds 12 and has no counter on the gun. Campaign only. `burst`: the Xbox's rifle")
 SETTING("HALO2_PORT_RIFLE", "burst|single", "burst")
-ROW("the Master Chief of an earlier copy of the game in place of the finished one, body and arms in first person: `markv` the Mark V of the 2003 build, `2003` the Mark VI of the E3 demo; multiplayer keeps the finished one, but for the body's shape with `2003`. The port has nothing of those copies: `chief_models.py`, which comes with the game, makes the packs on your computer, out of your own copies of the E3 demo, the 2003 build and the game. Without its pack, and with `retail`, the finished one")
-SETTING("HALO2_PORT_CHIEF", "retail|markv|2003", "retail")
 ROW("the picture drawn larger: the lines the window gets, or how many times the console's lines are drawn, 2 to 6. Shaded in the lighter way (unset: the console's 480)")
 SETTING("HALO2_PORT_PICTURE", "1080|1440|2160", "")
 SETTING("HALO2_PORT_PICTURE_SCALE", "2..6", "")

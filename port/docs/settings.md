@@ -73,7 +73,6 @@ put your value after the `=` and start the game again.
 | `HALO2_PORT_SHADOW_THREADS` | processor threads used for stencil shadows. Leave empty to choose automatically |  |
 | `HALO2_PORT_LEAN` | lean round corners with D-pad left and right (the arrow keys) while standing. Campaign only | `0` |
 | `HALO2_PORT_RIFLE` | `single`: the battle rifle fires one shot for each pull, hits harder, holds 12 and has no counter on the gun. Campaign only. `burst`: the Xbox's rifle | `burst` |
-| `HALO2_PORT_CHIEF` | the Master Chief of an earlier copy of the game in place of the finished one, body and arms in first person: `markv` the Mark V of the 2003 build, `2003` the Mark VI of the E3 demo; multiplayer keeps the finished one, but for the body's shape with `2003`. The port has nothing of those copies: `chief_models.py`, which comes with the game, makes the packs on your computer, out of your own copies of the E3 demo, the 2003 build and the game. Without its pack, and with `retail`, the finished one | `retail` |
 | `HALO2_PORT_PICTURE`, `HALO2_PORT_PICTURE_SCALE` | the picture drawn larger: the lines the window gets, or how many times the console's lines are drawn, 2 to 6. Shaded in the lighter way (unset: the console's 480) |  |
 | **The sound device and the headset (`sound/`, `online/`)** | | |
 | `HALO2_PORT_SOUND_OUTPUT` | Use `off` for silence. The start files use `auto`. Choose `pulse` or `alsa` on Linux or `windows` on Windows to select a device interface. |  |
