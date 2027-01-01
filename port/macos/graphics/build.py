@@ -33,6 +33,7 @@ OUT = ROOT / "build" / "port" / "macos-gfx"
 LLVM = "/opt/homebrew/opt/llvm@22/bin/"
 SDK = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
 TARGET = ["--target=arm64-apple-macos14", "-isysroot", SDK]
+# The plain build skips the compiler pass. Both builds use mac_compat.h and the test runtime.
 CC = [LLVM + "clang"] + TARGET + [
     "-std=c99", "-O1", "-g", "-ffp-contract=off", "-Iport/compat/not_x86", "-Iport/platform",
     "-include", "port/compat/not_x86/x86_names.h", "-include", str(HERE / "mac_compat.h"),
@@ -56,27 +57,29 @@ def compile_all(jobs):
     """Compile the sources in parallel and return a map from source names to object paths.
     Each job gives the command, source and object path. A failed compile gives None for that source.
     Each log goes beside its object."""
-    def one(job):
+    def compile_source(job):
         cmd, src, obj = job
-        p = run(cmd + ["-c", str(src), "-o", str(obj)])
-        obj.with_suffix(".log").write_text(p.stderr)
-        return str(src), obj if p.returncode == 0 else None
+        result = run(cmd + ["-c", str(src), "-o", str(obj)])
+        obj.with_suffix(".log").write_text(result.stderr)
+        return str(src), obj if result.returncode == 0 else None
     with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
-        return dict(pool.map(one, jobs))
+        return dict(pool.map(compile_source, jobs))
 
 
 def error_excerpt(obj):
     """Return up to six compiler or linker errors with repository-relative paths."""
     text = obj.with_suffix(".log").read_text()
-    lines = [l for l in text.splitlines() if "error:" in l or "Undefined" in l or '", referenced' in l]
-    return "\n      ".join(l.replace(str(ROOT) + "/", "") for l in lines[:6])
+    # A linker error can take several of the six lines.
+    lines = [line for line in text.splitlines() if "error:" in line or "Undefined" in line or '", referenced' in line]
+    return "\n      ".join(line.replace(str(ROOT) + "/", "") for line in lines[:6])
 
 
 def environment():
+    # Drop inherited HALO2_PORT_ settings before applying the test settings.
     env = {k: v for k, v in os.environ.items() if not k.startswith("HALO2_PORT_")}
     env.update(HALO2_PORT_SHAPES="0", HALO2_PORT_DRIVER_CODE="0",
                SHAPES_TEST_FILE=str(OUT / "out" / "shapes-host.bin"), CODE_TEST_FOLDER=str(OUT / "out" / "code-host"))
-    # nothing may reach the screen or the speakers
+    # Ask SDL 2 and SDL 3 for dummy video and audio drivers.
     env.update(SDL_VIDEODRIVER="dummy", SDL_VIDEO_DRIVER="dummy", SDL_AUDIODRIVER="dummy", SDL_AUDIO_DRIVER="dummy")
     return env
 
@@ -84,22 +87,26 @@ def environment():
 def run_test(say, name, exe, words=(), **more):
     """one program, alone; its output under out/"""
     try:
-        p = run([str(exe)] + list(words), timeout=240, env=dict(environment(), **more))
-        text, status = p.stdout + p.stderr, p.returncode
+        result = run([str(exe)] + list(words), timeout=240, env=dict(environment(), **more))
+        text, status = result.stdout + result.stderr, result.returncode
     except subprocess.TimeoutExpired as e:  # (run() has killed it)
+        # A timeout can leave only partial output, and stdout may be None.
         text, status = str(e.stdout), "timeout"
     (OUT / "out" / (name + ".out")).write_text(text)
+    # Require a done line even on a zero exit so an early exit can fail the test.
     lines = text.splitlines()
-    passed = sum(l.startswith("PASS ") for l in lines)
-    failed = [l for l in lines if l.startswith("FAIL ")]
-    done = any(l.startswith("done ") for l in lines)
+    passed = sum(line.startswith("PASS ") for line in lines)
+    failed = [line for line in lines if line.startswith("FAIL ")]
+    done = any(line.startswith("done ") for line in lines)
     verdict = "OK  " if status == 0 and done and not failed else "FAIL"
     say.append("%s %s: exit %s, %d PASS, %d FAIL%s" % (verdict, name, status, passed, len(failed),
                                                     "" if done else ", not finished"))
+    # Keep the comparison counts and a few clues to a failure in the summary.
     if "check" in name:
-        say.extend("      " + l[:220] for l in lines if l.startswith("frames checked "))
+        say.extend("      " + line[:220] for line in lines if line.startswith("frames checked "))
     if verdict == "FAIL":
-        say.extend("      " + l[:220] for l in (failed[:3] + [l for l in lines if "graphics:" in l][:3] or lines[-3:]))
+        say.extend("      " + line[:220] for line in
+                   (failed[:3] + [line for line in lines if "graphics:" in line][:3] or lines[-3:]))
 
 
 def device_sources():
@@ -119,6 +126,7 @@ def build_device(say, where, cc, base):
     """the device and window as one archive; None when a file does not compile"""
     (where / "obj").mkdir(parents=True, exist_ok=True)
     jobs = [(cc, s, where / "obj" / (s.stem + ".o")) for s in device_sources()]
+    # runtime_mac.c applies the base itself when it maps video memory.
     plain = [c for c in cc if not c.startswith("-fpass-plugin")]
     jobs.append((plain + ["-DPORT_MACOS_BASE=%s" % base], HERE / "runtime_mac.c", where / "obj" / "runtime_mac.o"))
     built = compile_all(jobs)
@@ -135,7 +143,8 @@ def build_device(say, where, cc, base):
 
 def defined(path):
     out = run([LLVM + "llvm-nm", "-g", "--defined-only", "-P", str(path)]).stdout
-    return [w[0] for w in (l.split() for l in out.splitlines()) if len(w) > 1 and w[1] in "TDSBC"]
+    return [fields[0] for fields in (line.split() for line in out.splitlines())
+            if len(fields) > 1 and fields[1] in "TDSBC"]
 
 
 def build_tests(say, where, tests, library, link_more=()):
@@ -144,17 +153,18 @@ def build_tests(say, where, tests, library, link_more=()):
     (where / "test").mkdir(parents=True, exist_ok=True)
     jobs = [(cc, src, where / "test" / (src.stem + ".o")) for cc, src in tests]
     built = compile_all(jobs)
+    # Link in source order so parallel compiles cannot reorder the summary.
     programs = []
     for (_, src, obj) in jobs:
         if not built[str(src)]:
             say.append("NOT COMPILED %s\n      %s" % (src, error_excerpt(obj)))
             continue
         exe = where / "test" / src.stem
-        # (every object of the device: -force_load, as test.py links them all)
-        p = run([LLVM + "clang++"] + TARGET + [str(obj), "-Wl,-force_load," + str(library)] + list(link_more) +
-                ["-o", str(exe)])
-        if p.returncode:
-            obj.with_suffix(".log").write_text(p.stderr)
+        # -force_load brings in the whole archive, including startup code the test never calls by name.
+        result = run([LLVM + "clang++"] + TARGET + [str(obj), "-Wl,-force_load," + str(library)] + list(link_more) +
+                     ["-o", str(exe)])
+        if result.returncode:
+            obj.with_suffix(".log").write_text(result.stderr)
             say.append("NOT LINKED %s\n      %s" % (src, error_excerpt(obj)))
             continue
         programs.append((src, exe))
@@ -167,9 +177,9 @@ def write_game_program():
     text = (ROOT / "port" / "graphics" / "test.py").read_text()
     file, name = re.search(r'^GAME_PROGRAM = \("([^"]+)", "(\w+)"\)', text, re.M).groups()
     source = (ROOT / source_tree.path_of(file)).read_text(errors="replace")
-    m = re.search(r"\b%s\[(\d+)\]\s*=\s*\{([^}]*)\}" % name, source)
-    words = re.findall(r"0x[0-9a-fA-F]+", m.group(2))
-    (OUT / "game_program.h").write_text("static DWORD const game_program[%s] = {\n%s\n};\n" % (m.group(1), ", ".join(words)))
+    array = re.search(r"\b%s\[(\d+)\]\s*=\s*\{([^}]*)\}" % name, source)
+    words = re.findall(r"0x[0-9a-fA-F]+", array.group(2))
+    (OUT / "game_program.h").write_text("static DWORD const game_program[%s] = {\n%s\n};\n" % (array.group(1), ", ".join(words)))
 
 
 TABLE = "struct { long stream, offset, format;"
@@ -197,6 +207,7 @@ def settings_of(name, mode, where):
     elif name == "frames_test":
         env = {"HALO2_PORT_RASTER_THREADS": "4"}
     if name == "faults_test":
+        # Each part runs on its own. The comparison uses the Vulkan list too.
         text = (ROOT / "port" / "graphics" / "test.py").read_text()
         block = re.search(r"^FAULTS_PARTS = (\{.*?\})", text, re.M | re.S).group(1)
         parts = re.findall(r'"(\w+)"', re.search(r'"%s": \[(.*?)\]' % ("headless" if mode == "software" else "vulkan"),
@@ -207,19 +218,21 @@ def settings_of(name, mode, where):
 
 def prepare_headers(where):
     """Copy platform headers for native pointers and return the test include folders in trial order."""
+    # Bypass the ARM64 branch so PORT_ADDRESS keeps a native pointer in shared records.
     (where / "platform").mkdir(parents=True, exist_ok=True)
     for header in (ROOT / "port" / "platform").glob("*.h"):
         text = header.read_text()
         if header.name == "game_address.h":
             text = text.replace("#if defined(__aarch64__)", "#if 0 /* port/macos/graphics/build.py: native pointers */")
         (where / "platform" / header.name).write_text(text)
-    # Some tests declare library calls with 32-bit sizes. Supply only the declarations each test lacks.
+    # Some tests declare library calls with 32-bit sizes. Try four headers to avoid conflicting declarations.
     base = ('#pragma once\nextern "C" void *memcpy(void *to, const void *from, __SIZE_TYPE__ size);\n'
             'extern "C" void free(void *block);\n')
     memcmp = 'extern "C" int memcmp(const void *a, const void *b, __SIZE_TYPE__ size);\n'
     memset = 'extern "C" void *memset(void *to, int byte, __SIZE_TYPE__ size);\n'
     variants = (("base", ""), ("with_memcmp", memcmp), ("with_both", memcmp + memset), ("with_memset", memset))
     folders = []
+    # Each folder also hides the system stdlib.h so its declarations cannot conflict with test.h.
     for name, declarations in variants:
         folder = where / name
         folder.mkdir(exist_ok=True)
@@ -234,10 +247,10 @@ def build_pass(say, where):
     source = ROOT / "port/macos/pass"
     plugin = where / "host_bias.dylib"
     flags = run([LLVM + "llvm-config", "--cxxflags"]).stdout.split()
-    p = run([LLVM + "clang++"] + flags + ["-shared", "-fPIC", "-undefined", "dynamic_lookup",
-                                          str(source / "host_bias.cpp"), "-o", str(plugin)])
-    if p.returncode:
-        say.append("the pass did not build: " + p.stderr[-1000:])
+    result = run([LLVM + "clang++"] + flags + ["-shared", "-fPIC", "-undefined", "dynamic_lookup",
+                                               str(source / "host_bias.cpp"), "-o", str(plugin)])
+    if result.returncode:
+        say.append("the pass did not build: " + result.stderr[-1000:])
         return
     base = re.search(r"GUEST_BIAS (0x[0-9a-fA-F]+ULL)", (source / "guest_bias.h").read_text()).group(1)
     return "-fpass-plugin=" + str(plugin), base
@@ -245,9 +258,10 @@ def build_pass(say, where):
 
 def write_aliases(where, library):
     """Give the device's exported functions the names the Mac linker expects from the tests."""
-    # the device's names are the game's as they are; Mach-O's C and C++ names have an underscore more
+    # Add the Mac C prefix to matching function and data names that lack it.
     device = defined(library)
     aliases = ["%s _%s" % (n, n) for n in device if re.match(r"(Direct3D|D3D|XG)\w*$", n)]
+    # C++ encodes scopes and types differently. Pair each Mac name with the game's spelling.
     cxx_names = {"__ZN3D3D18MakeRequestedSpaceEjj": "?MakeRequestedSpace@D3D@@YAPCKKK@Z",
                  "__ZN3D3D7CDevice17m_PushSegmentSizeE": "?m_PushSegmentSize@CDevice@D3D@@2KA",
                  "__ZN3D3D8SetFenceEj": "?SetFence@D3D@@YAKK@Z",
@@ -255,6 +269,7 @@ def write_aliases(where, library):
                  "__ZN3D3D7CDevice14LazySetStateVBEj": "?LazySetStateVB@CDevice@D3D@@QAAXK@Z",
                  "__ZN3D3D8PixelJar24FindSurfaceWithinTextureEP17D3DPixelContainerjjPPhPjS5_S5_S5_":
                      "?FindSurfaceWithinTexture@PixelJar@D3D@@YAXPAUD3DPixelContainer@@KIPAPAEPAK222@Z"}
+    # Write the device name first and its alias second, as the Mac linker expects.
     aliases += ["%s %s" % (old, new) for new, old in cxx_names.items() if old in device]
     (where / "aliases.txt").write_text("\n".join(aliases) + "\n")
     return ["-Wl,-alias_list," + str(where / "aliases.txt")]
@@ -264,16 +279,17 @@ def build_translated_tests(say, where, headers, plugin, library, link_more):
     """Try headers in order for each test and report only the first success or the last failure."""
     programs = []
     flags = [c for c in CXX if c != "-Iport/platform"]
+    # Only the last trial for each source contributes diagnostics to the summary.
     for source in game_test_sources():
         src = narrowed(source, where)
         for folder in headers:
             cxx = flags + ["-I" + str(folder), "-I" + str(where / "platform"), "-I" + str(OUT), plugin]
             trial = []
-            got = build_tests(trial, where, [(cxx, src)], library, link_more)
-            if got:
+            linked = build_tests(trial, where, [(cxx, src)], library, link_more)
+            if linked:
                 break
         say.extend(trial)
-        programs += got
+        programs += linked
     say.append("lp64+bias: %d game-style test programs built" % len(programs))
     return programs
 
@@ -292,12 +308,14 @@ def run_test_mode(say, where, program, mode, suffix="", **extra):
 
 def run_translated_tests(say, where, programs):
     """Run the software and Vulkan tests, then repeat four comparisons with fast math disabled."""
+    # Only linked tests reach these loops. CHECKED adds a comparison for each Vulkan part.
     for program in programs:
         run_test_mode(say, where, program, "software")
         run_test_mode(say, where, program, "vulkan")
         if program[0].stem in CHECKED:
             run_test_mode(say, where, program, "vulkan-check")
 
+    # Request another comparison without fast math for each of the four that linked.
     say.append("== vulkan-check again with MVK_CONFIG_FAST_MATH_ENABLED=0")
     for program in programs:
         if program[0].stem in ("pixel_test", "merge_test", "water_test", "draw_test"):
@@ -306,16 +324,19 @@ def run_translated_tests(say, where, programs):
 
 def translated(say):
     """Build and run the game-style graphics tests with native pointers and translated game addresses."""
+    # Keep the native pointer headers and objects apart from the plain build.
     where = OUT / "bias"
     headers = prepare_headers(where)
     built = build_pass(say, where)
     if built is None:
         return
     plugin, base = built
+    # The device and the tests must agree on pointer sizes and where game addresses lead.
     cc = [c if c != "-Iport/platform" else "-I" + str(where / "platform") for c in CC] + [plugin]
     library = build_device(say, where, cc, base)
     if library is None:
         return
+    # Supply game_program.h for tests such as draw_test.cpp and aliases for the linker.
     write_game_program()
     link_more = write_aliases(where, library)
     programs = build_translated_tests(say, where, headers, plugin, library, link_more)
@@ -323,29 +344,35 @@ def translated(say):
 
 
 def main():
+    # Start with a clean output folder to keep stale results out of the summary.
     shutil.rmtree(OUT, ignore_errors=True)
     (OUT / "out").mkdir(parents=True)
+    # Stop if the plain device fails to compile. Later test failures go in the summary.
     say = ["== plain build"]
     library = build_device(say, OUT, CC, "0ull")
     if library is None:
         return finish(say, 1)
-    # build and run the host C tests, then build the game-style C++ tests (with the game's own 4-byte layout)
+    # Run the host C tests that link.
     tests = [(CC, pathlib.Path("port/graphics/host") / (n + "_test.c")) for n in HOST_TESTS]
     for src, exe in build_tests(say, OUT, tests, library):
         run_test(say, src.stem, exe)
+    # Only try to build the C++ tests here. PORT_ADDRESS fields hold four bytes,
+    # but PORT_LOAD still applies the Mac base to addresses from 0x10000 up.
     say.append("== plain build, game-style tests")
-    cxx = game_test_sources()
-    got = build_tests(say, OUT, [(CXX, s) for s in cxx], library)
-    say.append("%d of %d build" % (len(got), len(cxx)))
+    sources = game_test_sources()
+    linked = build_tests(say, OUT, [(CXX, s) for s in sources], library)
+    say.append("%d of %d build" % (len(linked), len(sources)))
+    # The probe opens MoltenVK directly. Save its stdout even if it reports no device.
     say.append("== Vulkan probe (out/vk_probe.txt)")
     probe = OUT / "vk_probe"
-    p = run([LLVM + "clang"] + TARGET + ["-I/opt/homebrew/include", str(HERE / "vk_probe.c"), "-o", str(probe)])
-    if p.returncode == 0:
-        p = run([str(probe), "/opt/homebrew/lib/libMoltenVK.dylib"], timeout=60)
-        (OUT / "out" / "vk_probe.txt").write_text(p.stdout)
-        say.append(p.stdout.rstrip())
+    result = run([LLVM + "clang"] + TARGET + ["-I/opt/homebrew/include", str(HERE / "vk_probe.c"), "-o", str(probe)])
+    if result.returncode == 0:
+        result = run([str(probe), "/opt/homebrew/lib/libMoltenVK.dylib"], timeout=60)
+        (OUT / "out" / "vk_probe.txt").write_text(result.stdout)
+        say.append(result.stdout.rstrip())
     else:
-        say.append(p.stderr[-1000:])
+        say.append(result.stderr[-1000:])
+    # Rebuild for access to game memory above the low 4 GB reserved by macOS.
     say.append("== lp64+bias build")
     translated(say)
     return finish(say, 0)

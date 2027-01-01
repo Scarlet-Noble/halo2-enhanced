@@ -1,6 +1,7 @@
 /* Runtime calls for the macOS graphics and window tests.
    The plain build cannot map video memory at 0x83145000 because macOS arm64
-   reserves the low 4 GB. The lp64+bias build moves both views above that range. */
+   reserves the low 4 GB. Start at port_host_map_twin to see where the
+   lp64+bias build requests the two views of the same bytes. */
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -19,8 +20,8 @@
 #endif
 
 /* Aligns a video memory view to the Mac's pages and applies the build's base address.
-   The video addresses are 4 KB aligned on a host with 16 KB pages, so the mapping starts
-   at the page boundary below and grows by the leading bytes to cover the whole view. */
+   On 16 KB pages both video addresses fall 4 KB into a page. Include those first
+   4 KB so the mapping reaches the end of the view. */
 static void *port_mac_view(void *address, size_t *length)
 {
 	uintptr_t const page = (uintptr_t)getpagesize(), at = (uintptr_t)address;
@@ -32,22 +33,23 @@ static void *port_mac_view(void *address, size_t *length)
    at the requested page boundaries. Otherwise remove any views we mapped and return
    PORT_HOST_TWIN_TAKEN. Return -1 if we cannot create or size the shared block.
 
-   The runtime interface in host_memory.h lets the caller request one view with a NULL
-   second address. This test implementation still tries two mappings. With NULL,
-   port_mac_view requests the second mapping at PORT_MACOS_BASE. */
+   graphics_memory.c retries with NULL for the second address to get one view.
+   This test implementation still requests a second mapping at PORT_MACOS_BASE. */
 int PORT_HOST_CALL port_host_map_twin(void *first, void *second, size_t length)
 {
 	char name[32];
 	size_t first_length = length, second_length = length;
-	void *want_a = port_mac_view(first, &first_length);
-	void *want_b = port_mac_view(second, &second_length);
-	void *a, *b;
+	void *first_page = port_mac_view(first, &first_length);
+	void *second_page = port_mac_view(second, &second_length);
+	void *first_view, *second_view;
 	int file;
+	/* Both views start at offset zero in the same shared memory object. */
 	snprintf(name, sizeof(name), "/halo2-twin-%d", (int)getpid());
 	shm_unlink(name);
 	file = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
 	if (file < 0)
 		return -1;
+	/* The open descriptor keeps the block alive after its name is gone. */
 	shm_unlink(name);
 	if (ftruncate(file, (off_t)first_length) != 0)
 	{
@@ -56,15 +58,16 @@ int PORT_HOST_CALL port_host_map_twin(void *first, void *second, size_t length)
 	}
 
 	/* MAP_FIXED could overwrite an existing mapping. Check the returned addresses instead. */
-	a = mmap(want_a, first_length, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
-	b = mmap(want_b, second_length, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
+	first_view = mmap(first_page, first_length, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
+	second_view = mmap(second_page, second_length, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
 	close(file);
-	if (a == want_a && b == want_b)
+	if (first_view == first_page && second_view == second_page)
 		return 0;
-	if (a != MAP_FAILED)
-		munmap(a, first_length);
-	if (b != MAP_FAILED)
-		munmap(b, second_length);
+	/* Undo even a successful first mapping if the second missed its address. */
+	if (first_view != MAP_FAILED)
+		munmap(first_view, first_length);
+	if (second_view != MAP_FAILED)
+		munmap(second_view, second_length);
 	return PORT_HOST_TWIN_TAKEN;
 }
 
@@ -74,11 +77,13 @@ void PORT_HOST_CALL port_host_physical_protect_call(port_host_physical_protected
 	(void)call;
 }
 
+/* This stub reports that it installed no alternate stack for crash reports. */
 int PORT_HOST_CALL port_host_fault_stack(void)
 {
 	return 0;
 }
 
+/* A window close request leaves the test running so it can report its result. */
 void PORT_HOST_CALL port_host_interrupt(void)
 {
 }
@@ -131,7 +136,8 @@ int PORT_HOST_CALL port_gamepad_lend(int port, unsigned short buttons, const uns
 int PORT_HOST_CALL port_gamepad_script_port(void) { return -1; }
 void PORT_HOST_CALL port_host_player_no_window(const char *why) { fprintf(stderr, "no window: %s\n", why); }
 
-/* Copies the tests' root folder from HALO2_PORT_ROOT alone. Returns 0 if it is set and fits in the buffer. */
+/* Copies the tests' root folder from HALO2_PORT_ROOT alone. Returns 0 if it is set and fits in the buffer.
+   An empty value fits in one byte, so port_own_file then builds a path starting with '/'. */
 int port_root_folder(char *folder, size_t size)
 {
 	const char *value = getenv("HALO2_PORT_ROOT");

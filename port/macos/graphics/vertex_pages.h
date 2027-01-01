@@ -1,5 +1,5 @@
 /* port/macos/graphics/vertex_pages.h: the pages for the ARM64 vertex programs on a Mac. Included by
-   port/graphics/graphics_program_code.c, which has port/runtime/host_memory.h's calls elsewhere. */
+   port/graphics/graphics_program_code.c. Start at port_row_kept_make there for the calls around each write. */
 #include <libkern/OSCacheControl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -14,10 +14,12 @@ static void *port_row_code_pages(size_t length)
 
 static int port_row_code_pages_run(void *at, size_t length, int run)
 {
+	/* Programs can share a page, so none on it may run while the caller writes. */
 	uintptr_t const page = (uintptr_t)getpagesize();
 	uintptr_t const first = (uintptr_t)at & ~(page - 1), end = ((uintptr_t)at + length + page - 1) & ~(page - 1);
 	if (mprotect((void *)first, end - first, run ? PROT_READ | PROT_EXEC : PROT_READ | PROT_WRITE))
 		return -1;
+	/* ARM64 may still have the old instructions in its instruction cache. */
 	if (run)
 		sys_icache_invalidate(at, length);
 	return 0;

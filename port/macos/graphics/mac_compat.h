@@ -1,8 +1,7 @@
-/* port/macos/graphics/mac_compat.h: the Linux calls that the drawing code and
-   the window make and macOS does not have, for the tests of build.py, which
-   put it in front of each C file (-include). The game's own build has
-   port/macos/host/compat.h in its place, never both. Only the plain tests
-   leave the game's addresses where they are. */
+/* Linux calls for the drawing and window tests on macOS. In build.py, CC
+   includes this header for both builds. The Vulkan probe runs without it.
+   The game's own build uses port/macos/host/compat.h instead.
+   Start with port_mac_time_left for the waits and port_mac_dlopen for Vulkan. */
 #ifndef PORT_MACOS_GRAPHICS_COMPAT_H
 #define PORT_MACOS_GRAPHICS_COMPAT_H
 
@@ -19,7 +18,7 @@
 
 /* Store the difference between UNTIL and the current time on CLOCK in LEFT.
    Return true if the deadline is still ahead. */
-static inline int port_mac_left(clockid_t clock, const struct timespec *until, struct timespec *left)
+static inline int port_mac_time_left(clockid_t clock, const struct timespec *until, struct timespec *left)
 {
 	struct timespec now;
 	clock_gettime(clock, &now);
@@ -33,35 +32,36 @@ static inline int port_mac_left(clockid_t clock, const struct timespec *until, s
 	return left->tv_sec >= 0 && (left->tv_sec > 0 || left->tv_nsec > 0);
 }
 
-/* Sleep for the given duration, or until the deadline on CLOCK if TIMER_ABSTIME is set.
+/* Sleep for the given duration. For TIMER_ABSTIME, compute it once from the deadline on CLOCK.
    Return zero on success or the error number on failure, as Linux does. */
 static inline int clock_nanosleep(clockid_t clock, int flags, const struct timespec *until, struct timespec *rest)
 {
 	struct timespec left = *until;
-	if (flags & TIMER_ABSTIME && !port_mac_left(clock, until, &left))
+	if (flags & TIMER_ABSTIME && !port_mac_time_left(clock, until, &left))
 		return 0;
 	return nanosleep(&left, rest) ? errno : 0;
 }
 
+/* The Mac's relative wait takes the time left, so the caller can use its own clock. */
 static inline int pthread_cond_clockwait(pthread_cond_t *cond, pthread_mutex_t *mutex, clockid_t clock,
 	const struct timespec *until)
 {
 	struct timespec left;
-	if (!port_mac_left(clock, until, &left))
+	if (!port_mac_time_left(clock, until, &left))
 		return ETIMEDOUT;
 	return pthread_cond_timedwait_relative_np(cond, mutex, &left);
 }
 
 /* Try to lock the mutex and return the result of the first attempt that does not report it busy.
-   macOS has no timed lock here, so wait 50 microseconds between attempts.
-   Return ETIMEDOUT if the mutex is busy and the deadline has passed. */
+   Only a busy result tests the deadline. Return ETIMEDOUT if it has been reached,
+   otherwise ask for 50 microseconds of sleep before trying again. */
 static inline int pthread_mutex_clocklock(pthread_mutex_t *mutex, clockid_t clock, const struct timespec *until)
 {
 	struct timespec left, nap = { 0, 50000 };
 	int result;
 	while ((result = pthread_mutex_trylock(mutex)) == EBUSY)
 	{
-		if (!port_mac_left(clock, until, &left))
+		if (!port_mac_time_left(clock, until, &left))
 			return ETIMEDOUT;
 		nanosleep(&nap, NULL);
 	}
@@ -78,7 +78,7 @@ static inline int pthread_getcpuclockid(pthread_t thread, clockid_t *clock)
 	return ENOSYS;
 }
 
-/* glibc's: hand freed memory back to the system; nothing to do here */
+/* The Vulkan backend asks glibc to release unused heap pages. This stub releases none. */
 static inline int malloc_trim(size_t keep)
 {
 	(void)keep;
@@ -87,18 +87,18 @@ static inline int malloc_trim(size_t keep)
 
 #define PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP PTHREAD_RECURSIVE_MUTEX_INITIALIZER
 
-/* The backend asks for "libvulkan.so.1". MoltenVK is opened itself by
-   default: Homebrew's loader hides it from a program that does not ask for
-   portability drivers (graphics_vulkan.c does not). HALO2_PORT_MACOS_VULKAN
-   names another library. */
-static inline void *port_mac_dlopen(const char *name, int how)
+/* Open MoltenVK directly for the backend's "libvulkan.so.1" request. Homebrew's loader hides
+   MoltenVK from a program that does not ask for portability drivers, and graphics_vulkan.c does not.
+   A nonempty HALO2_PORT_MACOS_VULKAN overrides the path when running a test
+   by hand. build.py removes that setting from the test environment. */
+static inline void *port_mac_dlopen(const char *name, int flags)
 {
 	if (name && strcmp(name, "libvulkan.so.1") == 0)
 	{
-		const char *other = getenv("HALO2_PORT_MACOS_VULKAN");
-		name = other && *other ? other : "/opt/homebrew/lib/libMoltenVK.dylib";
+		const char *path = getenv("HALO2_PORT_MACOS_VULKAN");
+		name = path && *path ? path : "/opt/homebrew/lib/libMoltenVK.dylib";
 	}
-	return dlopen(name, how);
+	return dlopen(name, flags);
 }
 #define dlopen(name, how) port_mac_dlopen(name, how)
 
